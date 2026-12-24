@@ -6,6 +6,7 @@ import {
   Pause,
   Play,
   RefreshCw,
+  Sparkles,
 } from 'lucide-react';
 import {
   RADAR_PALETTES,
@@ -25,6 +26,9 @@ import type {
 interface TimelineDockProps {
   frames: TimelineFrame[];
   activeIndex: number;
+  liveIndex: number;
+  futureEnabled: boolean;
+  onToggleFuture: () => void;
   isPlaying: boolean;
   readyCount: number;
   radarQuality: RadarQualityState;
@@ -45,6 +49,9 @@ export function TimelineDock(props: TimelineDockProps) {
   const {
     frames,
     activeIndex,
+    liveIndex,
+    futureEnabled,
+    onToggleFuture,
     isPlaying,
     readyCount,
     radarQuality,
@@ -85,14 +92,26 @@ export function TimelineDock(props: TimelineDockProps) {
       : activeFrame?.timestampMs ?? Date.now();
 
   const minsDelta = Math.max(0, Math.round((Date.now() - displayTs) / 60000));
-  const isBuffering = isPlaying && frames.length > 1 && readyCount < frames.length;
+  const isForecastFrame = !isSingleWsr && activeFrame != null && activeFrame.kind !== 'observed';
+  const forecastMin = activeFrame?.forecastMinutes ?? 0;
+  const forecastDeltaLabel =
+    forecastMin >= 60
+      ? `+${Number((forecastMin / 60).toFixed(1))}h`
+      : `+${forecastMin}m`;
+  const hrrrRunShort = activeFrame?.hrrrModelInitIso
+    ? formatUtcTime(Date.parse(activeFrame.hrrrModelInitIso))
+    : null;
+  const isBuffering = isPlaying && frames.length > 1 && readyCount < Math.min(frames.length, liveIndex + 1);
   const showResolutionShimmer =
     !isSingleWsr &&
     !isPlaying &&
     (radarQuality === 'loading' || radarQuality === 'sharpening');
 
   return (
-    <section className="timeline-dock glass-surface" aria-label="Radar playback timeline">
+    <section
+      className={`timeline-dock glass-surface ${isForecastFrame ? 'is-forecast-active' : ''}`}
+      aria-label="Radar playback timeline"
+    >
       <div
         className={`dock-progress-track ${showResolutionShimmer ? 'is-active' : ''}`}
         role="progressbar"
@@ -177,13 +196,15 @@ export function TimelineDock(props: TimelineDockProps) {
             {frames.map((f, idx) => (
               <span
                 key={f.id}
-                className={`frame-tick ${idx === activeIndex ? 'is-active' : ''}`}
+                className={`frame-tick ${idx === activeIndex ? 'is-active' : ''} ${
+                  futureEnabled && idx === liveIndex ? 'is-now-divider' : ''
+                } ${f.kind !== 'observed' ? 'is-forecast' : ''}`}
               />
             ))}
           </div>
         </div>
 
-        {/* Timestamp & speed */}
+        {/* Timestamp, status pills, Future Radar toggle & speed */}
         <div className="time-meta">
           <div className="time-readout">
             <span className="time-local">
@@ -199,12 +220,26 @@ export function TimelineDock(props: TimelineDockProps) {
               <Loader2 size={10} className="spin" />
               {readyCount}/{frames.length}
             </span>
+          ) : isForecastFrame && activeFrame?.kind === 'nowcast' ? (
+            <span
+              className="forecast-pill is-nowcast"
+              title="Browser Optical-Flow Nowcast extrapolated directly from live radar scans"
+            >
+              FLOW {forecastDeltaLabel}
+            </span>
+          ) : isForecastFrame && activeFrame?.kind === 'hrrr' ? (
+            <span
+              className="forecast-pill is-hrrr"
+              title={`NOAA HRRR 3 km Physics-Model Forecast${hrrrRunShort ? ` (${hrrrRunShort} run)` : ''}`}
+            >
+              HRRR {forecastDeltaLabel}
+            </span>
           ) : activeFrame?.isLive && !isSingleWsr ? (
             <span className="live-pill">LIVE</span>
           ) : (
             <span className="delta-pill">-{minsDelta}m</span>
           )}
-          {!isSingleWsr && !isBuffering && (
+          {!isSingleWsr && !isBuffering && !isForecastFrame && (
             <span
               className={`quality-pill is-${radarQuality}`}
               aria-live="polite"
@@ -214,7 +249,7 @@ export function TimelineDock(props: TimelineDockProps) {
                   : radarQuality === 'sharpening'
                     ? 'Fast preview visible — streaming crisp 512px HD tiles'
                     : radarQuality === 'preview'
-                      ? 'Playing smooth 256px loop (pauses sharpen to 512px HD)'
+                      ? 'Playing smooth 60 FPS radar loop (pauses sharpen to 512px HD)'
                       : 'Loading live radar tiles'
               }
             >
@@ -229,6 +264,18 @@ export function TimelineDock(props: TimelineDockProps) {
                     ? 'LOOP'
                     : 'SYNC'}
             </span>
+          )}
+          {!isSingleWsr && (
+            <button
+              type="button"
+              className={`future-btn ${futureEnabled ? 'is-on' : ''}`}
+              onClick={onToggleFuture}
+              aria-pressed={futureEnabled}
+              title="Toggle Future Radar (+15m–45m Optical-Flow Nowcast + 1h–6h NOAA HRRR Forecast) (F)"
+            >
+              <Sparkles size={11} aria-hidden="true" />
+              <span>+6h</span>
+            </button>
           )}
           <button
             type="button"

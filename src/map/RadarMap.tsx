@@ -10,9 +10,15 @@ import { buildRangeRingsGeoJson, samplePolarTilt } from '../nexrad/polarMath';
 import { SATELLITE_LAYERS } from '../providers/satellite';
 import {
   buildRadomeTileUrl,
+  onTileFieldCached,
   registerRadomeTileProtocol,
   sampleCompositeAt,
 } from '../providers/tileHarmonizer';
+import {
+  fetchWindGrid,
+  sampleWindAt,
+  windGridCoversViewport,
+} from '../providers/wind';
 import type {
   CompositeMode,
   CursorTelemetry,
@@ -26,7 +32,11 @@ import type {
   TdwrProduct,
   TimelineFrame,
   WeatherAlertFeature,
+  WindAltitude,
+  WindGrid,
 } from '../types/radar';
+import { GpuRadarLayer } from './GpuRadarLayer';
+import { WindParticleLayer } from './WindParticleLayer';
 import { findRadarAnchorLayer, loadBasemapStyle } from './basemap';
 
 export interface CameraCommand {
@@ -46,8 +56,14 @@ interface RadarMapProps {
   frames: TimelineFrame[];
   activeFrameIndex: number;
   isPlaying: boolean;
+  speed: number;
   loopPrimed: boolean;
   canadaLoopPrimed: boolean;
+  windEnabled: boolean;
+  windAltitude: WindAltitude;
+  liquidFlow: boolean;
+  minDbz: number;
+  stormBloom: boolean;
   proMode: boolean;
   overlays: OverlayState;
   stations: RadarStation[];
@@ -130,8 +146,14 @@ export function RadarMap(props: RadarMapProps) {
     frames,
     activeFrameIndex,
     isPlaying,
+    speed,
     loopPrimed,
     canadaLoopPrimed,
+    windEnabled,
+    windAltitude,
+    liquidFlow,
+    minDbz,
+    stormBloom,
     proMode,
     overlays,
     stations,
@@ -153,6 +175,12 @@ export function RadarMap(props: RadarMapProps) {
   const styleReadyRef = useRef(false);
   const anchorLayerRef = useRef<string | undefined>(undefined);
   const polarLayerRef = useRef<PolarRadarLayer | null>(null);
+  const gpuLayerRef = useRef<GpuRadarLayer | null>(null);
+  const windLayerRef = useRef<WindParticleLayer | null>(null);
+  const windGridRef = useRef<WindGrid | null>(null);
+  const windAbortRef = useRef<AbortController | null>(null);
+  const gpuTakingOverRef = useRef<boolean>(false);
+  const readySetRef = useRef<Set<number>>(new Set());
   const frameUrlsRef = useRef<string[]>([]);
   const caUrlsRef = useRef<string[]>([]);
   const hiresUrlRef = useRef<string>('');
@@ -160,6 +188,8 @@ export function RadarMap(props: RadarMapProps) {
   const readySigRef = useRef<string>('');
   const qualitySigRef = useRef<RadarQualityState | ''>('');
   const evaluateQualityRef = useRef<() => void>(() => {});
+  const syncGpuVisibilityRef = useRef<() => void>(() => {});
+  const refreshWindRef = useRef<() => void>(() => {});
 
   // Keep latest callbacks/data accessible in map event handlers without rebinding
   const latestRef = useRef(props);
@@ -205,6 +235,8 @@ export function RadarMap(props: RadarMapProps) {
     });
 
     polarLayerRef.current = new PolarRadarLayer();
+    gpuLayerRef.current = new GpuRadarLayer();
+    windLayerRef.current = new WindParticleLayer();
     mapRef.current = map;
 
     // Interactive click handler (stations > alerts > point weather)
@@ -326,7 +358,7 @@ export function RadarMap(props: RadarMapProps) {
         }
       }
 
-      // Otherwise sample cached composite intensity grid
+      // Otherwise sample cached composite intensity grid + live wind field
       const activeFrame = cur.frames[cur.activeFrameIndex];
       const compSample = sampleCompositeAt(
         lat,
@@ -334,11 +366,19 @@ export function RadarMap(props: RadarMapProps) {
         map.getZoom(),
         activeFrame?.isoTime ?? '',
       );
+      const forecastHour = Math.max(0, (activeFrame?.forecastMinutes ?? 0) / 60);
+      const windSample =
+        cur.windEnabled && windGridRef.current
+          ? sampleWindAt(windGridRef.current, lat, lon, forecastHour)
+          : null;
       cur.onTelemetryChange({
         lat,
         lon,
         compositeDbz: compSample?.dbz ?? null,
         compositePrecipType: compSample?.precipType ?? null,
+        windSpeedKmh: windSample?.speedKmh ?? null,
+        windDirectionDeg: windSample?.directionFromDeg ?? null,
+        windAltitude: cur.windEnabled ? cur.windAltitude : undefined,
       });
     });
 
@@ -356,12 +396,145 @@ export function RadarMap(props: RadarMapProps) {
           ready.push(i);
         }
       }
+      readySetRef.current = new Set(ready);
       const sig = ready.join(',');
       if (sig !== readySigRef.current) {
         readySigRef.current = sig;
         cur.onFrameReadinessChange(ready);
       }
     };
+
+    // Synchronize GPU composite shader takeover (active during Liquid Flow playback, dBZ core filter, or storm bloom)
+    const syncGpuVisibility = () => {
+      const cur = latestRef.current;
+      const gpu = gpuLayerRef.current;
+      if (!gpu || !styleReadyRef.current || cur.frames.length === 0) return;
+
+      const singleSiteActive =
+        cur.proMode &&
+        cur.selectedStation !== null &&
+        (cur.selectedStation.stationType === 'TDWR' || cur.level2Volume !== null);
+      const effectiveOpacity = singleSiteActive ? cur.radarOpacity * 0.22 : cur.radarOpacity;
+
+      const wantGpu =
+        cur.compositeMode !== 'us-ptype' &&
+        ((cur.isPlaying && cur.liquidFlow) ||
+          cur.minDbz > 0 ||
+          (cur.stormBloom && cur.theme === 'dark'));
+
+      gpu.setConfig({
+        enabled: wantGpu,
+        compositeMode: cur.compositeMode,
+        palette: cur.palette,
+        opacity: effectiveOpacity,
+        smooth: cur.smoothRadar,
+        minDbz: cur.minDbz,
+        stormBloom: cur.stormBloom,
+        theme: cur.theme,
+        frames: cur.frames,
+        playhead: cur.activeFrameIndex,
+        isPlaying: cur.isPlaying && cur.liquidFlow,
+      });
+
+      const covered = wantGpu && gpu.hasRenderableCoverage();
+      gpuTakingOverRef.current = covered;
+
+      const activeFrame = cur.frames[cur.activeFrameIndex];
+      const rasterOpacity = covered ? 0 : effectiveOpacity;
+      for (let i = 0; i < cur.frames.length; i++) {
+        const id = `${COMP_PREFIX}${i}`;
+        if (map.getLayer(id)) {
+          const isCurrent = i === cur.activeFrameIndex;
+          const hideForHires =
+            !cur.isPlaying &&
+            activeFrame?.kind === 'observed' &&
+            hiresLoadedRef.current;
+          map.setPaintProperty(
+            id,
+            'raster-opacity',
+            isCurrent && !hideForHires ? rasterOpacity : 0,
+          );
+        }
+        const caId = `${CA_PREFIX}${i}`;
+        if (map.getLayer(caId)) {
+          const showCa =
+            i === cur.activeFrameIndex && cur.frames[i]?.kind !== 'hrrr';
+          map.setPaintProperty(caId, 'raster-opacity', showCa ? rasterOpacity : 0);
+        }
+      }
+      if (map.getLayer(HIRES_ACTIVE)) {
+        const wantHires = !cur.isPlaying && activeFrame?.kind === 'observed';
+        map.setPaintProperty(
+          HIRES_ACTIVE,
+          'raster-opacity',
+          wantHires ? rasterOpacity : 0,
+        );
+      }
+    };
+    syncGpuVisibilityRef.current = syncGpuVisibility;
+
+    // Fetch / refresh global Open-Meteo 8×8 wind grid when wind layer is enabled & viewport changes
+    let windTimer: number | null = null;
+    const refreshWind = () => {
+      const cur = latestRef.current;
+      const windLayer = windLayerRef.current;
+      if (!windLayer) return;
+
+      const activeFrame = cur.frames[cur.activeFrameIndex];
+      const forecastHour = Math.max(0, (activeFrame?.forecastMinutes ?? 0) / 60);
+
+      if (!cur.windEnabled) {
+        windAbortRef.current?.abort();
+        windAbortRef.current = null;
+        windLayer.setConfig({
+          enabled: false,
+          theme: cur.theme,
+          grid: windGridRef.current,
+          hourFloat: forecastHour,
+        });
+        return;
+      }
+
+      const b = map.getBounds();
+      const vp = {
+        west: b.getWest(),
+        south: b.getSouth(),
+        east: b.getEast(),
+        north: b.getNorth(),
+      };
+
+      if (windGridCoversViewport(windGridRef.current, vp, cur.windAltitude)) {
+        windLayer.setConfig({
+          enabled: true,
+          theme: cur.theme,
+          grid: windGridRef.current,
+          hourFloat: forecastHour,
+        });
+        return;
+      }
+
+      windAbortRef.current?.abort();
+      const ctrl = new AbortController();
+      windAbortRef.current = ctrl;
+
+      fetchWindGrid(vp, cur.windAltitude, ctrl.signal)
+        .then((grid) => {
+          if (ctrl.signal.aborted) return;
+          windGridRef.current = grid;
+          const latest = latestRef.current;
+          const af = latest.frames[latest.activeFrameIndex];
+          windLayer.setConfig({
+            enabled: latest.windEnabled,
+            theme: latest.theme,
+            grid,
+            hourFloat: Math.max(0, (af?.forecastMinutes ?? 0) / 60),
+          });
+        })
+        .catch(() => {
+          // Ignore abort or transient network error
+        });
+    };
+    refreshWindRef.current = refreshWind;
 
     // Track progressive resolution state (loading -> sharpening SD→HD -> hd) and manage seamless 256px->512px handoff
     const evaluateQuality = () => {
@@ -370,14 +543,22 @@ export function RadarMap(props: RadarMapProps) {
 
       let next: RadarQualityState;
       const activeCompId = `${COMP_PREFIX}${cur.activeFrameIndex}`;
+      const activeFrame = cur.frames[cur.activeFrameIndex];
       const singleSiteActive =
         cur.proMode &&
         cur.selectedStation !== null &&
         (cur.selectedStation.stationType === 'TDWR' || cur.level2Volume !== null);
-      const effectiveOpacity = singleSiteActive ? cur.radarOpacity * 0.22 : cur.radarOpacity;
+      const effectiveOpacity = gpuTakingOverRef.current
+        ? 0
+        : singleSiteActive
+          ? cur.radarOpacity * 0.22
+          : cur.radarOpacity;
 
       if (cur.isPlaying) {
         next = 'preview';
+      } else if (activeFrame && activeFrame.kind !== 'observed') {
+        const compLoaded = Boolean(map.getSource(activeCompId) && map.isSourceLoaded(activeCompId));
+        next = compLoaded ? 'hd' : 'loading';
       } else {
         const compLoaded = Boolean(map.getSource(activeCompId) && map.isSourceLoaded(activeCompId));
         const hiresLoaded = Boolean(map.getSource(HIRES_ACTIVE) && map.isSourceLoaded(HIRES_ACTIVE));
@@ -416,6 +597,10 @@ export function RadarMap(props: RadarMapProps) {
     };
     evaluateQualityRef.current = evaluateQuality;
 
+    const unsubField = onTileFieldCached(() => {
+      syncGpuVisibility();
+    });
+
     map.on('dataloading', (ev) => {
       const srcId = (ev as { sourceId?: string }).sourceId;
       if (srcId === HIRES_ACTIVE || srcId?.startsWith(COMP_PREFIX)) {
@@ -429,16 +614,28 @@ export function RadarMap(props: RadarMapProps) {
       }
       if (ev.sourceId === HIRES_ACTIVE || ev.sourceId?.startsWith(COMP_PREFIX)) {
         evaluateQuality();
+        syncGpuVisibility();
       }
     });
 
-    map.on('moveend', evaluateQuality);
+    map.on('moveend', () => {
+      evaluateQuality();
+      syncGpuVisibility();
+      if (latestRef.current.windEnabled) {
+        if (windTimer) window.clearTimeout(windTimer);
+        windTimer = window.setTimeout(refreshWind, 320);
+      }
+    });
     map.on('idle', () => {
       reportReadiness();
       evaluateQuality();
+      syncGpuVisibility();
     });
 
     return () => {
+      unsubField();
+      if (windTimer) window.clearTimeout(windTimer);
+      windAbortRef.current?.abort();
       styleReadyRef.current = false;
       map.remove();
       mapRef.current = null;
@@ -469,14 +666,23 @@ export function RadarMap(props: RadarMapProps) {
           if (mounted || cancelled || !mapRef.current) return;
           mounted = true;
           styleReadyRef.current = true;
-          setupOverlayLayers(map, anchor, polarLayerRef.current!, latestRef.current.theme);
+          setupOverlayLayers(
+            map,
+            anchor,
+            gpuLayerRef.current!,
+            polarLayerRef.current!,
+            windLayerRef.current!,
+            latestRef.current.theme,
+          );
           syncAllDynamicLayers(map, anchor, latestRef.current, polarLayerRef.current!, {
             frameUrlsRef,
             caUrlsRef,
             hiresUrlRef,
             hiresLoadedRef,
           });
+          syncGpuVisibilityRef.current();
           evaluateQualityRef.current();
+          refreshWindRef.current();
         };
 
         map.once('style.load', onStyleReady);
@@ -504,6 +710,7 @@ export function RadarMap(props: RadarMapProps) {
       hiresUrlRef,
       hiresLoadedRef,
     });
+    syncGpuVisibilityRef.current();
     evaluateQualityRef.current();
   }, [
     compositeMode,
@@ -515,10 +722,52 @@ export function RadarMap(props: RadarMapProps) {
     isPlaying,
     loopPrimed,
     canadaLoopPrimed,
+    liquidFlow,
+    minDbz,
+    stormBloom,
+    theme,
     proMode,
     selectedStation,
     level2Volume,
   ]);
+
+  // 3b. Synchronize WebGL Wind Streamlines layer on toggle, altitude, theme, or forecast frame change
+  useEffect(() => {
+    if (!styleReadyRef.current) return;
+    refreshWindRef.current();
+  }, [windEnabled, windAltitude, theme, activeFrameIndex, frames]);
+
+  // 3c. Smooth 60 FPS Liquid Flow playhead interpolation between buffered frames (0 React re-renders/sec!)
+  useEffect(() => {
+    if (!isPlaying || !liquidFlow || frames.length <= 1 || compositeMode === 'us-ptype') {
+      return;
+    }
+    const gpu = gpuLayerRef.current;
+    if (!gpu) return;
+
+    const startMs = performance.now();
+    const durationMs = 560 / Math.max(0.25, speed);
+    let rafId = 0;
+
+    const tick = (now: number) => {
+      if (!document.hidden) {
+        const nextIdx = activeFrameIndex + 1;
+        const canMorph =
+          nextIdx < frames.length &&
+          readySetRef.current.has(activeFrameIndex) &&
+          readySetRef.current.has(nextIdx);
+        if (canMorph) {
+          const frac = Math.min(0.999, Math.max(0, (now - startMs) / durationMs));
+          gpu.setPlayhead(activeFrameIndex + frac);
+        } else {
+          gpu.setPlayhead(activeFrameIndex);
+        }
+      }
+      rafId = requestAnimationFrame(tick);
+    };
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [isPlaying, liquidFlow, activeFrameIndex, frames.length, speed, compositeMode]);
 
   // 4. Synchronize single-site WebGL polar radar + FAA TDWR WMS + Range Rings
   useEffect(() => {
@@ -581,14 +830,26 @@ export function RadarMap(props: RadarMapProps) {
 function setupOverlayLayers(
   map: maplibregl.Map,
   anchor: string | undefined,
+  gpuLayer: GpuRadarLayer,
   polarLayer: PolarRadarLayer,
+  windLayer: WindParticleLayer,
   theme: ResolvedTheme,
 ): void {
   const emptyFc: GeoJSON.FeatureCollection = { type: 'FeatureCollection', features: [] };
 
+  // GPU Composite Shader Layer (60 FPS Liquid Flow, dBZ core filter, storm bloom)
+  if (!map.getLayer(gpuLayer.id)) {
+    map.addLayer(gpuLayer, anchor);
+  }
+
   // Polar Level II WebGL layer (inserted beneath labels & highways)
   if (!map.getLayer(polarLayer.id)) {
     map.addLayer(polarLayer, anchor);
+  }
+
+  // GPU Wind Streamlines Layer (glides cleanly above radar and beneath city labels/roads)
+  if (!map.getLayer(windLayer.id)) {
+    map.addLayer(windLayer, anchor);
   }
 
   // SPC Convective Outlook (beneath labels)
@@ -869,7 +1130,11 @@ function syncCompositeLayers(
   if (frames.length === 0) return;
 
   const resampling = smoothRadar ? 'linear' : 'nearest';
-  const beforeLayer = map.getLayer('radome-polar-l2') ? 'radome-polar-l2' : anchor;
+  const beforeLayer = map.getLayer('radome-gpu-composite')
+    ? 'radome-gpu-composite'
+    : map.getLayer('radome-polar-l2')
+      ? 'radome-polar-l2'
+      : anchor;
 
   // Dim composite slightly when a single-site radar is actively overlaid in Pro mode
   const singleSiteActive =
@@ -931,22 +1196,25 @@ function syncCompositeLayers(
   }
   refs.frameUrlsRef.current = nextUrls;
 
-  // Once loopPrimed (user hit Play or scrubbed past frames), keep ALL frames mounted & visible
-  // at opacity 0 so requests are NEVER aborted mid-flight!
+  // Once loopPrimed (user hit Play or scrubbed past frames), keep observed & nowcast frames mounted
+  // at opacity 0 so requests are NEVER aborted mid-flight; keep HRRR forecast frames lazy (only on play/select)
+  // so we stay respectful of IEM's academic tile server!
   for (let i = 0; i < frames.length; i++) {
     const id = `${COMP_PREFIX}${i}`;
     if (!map.getLayer(id)) continue;
-    const shouldBeVisible = i === activeFrameIndex || loopPrimed || isPlaying;
+    const frame = frames[i];
+    const shouldBeVisible =
+      frame.kind === 'hrrr'
+        ? i === activeFrameIndex || isPlaying
+        : i === activeFrameIndex || loopPrimed || isPlaying;
     map.setLayoutProperty(id, 'visibility', shouldBeVisible ? 'visible' : 'none');
-    // Hide the 256px base layer once the 512px progressive hi-res layer is active & paused?
-    // Keeping 256px visible underneath while 512px fades in gives zero-flicker progressive sharpening!
     map.setPaintProperty(id, 'raster-opacity', i === activeFrameIndex ? effectiveOpacity : 0);
     map.setPaintProperty(id, 'raster-resampling', resampling);
   }
 
-  // 2. Progressive 512px Hi-Res Sharpening Layer (activates smoothly when paused on any frame!)
+  // 2. Progressive 512px Hi-Res Sharpening Layer (activates smoothly when paused on any observed frame!)
   const activeFrame = frames[activeFrameIndex];
-  const wantHires = !isPlaying && activeFrame != null;
+  const wantHires = !isPlaying && activeFrame != null && activeFrame.kind === 'observed';
   if (wantHires && activeFrame) {
     const hiUrl = buildRadomeTileUrl(
       compositeMode,
@@ -1058,6 +1326,12 @@ function syncCompositeLayers(
     for (let i = 0; i < frames.length; i++) {
       const id = `${CA_PREFIX}${i}`;
       if (!map.getLayer(id)) continue;
+      const frame = frames[i];
+      if (frame.kind === 'hrrr') {
+        map.setLayoutProperty(id, 'visibility', 'none');
+        map.setPaintProperty(id, 'raster-opacity', 0);
+        continue;
+      }
       // Keep HTTP/1.1 ECCC GeoMet on active-frame-only until the user actually plays/scrubs the loop!
       const shouldBeVisible = i === activeFrameIndex || canadaLoopPrimed || isPlaying;
       map.setLayoutProperty(id, 'visibility', shouldBeVisible ? 'visible' : 'none');

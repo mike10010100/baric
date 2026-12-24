@@ -1,3 +1,4 @@
+import { WIND_ALTITUDES, formatWindCompass } from '../providers/wind';
 import type { CursorTelemetry, UnitsSystem } from '../types/radar';
 
 interface TelemetryBarProps {
@@ -9,11 +10,30 @@ interface TelemetryBarProps {
 export function TelemetryBar({ telemetry, units, proMode }: TelemetryBarProps) {
   if (!telemetry) return null;
 
-  // In default mode, only show telemetry when hovering active precipitation
-  if (!proMode && telemetry.compositeDbz == null) return null;
+  const hasWind = telemetry.windSpeedKmh != null && telemetry.windDirectionDeg != null;
+
+  // In default mode, show telemetry when hovering active precipitation OR when Wind layer is active
+  if (!proMode && telemetry.compositeDbz == null && !hasWind) return null;
 
   const latStr = `${Math.abs(telemetry.lat).toFixed(3)}°${telemetry.lat >= 0 ? 'N' : 'S'}`;
   const lonStr = `${Math.abs(telemetry.lon).toFixed(3)}°${telemetry.lon >= 0 ? 'E' : 'W'}`;
+
+  const windReadout = hasWind
+    ? (() => {
+        const kmh = telemetry.windSpeedKmh!;
+        const speedStr =
+          telemetry.windAltitude === '250hPa' || telemetry.windAltitude === '850hPa'
+            ? `${Math.round(kmh * 0.539957)} kt`
+            : units === 'imperial'
+              ? `${Math.round(kmh * 0.621371)} mph`
+              : `${Math.round(kmh)} km/h`;
+        const dir = formatWindCompass(telemetry.windDirectionDeg!);
+        const alt = telemetry.windAltitude
+          ? WIND_ALTITUDES[telemetry.windAltitude].shortLabel
+          : 'SFC';
+        return `${speedStr} ${dir} · ${alt}`;
+      })()
+    : null;
 
   // Single-site Level II polar readout
   if (telemetry.stationId && telemetry.rangeKm !== undefined) {
@@ -44,6 +64,7 @@ export function TelemetryBar({ telemetry, units, proMode }: TelemetryBarProps) {
           {rangeStr} @ {Math.round(telemetry.azimuthDeg ?? 0)}°
         </span>
         <span>Beam {beamStr}</span>
+        {windReadout && <span className="tel-wind">{windReadout}</span>}
         <span className="tel-coords">
           {latStr}, {lonStr}
         </span>
@@ -59,6 +80,7 @@ export function TelemetryBar({ telemetry, units, proMode }: TelemetryBarProps) {
           {telemetry.compositePrecipType === 'snow' ? 'Snow' : 'Rain'}
         </span>
       )}
+      {windReadout && <span className="tel-wind">Wind {windReadout}</span>}
       <span className="tel-coords">
         {latStr}, {lonStr}
       </span>

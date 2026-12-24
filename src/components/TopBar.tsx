@@ -10,12 +10,14 @@ import {
   Settings2,
   SlidersHorizontal,
   Sparkles,
+  Wind,
   X,
 } from 'lucide-react';
 import { RADAR_PALETTES, buildGradientCss } from '../data/palettes';
 import { REGION_PRESETS } from '../data/regions';
 import { RADAR_PROVIDERS } from '../providers/registry';
 import { searchLocations } from '../providers/weather';
+import { WIND_ALTITUDES } from '../providers/wind';
 import type {
   ColorSchemePreference,
   PaletteId,
@@ -24,6 +26,7 @@ import type {
   ResolvedTheme,
   SearchResult,
   UnitsSystem,
+  WindAltitude,
 } from '../types/radar';
 
 interface TopBarProps {
@@ -41,6 +44,10 @@ interface TopBarProps {
   alertsCount: number;
   alertsEnabled: boolean;
   onToggleAlerts: () => void;
+  windEnabled: boolean;
+  windAltitude: WindAltitude;
+  onToggleWind: () => void;
+  onCycleWindAltitude: () => void;
   colorSchemePref: ColorSchemePreference;
   resolvedTheme: ResolvedTheme;
   onChangeColorScheme: (pref: ColorSchemePreference) => void;
@@ -52,6 +59,10 @@ interface TopBarProps {
   onChangeOpacity: (v: number) => void;
   smoothRadar: boolean;
   onToggleSmooth: () => void;
+  liquidFlow: boolean;
+  onToggleLiquidFlow: () => void;
+  stormBloom: boolean;
+  onToggleStormBloom: () => void;
 }
 
 export function TopBar(props: TopBarProps) {
@@ -70,6 +81,10 @@ export function TopBar(props: TopBarProps) {
     alertsCount,
     alertsEnabled,
     onToggleAlerts,
+    windEnabled,
+    windAltitude,
+    onToggleWind,
+    onCycleWindAltitude,
     colorSchemePref,
     resolvedTheme,
     onChangeColorScheme,
@@ -81,6 +96,10 @@ export function TopBar(props: TopBarProps) {
     onChangeOpacity,
     smoothRadar,
     onToggleSmooth,
+    liquidFlow,
+    onToggleLiquidFlow,
+    stormBloom,
+    onToggleStormBloom,
   } = props;
 
   const [query, setQuery] = useState('');
@@ -326,6 +345,31 @@ export function TopBar(props: TopBarProps) {
           )}
         </div>
 
+        {/* Animated GPU Wind Streamlines toggle + Altitude quick-cycle */}
+        <div className={`wind-btn-group ${windEnabled ? 'is-on' : ''}`}>
+          <button
+            type="button"
+            className={`action-btn wind-btn ${windEnabled ? 'is-on' : ''}`}
+            onClick={onToggleWind}
+            aria-pressed={windEnabled}
+            title="Toggle 60 FPS animated GPU wind streamlines (W)"
+          >
+            <Wind size={15} aria-hidden="true" />
+            <span className="hide-sm">Wind</span>
+          </button>
+          {windEnabled && (
+            <button
+              type="button"
+              className="wind-alt-chip"
+              onClick={onCycleWindAltitude}
+              title={`Wind altitude: ${WIND_ALTITUDES[windAltitude].label} (${WIND_ALTITUDES[windAltitude].approxHeight}) — click to cycle`}
+              aria-label={`Cycle wind altitude, current ${WIND_ALTITUDES[windAltitude].label}`}
+            >
+              {WIND_ALTITUDES[windAltitude].shortLabel}
+            </button>
+          )}
+        </div>
+
         {/* Live NWS Alerts toggle */}
         <button
           type="button"
@@ -466,6 +510,30 @@ export function TopBar(props: TopBarProps) {
               aria-pressed={smoothRadar}
             >
               {smoothRadar ? 'Smooth' : 'Crisp Raw Gates'}
+            </button>
+          </div>
+          <div className="setting-label-row">
+            <span className="setting-label">60 FPS Liquid Flow</span>
+            <button
+              type="button"
+              className={`chip-toggle ${liquidFlow ? 'is-on' : ''}`}
+              onClick={onToggleLiquidFlow}
+              aria-pressed={liquidFlow}
+              title="Smooth optical-flow GPU morphing between radar frames"
+            >
+              {liquidFlow ? 'Optical Flow' : 'Step Frames'}
+            </button>
+          </div>
+          <div className="setting-label-row">
+            <span className="setting-label">Severe-Core Bloom</span>
+            <button
+              type="button"
+              className={`chip-toggle ${stormBloom ? 'is-on' : ''}`}
+              onClick={onToggleStormBloom}
+              aria-pressed={stormBloom}
+              title="Subtle GPU glow halo around intense >= 45 dBZ cores in Dark mode"
+            >
+              {stormBloom ? 'On' : 'Off'}
             </button>
           </div>
         </div>

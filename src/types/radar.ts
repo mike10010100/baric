@@ -22,6 +22,27 @@ export type UnitsSystem = 'imperial' | 'metric';
 
 export type RadarQualityState = 'loading' | 'preview' | 'sharpening' | 'hd';
 
+export type WindAltitude = '10m' | '850hPa' | '250hPa';
+
+export type FrameKind = 'observed' | 'nowcast' | 'hrrr';
+
+export interface WindGrid {
+  west: number;
+  south: number;
+  east: number;
+  north: number;
+  cols: number;
+  rows: number;
+  hours: number;
+  /** Flattened [hour * rows * cols + row * cols + col], eastward m/s */
+  u: Float32Array;
+  /** Flattened [hour * rows * cols + row * cols + col], northward m/s */
+  v: Float32Array;
+  maxSpeedMs: number;
+  altitude: WindAltitude;
+  fetchedAtMs: number;
+}
+
 export interface RadarStation {
   id: string;
   name: string;
@@ -41,6 +62,18 @@ export interface TimelineFrame {
   iemOffset: string; // '' for current, '-m05m' .. '-m50m'
   label: string;
   isLive: boolean;
+  kind: FrameKind;
+  /** Forecast lead time in minutes from NOW (0 for observed) */
+  forecastMinutes?: number;
+  /** HRRR forecast step in minutes from HRRR model init (e.g. 180 -> F0180) */
+  hrrrForecastMin?: number;
+  /** HRRR run initialization UTC ISO string */
+  hrrrModelInitIso?: string;
+  /** For browser optical-flow nowcast: latest live ISO & prior reference ISO */
+  nowcastBaseIso?: string;
+  nowcastPrevIso?: string;
+  /** Multiplier of (base - prev) elapsed interval for optical-flow advection */
+  nowcastScale?: number;
 }
 
 export interface RegionPreset {
@@ -100,6 +133,9 @@ export interface CursorTelemetry {
   elevationDeg?: number;
   compositeDbz?: number | null;
   compositePrecipType?: 'rain' | 'snow' | null;
+  windSpeedKmh?: number | null;
+  windDirectionDeg?: number | null;
+  windAltitude?: WindAltitude;
 }
 
 export interface WeatherAlertFeature {

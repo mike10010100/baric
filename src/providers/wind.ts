@@ -1,0 +1,261 @@
+import type { WindAltitude, WindGrid } from '../types/radar';
+
+export interface WindAltitudeMeta {
+  id: WindAltitude;
+  shortLabel: string;
+  label: string;
+  approxHeight: string;
+  /** Reference wind speed (m/s) mapping to 1.0 on the streamline color ramp */
+  colorMaxMs: number;
+}
+
+export const WIND_ALTITUDES: Record<WindAltitude, WindAltitudeMeta> = {
+  '10m': {
+    id: '10m',
+    shortLabel: 'SFC',
+    label: 'Surface (10 m)',
+    approxHeight: '33 ft',
+    colorMaxMs: 26,
+  },
+  '850hPa': {
+    id: '850hPa',
+    shortLabel: '850',
+    label: 'Low-Level Jet',
+    approxHeight: '~5,000 ft · 850 hPa',
+    colorMaxMs: 36,
+  },
+  '250hPa': {
+    id: '250hPa',
+    shortLabel: 'JET',
+    label: 'Jet Stream',
+    approxHeight: '~34,000 ft · 250 hPa',
+    colorMaxMs: 72,
+  },
+};
+
+export interface GeoViewport {
+  west: number;
+  south: number;
+  east: number;
+  north: number;
+}
+
+const GRID_COLS = 8;
+const GRID_ROWS = 8;
+const FORECAST_HOURS = 7; // hour 0 (live) .. +6h
+
+/**
+ * Checks whether an existing cached WindGrid comfortably covers the viewport
+ * at a comparable spatial scale so panning slightly does not trigger unnecessary fetches.
+ */
+export function windGridCoversViewport(
+  grid: WindGrid | null,
+  viewport: GeoViewport,
+  altitude: WindAltitude,
+): boolean {
+  if (!grid || grid.altitude !== altitude) return false;
+  // Expire cached wind grids after 15 minutes
+  if (Date.now() - grid.fetchedAtMs > 15 * 60 * 1000) return false;
+
+  const vpSpanLon = Math.max(1, viewport.east - viewport.west);
+  const vpSpanLat = Math.max(1, viewport.north - viewport.south);
+  const gridSpanLon = grid.east - grid.west;
+  const gridSpanLat = grid.north - grid.south;
+
+  // Refetch if user zoomed in significantly (>2.6x finer) so wind resolution sharpens to local scale
+  if (gridSpanLon > vpSpanLon * 2.8 && vpSpanLon > 1.5) return false;
+  if (gridSpanLat > vpSpanLat * 2.8 && vpSpanLat > 1.0) return false;
+
+  return (
+    viewport.west >= grid.west &&
+    viewport.east <= grid.east &&
+    viewport.south >= grid.south &&
+    viewport.north <= grid.north
+  );
+}
+
+interface OpenMeteoWindPoint {
+  current?: {
+    wind_speed_10m?: number;
+    wind_direction_10m?: number;
+  };
+  hourly?: Record<string, number[]>;
+}
+
+/**
+ * Fetches a single-request 8×8 (64-point) multi-hour global wind vector grid from Open-Meteo
+ * (CORS: *, zero API keys, ~85 ms) padded around the active viewport.
+ */
+export async function fetchWindGrid(
+  viewport: GeoViewport,
+  altitude: WindAltitude,
+  signal?: AbortSignal,
+): Promise<WindGrid> {
+  const rawSpanLon = Math.min(155, Math.max(3.5, viewport.east - viewport.west));
+  const rawSpanLat = Math.min(110, Math.max(2.5, viewport.north - viewport.south));
+  const centerLon = Math.max(-175, Math.min(175, (viewport.west + viewport.east) / 2));
+  const centerLat = Math.max(-72, Math.min(72, (viewport.south + viewport.north) / 2));
+
+  const padLon = rawSpanLon * 0.25;
+  const padLat = rawSpanLat * 0.25;
+
+  const west = Math.max(-179.5, centerLon - rawSpanLon / 2 - padLon);
+  const east = Math.min(179.5, centerLon + rawSpanLon / 2 + padLon);
+  const south = Math.max(-78, centerLat - rawSpanLat / 2 - padLat);
+  const north = Math.min(78, centerLat + rawSpanLat / 2 + padLat);
+
+  const lats: string[] = [];
+  const lons: string[] = [];
+  for (let r = 0; r < GRID_ROWS; r++) {
+    const lat = south + (r / (GRID_ROWS - 1)) * (north - south);
+    for (let c = 0; c < GRID_COLS; c++) {
+      const lon = west + (c / (GRID_COLS - 1)) * (east - west);
+      lats.push(lat.toFixed(3));
+      lons.push(lon.toFixed(3));
+    }
+  }
+
+  const speedKey = `wind_speed_${altitude}`;
+  const dirKey = `wind_direction_${altitude}`;
+  const params = new URLSearchParams({
+    latitude: lats.join(','),
+    longitude: lons.join(','),
+    hourly: `${speedKey},${dirKey}`,
+    wind_speed_unit: 'ms',
+    forecast_hours: String(FORECAST_HOURS),
+  });
+  if (altitude === '10m') {
+    params.set('current', 'wind_speed_10m,wind_direction_10m');
+  }
+
+  const res = await fetch(`https://api.open-meteo.com/v1/forecast?${params.toString()}`, {
+    signal,
+  });
+  if (!res.ok) {
+    throw new Error(`Open-Meteo wind grid HTTP ${res.status}`);
+  }
+
+  const raw = (await res.json()) as OpenMeteoWindPoint | OpenMeteoWindPoint[];
+  const points = Array.isArray(raw) ? raw : [raw];
+  const cellCount = GRID_ROWS * GRID_COLS;
+  const u = new Float32Array(FORECAST_HOURS * cellCount);
+  const v = new Float32Array(FORECAST_HOURS * cellCount);
+  let maxSpeedMs = 4;
+
+  for (let idx = 0; idx < Math.min(points.length, cellCount); idx++) {
+    const pt = points[idx];
+    const hSpeeds = pt.hourly?.[speedKey] ?? [];
+    const hDirs = pt.hourly?.[dirKey] ?? [];
+
+    for (let h = 0; h < FORECAST_HOURS; h++) {
+      let spd = hSpeeds[h];
+      let dir = hDirs[h];
+      if (h === 0 && altitude === '10m' && pt.current?.wind_speed_10m != null) {
+        spd = pt.current.wind_speed_10m;
+        dir = pt.current.wind_direction_10m ?? dir;
+      }
+      if (typeof spd !== 'number' || typeof dir !== 'number' || Number.isNaN(spd)) {
+        continue;
+      }
+      if (spd > maxSpeedMs) maxSpeedMs = spd;
+      // Meteorological direction is where wind blows FROM (0° = North -> blows southward -v)
+      const rad = (dir * Math.PI) / 180;
+      const offset = h * cellCount + idx;
+      u[offset] = -spd * Math.sin(rad);
+      v[offset] = -spd * Math.cos(rad);
+    }
+  }
+
+  return {
+    west,
+    south,
+    east,
+    north,
+    cols: GRID_COLS,
+    rows: GRID_ROWS,
+    hours: FORECAST_HOURS,
+    u,
+    v,
+    maxSpeedMs,
+    altitude,
+    fetchedAtMs: Date.now(),
+  };
+}
+
+export interface WindSample {
+  u: number;
+  v: number;
+  speedMs: number;
+  speedKmh: number;
+  /** Meteorological wind direction FROM in degrees [0, 360) */
+  directionFromDeg: number;
+}
+
+/**
+ * Fast bilinear spatial + linear temporal interpolation of a WindGrid at any (lat, lon).
+ */
+export function sampleWindAt(
+  grid: WindGrid,
+  lat: number,
+  lon: number,
+  hourFloat = 0,
+): WindSample | null {
+  if (lat < grid.south || lat > grid.north || lon < grid.west || lon > grid.east) {
+    return null;
+  }
+
+  const fx = ((lon - grid.west) / (grid.east - grid.west || 1)) * (grid.cols - 1);
+  const fy = ((lat - grid.south) / (grid.north - grid.south || 1)) * (grid.rows - 1);
+
+  const c0 = Math.max(0, Math.min(grid.cols - 2, Math.floor(fx)));
+  const r0 = Math.max(0, Math.min(grid.rows - 2, Math.floor(fy)));
+  const tx = Math.max(0, Math.min(1, fx - c0));
+  const ty = Math.max(0, Math.min(1, fy - r0));
+
+  const clampedH = Math.max(0, Math.min(grid.hours - 1, hourFloat));
+  const h0 = Math.floor(clampedH);
+  const h1 = Math.min(grid.hours - 1, h0 + 1);
+  const th = clampedH - h0;
+
+  const cellCount = grid.rows * grid.cols;
+  const sampleSlice = (h: number): [number, number] => {
+    const base = h * cellCount;
+    const i00 = base + r0 * grid.cols + c0;
+    const i10 = i00 + 1;
+    const i01 = i00 + grid.cols;
+    const i11 = i01 + 1;
+
+    const u0 = grid.u[i00] + (grid.u[i10] - grid.u[i00]) * tx;
+    const u1 = grid.u[i01] + (grid.u[i11] - grid.u[i01]) * tx;
+    const v0 = grid.v[i00] + (grid.v[i10] - grid.v[i00]) * tx;
+    const v1 = grid.v[i01] + (grid.v[i11] - grid.v[i01]) * tx;
+
+    return [u0 + (u1 - u0) * ty, v0 + (v1 - v0) * ty];
+  };
+
+  const [uA, vA] = sampleSlice(h0);
+  const [uB, vB] = h1 === h0 ? [uA, vA] : sampleSlice(h1);
+  const u = uA + (uB - uA) * th;
+  const v = vA + (vB - vA) * th;
+  const speedMs = Math.hypot(u, v);
+
+  // Convert vector (u, v) blowing TOWARD back into meteorological FROM angle
+  const fromDeg = ((Math.atan2(-u, -v) * 180) / Math.PI + 360) % 360;
+  return {
+    u,
+    v,
+    speedMs,
+    speedKmh: speedMs * 3.6,
+    directionFromDeg: fromDeg,
+  };
+}
+
+const COMPASS_16 = [
+  'N', 'NNE', 'NE', 'ENE', 'E', 'ESE', 'SE', 'SSE',
+  'S', 'SSW', 'SW', 'WSW', 'W', 'WNW', 'NW', 'NNW',
+];
+
+export function formatWindCompass(deg: number): string {
+  const idx = Math.round(((deg % 360) + 360) % 360 / 22.5) % 16;
+  return COMPASS_16[idx];
+}
