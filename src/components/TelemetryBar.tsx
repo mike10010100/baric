@@ -1,4 +1,4 @@
-import { WIND_ALTITUDES, formatWindCompass } from '../providers/wind';
+import { WIND_ALTITUDES, formatPressure, formatWindCompass } from '../providers/wind';
 import type { CursorTelemetry, PrecipType, UnitsSystem } from '../types/radar';
 
 interface TelemetryBarProps {
@@ -19,9 +19,10 @@ export function TelemetryBar({ telemetry, units, proMode, winterPrecip }: Teleme
   if (!telemetry) return null;
 
   const hasWind = telemetry.windSpeedKmh != null && telemetry.windDirectionDeg != null;
+  const hasPressure = telemetry.pressureHpa != null;
 
-  // In default mode, show telemetry when hovering active precipitation OR when Wind layer is active
-  if (!proMode && telemetry.compositeDbz == null && !hasWind) return null;
+  // In default mode, show telemetry when hovering active precipitation OR when Wind / Isobars is active
+  if (!proMode && telemetry.compositeDbz == null && !hasWind && !hasPressure) return null;
 
   const latStr = `${Math.abs(telemetry.lat).toFixed(3)}°${telemetry.lat >= 0 ? 'N' : 'S'}`;
   const lonStr = `${Math.abs(telemetry.lon).toFixed(3)}°${telemetry.lon >= 0 ? 'E' : 'W'}`;
@@ -41,6 +42,10 @@ export function TelemetryBar({ telemetry, units, proMode, winterPrecip }: Teleme
           : 'SFC';
         return `${speedStr} ${dir} · ${alt}`;
       })()
+    : null;
+
+  const pressureReadout = hasPressure
+    ? formatPressure(telemetry.pressureHpa!, units)
     : null;
 
   // Single-site Level II polar readout
@@ -73,6 +78,7 @@ export function TelemetryBar({ telemetry, units, proMode, winterPrecip }: Teleme
         </span>
         <span>Beam {beamStr}</span>
         {windReadout && <span className="tel-wind">{windReadout}</span>}
+        {pressureReadout && <span className="tel-pressure">{pressureReadout}</span>}
         <span className="tel-coords">
           {latStr}, {lonStr}
         </span>
@@ -91,6 +97,7 @@ export function TelemetryBar({ telemetry, units, proMode, winterPrecip }: Teleme
         </span>
       )}
       {windReadout && <span className="tel-wind">Wind {windReadout}</span>}
+      {pressureReadout && <span className="tel-pressure">{pressureReadout}</span>}
       <span className="tel-coords">
         {latStr}, {lonStr}
       </span>

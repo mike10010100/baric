@@ -451,6 +451,12 @@ select:focus-visible {
   color: var(--text);
 }
 
+.isobars-btn.is-on {
+  background: rgba(99, 102, 241, 0.16);
+  border-color: rgba(129, 140, 248, 0.52);
+  color: var(--text);
+}
+
 .wind-btn-group {
   display: inline-flex;
   align-items: center;
@@ -1922,16 +1928,30 @@ input[type="range"].baric-range:focus-visible {
   font-weight: 600;
 }
 
+.tel-pressure {
+  color: #4338ca;
+  font-weight: 600;
+}
+
 @media (prefers-color-scheme: dark) {
   .tel-wind {
     color: #5eead4;
+  }
+  .tel-pressure {
+    color: #a5b4fc;
   }
 }
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .tel-wind {
   color: #5eead4;
 }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .tel-pressure {
+  color: #a5b4fc;
+}
 :root:has(> head > meta[name="color-scheme"][content="light"]) .tel-wind {
   color: #0f766e;
+}
+:root:has(> head > meta[name="color-scheme"][content="light"]) .tel-pressure {
+  color: #4338ca;
 }
 
 .tel-coords {
@@ -2126,6 +2146,56 @@ input[type="range"].baric-range:focus-visible {
   font-size: 11px;
   color: var(--text-muted);
 }
+
+.metric-card.is-wide {
+  grid-column: 1 / -1;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 11px;
+}
+
+.metric-wide-left,
+.metric-wide-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  white-space: nowrap;
+}
+
+.metric-wide-left .metric-icon {
+  margin-bottom: 0;
+}
+
+.metric-trend {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: var(--surface-hover);
+  color: var(--text-muted);
+}
+
+.metric-trend.is-rising {
+  color: #0284c7;
+  background: rgba(56, 189, 248, 0.14);
+}
+
+.metric-trend.is-falling {
+  color: #e11d48;
+  background: rgba(244, 63, 94, 0.14);
+}
+
+@media (prefers-color-scheme: dark) {
+  .metric-trend.is-rising { color: #7dd3fc; }
+  .metric-trend.is-falling { color: #fda4af; }
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .metric-trend.is-rising { color: #7dd3fc; }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .metric-trend.is-falling { color: #fda4af; }
+:root:has(> head > meta[name="color-scheme"][content="light"]) .metric-trend.is-rising { color: #0284c7; }
+:root:has(> head > meta[name="color-scheme"][content="light"]) .metric-trend.is-falling { color: #e11d48; }
 
 /* Hourly Precip + Temp Bars */
 .hourly-block {
@@ -2376,7 +2446,8 @@ input[type="range"].baric-range:focus-visible {
   .quality-pill.is-sharpening,
   .quality-pill.is-loading,
   .future-btn.is-on,
-  .wind-btn-group.is-on {
+  .wind-btn-group.is-on,
+  .isobars-btn.is-on {
     background: Highlight;
     color: HighlightText;
     border: 1px solid Highlight;
@@ -2521,9 +2592,15 @@ input[type="range"].baric-range:focus-visible {
   .actions-cluster .action-btn,
   .actions-cluster .pro-toggle-btn {
     height: 30px;
-    padding: 0 7px;
-    font-size: 12px;
-    gap: 4px;
+    padding: 0 6px;
+    font-size: 11.5px;
+    gap: 3px;
+  }
+
+  .actions-cluster .region-label {
+    max-width: 74px;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .actions-cluster .icon-btn,

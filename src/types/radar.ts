@@ -40,6 +40,8 @@ export interface WindGrid {
   u: Float32Array;
   /** Flattened [hour * rows * cols + row * cols + col], northward m/s */
   v: Float32Array;
+  /** Flattened [hour * rows * cols + row * cols + col], mean sea-level pressure in hPa */
+  pressureHpa: Float32Array;
   maxSpeedMs: number;
   altitude: WindAltitude;
   fetchedAtMs: number;
@@ -138,6 +140,7 @@ export interface CursorTelemetry {
   windSpeedKmh?: number | null;
   windDirectionDeg?: number | null;
   windAltitude?: WindAltitude;
+  pressureHpa?: number | null;
 }
 
 export interface WeatherAlertFeature {
@@ -170,6 +173,8 @@ export interface PointWeather {
   windDirectionDeg: number;
   windGustKmh: number;
   precipMm: number;
+  pressureHpa?: number | null;
+  pressureTrend?: 'rising' | 'falling' | 'steady';
   weatherCode: number;
   isDay: boolean;
   hourly: Array<{
