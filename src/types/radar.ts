@@ -226,11 +226,57 @@ export interface SearchResult {
   station?: RadarStation;
 }
 
+export type StormSeverityTier = 'tvs' | 'meso' | 'hail' | 'strong' | 'cell';
+
+export interface StormCellAttribute {
+  id: string;
+  nexrad: string;
+  stationId: string;
+  stormId: string;
+  lat: number;
+  lon: number;
+  azimuthDeg: number;
+  rangeNm: number;
+  tvs: 'TVS' | 'ETVS' | 'NONE';
+  meso: number | null;
+  posh: number;
+  poh: number;
+  maxHailIn: number;
+  vil: number;
+  maxDbz: number;
+  maxDbzHeightKft: number;
+  topKft: number;
+  /** Meteorological FROM direction in degrees [0, 360) */
+  motionFromDeg: number;
+  /** Travel TO bearing in degrees [0, 360) */
+  motionToDeg: number;
+  speedKt: number;
+  validIso: string;
+  severityTier: StormSeverityTier;
+  color: string;
+  badgeLabel: string;
+}
+
+export interface StormTracksBundle {
+  cells: StormCellAttribute[];
+  cellsById: Record<string, StormCellAttribute>;
+  cellsGeoJson: GeoJSON.FeatureCollection;
+  tracksGeoJson: GeoJSON.FeatureCollection;
+  conesGeoJson: GeoJSON.FeatureCollection;
+  waypointsGeoJson: GeoJSON.FeatureCollection;
+  tvsCount: number;
+  mesoCount: number;
+  hailCount: number;
+  fetchedAtMs: number;
+}
+
 export interface OverlayState {
   satellite: SatelliteMode;
   nwsAlerts: boolean;
   spcOutlook: boolean;
   stormReports: boolean;
+  stormTracks: boolean;
+  lightning: boolean;
   radarDomes: boolean;
   rangeRings: boolean;
 }

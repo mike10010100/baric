@@ -26,6 +26,8 @@ export interface ParsedUrlState {
   satellite?: SatelliteMode;
   spcOutlook?: boolean;
   stormReports?: boolean;
+  stormTracks?: boolean;
+  lightning?: boolean;
   radarDomes?: boolean;
   rangeRings?: boolean;
   compositeMode?: CompositeMode;
@@ -200,6 +202,18 @@ export function parseUrlHash(hash: string): ParsedUrlState {
     out.hasAnyParam = true;
   }
 
+  const tracksVal = parseBoolParam(params.get('tracks'));
+  if (tracksVal !== undefined) {
+    out.stormTracks = tracksVal;
+    out.hasAnyParam = true;
+  }
+
+  const ltgVal = parseBoolParam(params.get('ltg'));
+  if (ltgVal !== undefined) {
+    out.lightning = ltgVal;
+    out.hasAnyParam = true;
+  }
+
   const domesVal = parseBoolParam(params.get('domes'));
   if (domesVal !== undefined) {
     out.radarDomes = domesVal;
@@ -319,6 +333,8 @@ export function serializeUrlHash(state: ShareableAppState): string {
   if (state.overlays.satellite !== 'off') parts.push(`sat=${state.overlays.satellite}`);
   if (state.overlays.spcOutlook) parts.push('spc=1');
   if (state.overlays.stormReports) parts.push('lsr=1');
+  if (state.overlays.stormTracks) parts.push('tracks=1');
+  if (state.overlays.lightning) parts.push('ltg=1');
   if (state.proMode && !state.overlays.radarDomes) parts.push('domes=0');
   if (state.proMode && !state.overlays.rangeRings) parts.push('rings=0');
   if (state.compositeMode !== 'unified') parts.push(`mode=${state.compositeMode}`);

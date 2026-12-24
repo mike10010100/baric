@@ -15,6 +15,10 @@ import type {
   IsobarWorkerRequest,
   IsobarWorkerResponse,
 } from '../providers/isobarWorker';
+import {
+  buildBaricGlmTileUrl,
+  registerBaricGlmProtocol,
+} from '../providers/lightning';
 import { SATELLITE_LAYERS } from '../providers/satellite';
 import {
   buildBaricTileUrl,
@@ -40,6 +44,8 @@ import type {
   RadarStation,
   ResolvedTheme,
   SingleSiteProduct,
+  StormCellAttribute,
+  StormTracksBundle,
   TdwrProduct,
   TimelineFrame,
   UnitsSystem,
@@ -93,6 +99,9 @@ interface RadarMapProps {
   alertsList: WeatherAlertFeature[];
   spcGeoJson: GeoJSON.FeatureCollection | null;
   lsrGeoJson: GeoJSON.FeatureCollection | null;
+  stormTracksBundle: StormTracksBundle | null;
+  selectedStormCellId: string | null;
+  lightningBucket: number;
   selectedPin: { lat: number; lon: number } | null;
   userLocation: { lat: number; lon: number } | null;
   measureMode: boolean;
@@ -105,6 +114,7 @@ interface RadarMapProps {
   onMapClick: (lat: number, lon: number) => void;
   onSelectStation: (station: RadarStation) => void;
   onSelectAlert: (alert: WeatherAlertFeature) => void;
+  onSelectStormCell: (cell: StormCellAttribute | null) => void;
   onTelemetryChange: (telemetry: CursorTelemetry | null) => void;
   onFrameReadinessChange: (readyIndices: number[]) => void;
   onPlaybackFrameChange: (index: number) => void;
@@ -121,6 +131,21 @@ const CA_PREFIX = 'baric-ca-frame-';
 const HIRES_ACTIVE = 'baric-comp-hires';
 const SAT_SOURCE = 'baric-satellite-src';
 const SAT_LAYER = 'baric-satellite-layer';
+const GLM_SOURCE = 'baric-glm-lightning-src';
+const GLM_LAYER = 'baric-glm-lightning-layer';
+const STORM_CONES_SOURCE = 'baric-storm-cones-src';
+const STORM_CONES_FILL = 'baric-storm-cones-fill';
+const STORM_CONES_LINE = 'baric-storm-cones-line';
+const STORM_TRACKS_SOURCE = 'baric-storm-tracks-src';
+const STORM_TRACKS_CASING = 'baric-storm-tracks-casing';
+const STORM_TRACKS_LINE = 'baric-storm-tracks-line';
+const STORM_WAYPOINTS_SOURCE = 'baric-storm-waypoints-src';
+const STORM_WAYPOINTS_DOT = 'baric-storm-waypoints-dot';
+const STORM_WAYPOINTS_LABEL = 'baric-storm-waypoints-label';
+const STORM_CELLS_SOURCE = 'baric-storm-cells-src';
+const STORM_CELLS_HALO = 'baric-storm-cells-halo';
+const STORM_CELLS_DOT = 'baric-storm-cells-dot';
+const STORM_CELLS_LABEL = 'baric-storm-cells-label';
 const ISOBARS_SOURCE = 'baric-isobars-src';
 const ISOBARS_LINE = 'baric-isobars-line';
 const ISOBARS_LABEL = 'baric-isobars-label';
@@ -245,6 +270,9 @@ export function RadarMap(props: RadarMapProps) {
     alertsGeoJson,
     spcGeoJson,
     lsrGeoJson,
+    stormTracksBundle,
+    selectedStormCellId,
+    lightningBucket,
     selectedPin,
     userLocation,
     measureMode,
@@ -297,6 +325,7 @@ export function RadarMap(props: RadarMapProps) {
   // 1. Initialize MapLibre once
   useEffect(() => {
     registerBaricTileProtocol();
+    registerBaricGlmProtocol();
     if (!containerRef.current) return;
 
     const map = new maplibregl.Map({
@@ -324,7 +353,7 @@ export function RadarMap(props: RadarMapProps) {
       new maplibregl.AttributionControl({
         compact: true,
         customAttribution:
-          'NOAA NEXRAD · ECCC GeoMet · IEM · NWS · Open-Meteo (CC BY 4.0) · OpenFreeMap',
+          'NOAA NEXRAD · GOES GLM (UW SSEC) · ECCC GeoMet · IEM · NWS · Open-Meteo (CC BY 4.0) · OpenFreeMap',
       }),
       'bottom-right',
     );
@@ -353,14 +382,29 @@ export function RadarMap(props: RadarMapProps) {
       isobarWorkerRef.current = isoWorker;
     }
 
-    // Interactive click handler (measure mode > stations > alerts > point weather)
+    // Interactive click handler (measure mode > storm cells > stations > alerts > point weather)
     map.on('click', (e) => {
       const cur = latestRef.current;
       if (cur.measureMode) {
         cur.onMeasureClick?.({ lat: e.lngLat.lat, lon: e.lngLat.lng });
         return;
       }
-      // 1. Check radar station pins first
+      // 1. Check active NEXRAD storm cell markers first
+      if (cur.overlays.stormTracks && cur.stormTracksBundle && map.getLayer(STORM_CELLS_DOT)) {
+        const cellHits = map.queryRenderedFeatures(e.point, {
+          layers: [STORM_CELLS_DOT, STORM_CELLS_HALO],
+        });
+        const cellId = cellHits[0]?.properties?.id as string | undefined;
+        if (cellId) {
+          const found = cur.stormTracksBundle.cellsById[cellId];
+          if (found) {
+            cur.onSelectStormCell(found);
+            return;
+          }
+        }
+      }
+
+      // 2. Check radar station pins
       if (map.getLayer(STATIONS_DOT)) {
         const hits = map.queryRenderedFeatures(e.point, {
           layers: [STATIONS_DOT, STATIONS_GLOW],
@@ -375,7 +419,7 @@ export function RadarMap(props: RadarMapProps) {
         }
       }
 
-      // 2. Check NWS alert polygons
+      // 3. Check NWS alert polygons
       if (cur.overlays.nwsAlerts && map.getLayer(ALERTS_FILL)) {
         const alertHits = map.queryRenderedFeatures(e.point, {
           layers: [ALERTS_FILL],
@@ -390,7 +434,8 @@ export function RadarMap(props: RadarMapProps) {
         }
       }
 
-      // 3. Otherwise inspect local weather at clicked point
+      // 4. Otherwise inspect local weather at clicked point
+      cur.onSelectStormCell(null);
       cur.onMapClick(e.lngLat.lat, e.lngLat.lng);
     });
 
@@ -403,6 +448,9 @@ export function RadarMap(props: RadarMapProps) {
       } else {
         // Pointer styling on interactive features
         const interactiveLayers: string[] = [];
+        if (cur.overlays.stormTracks && map.getLayer(STORM_CELLS_DOT)) {
+          interactiveLayers.push(STORM_CELLS_DOT, STORM_CELLS_HALO);
+        }
         if (map.getLayer(STATIONS_DOT)) interactiveLayers.push(STATIONS_DOT);
         if (cur.overlays.nwsAlerts && map.getLayer(ALERTS_FILL)) {
           interactiveLayers.push(ALERTS_FILL);
@@ -1203,12 +1251,13 @@ export function RadarMap(props: RadarMapProps) {
     overlays.rangeRings,
   ]);
 
-  // 5. Synchronize GOES satellite, NWS alerts, SPC outlooks, LSRs, Radar domes, User beacon, Selected pin
+  // 5. Synchronize GOES satellite, GLM lightning, NEXRAD storm tracks, NWS alerts, SPC outlooks, LSRs, Radar domes, User beacon, Selected pin
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !styleReadyRef.current) return;
     syncOverlaysAndVectors(map, anchorLayerRef.current, latestRef.current);
   }, [
+    theme,
     proMode,
     overlays,
     stations,
@@ -1216,6 +1265,9 @@ export function RadarMap(props: RadarMapProps) {
     alertsGeoJson,
     spcGeoJson,
     lsrGeoJson,
+    stormTracksBundle,
+    selectedStormCellId,
+    lightningBucket,
     selectedPin,
     userLocation,
     measureMode,
@@ -1532,6 +1584,271 @@ function setupOverlayLayers(
         'circle-color': ['coalesce', ['get', '_color'], '#38bdf8'],
         'circle-stroke-color': '#09101c',
         'circle-stroke-width': 1.5,
+      },
+    });
+  }
+
+  // NEXRAD Storm Motion Uncertainty Cones (+15m / +30m / +45m)
+  if (!map.getSource(STORM_CONES_SOURCE)) {
+    map.addSource(STORM_CONES_SOURCE, { type: 'geojson', data: emptyFc });
+    map.addLayer({
+      id: STORM_CONES_FILL,
+      type: 'fill',
+      source: STORM_CONES_SOURCE,
+      layout: { visibility: 'none' },
+      paint: {
+        'fill-color': ['coalesce', ['get', 'color'], '#fbbf24'],
+        'fill-opacity': [
+          'step',
+          ['zoom'],
+          ['case', ['>=', ['get', 'rank'], 3], 0.12, 0],
+          4.8,
+          ['case', ['>=', ['get', 'rank'], 3], 0.14, 0.08],
+        ],
+      },
+    });
+    map.addLayer({
+      id: STORM_CONES_LINE,
+      type: 'line',
+      source: STORM_CONES_SOURCE,
+      layout: { visibility: 'none' },
+      paint: {
+        'line-color': ['coalesce', ['get', 'color'], '#fbbf24'],
+        'line-width': 1.1,
+        'line-dasharray': [3, 2.5],
+        'line-opacity': [
+          'step',
+          ['zoom'],
+          ['case', ['>=', ['get', 'rank'], 3], 0.55, 0],
+          4.5,
+          ['case', ['>=', ['get', 'rank'], 3], 0.6, 0.36],
+        ],
+      },
+    });
+  }
+
+  // NEXRAD Storm Motion Projected Tracks (now -> +15m -> +30m -> +45m)
+  if (!map.getSource(STORM_TRACKS_SOURCE)) {
+    const isDark = theme === 'dark';
+    map.addSource(STORM_TRACKS_SOURCE, { type: 'geojson', data: emptyFc });
+    map.addLayer({
+      id: STORM_TRACKS_CASING,
+      type: 'line',
+      source: STORM_TRACKS_SOURCE,
+      layout: { visibility: 'none', 'line-cap': 'round', 'line-join': 'round' },
+      paint: {
+        'line-color': isDark ? 'rgba(6, 13, 26, 0.85)' : 'rgba(255, 255, 255, 0.92)',
+        'line-width': [
+          'step',
+          ['zoom'],
+          ['case', ['>=', ['get', 'rank'], 3], 4.2, ['>=', ['get', 'rank'], 2], 3.2, 0],
+          6.0,
+          ['case', ['>=', ['get', 'rank'], 3], 4.6, 3.4],
+        ],
+      },
+    });
+    map.addLayer({
+      id: STORM_TRACKS_LINE,
+      type: 'line',
+      source: STORM_TRACKS_SOURCE,
+      layout: { visibility: 'none', 'line-cap': 'round', 'line-join': 'round' },
+      paint: {
+        'line-color': ['coalesce', ['get', 'color'], '#38bdf8'],
+        'line-width': [
+          'step',
+          ['zoom'],
+          ['case', ['>=', ['get', 'rank'], 3], 2.2, ['>=', ['get', 'rank'], 2], 1.5, 0],
+          6.0,
+          ['case', ['>=', ['get', 'rank'], 3], 2.4, 1.7],
+        ],
+        'line-opacity': 0.92,
+      },
+    });
+  }
+
+  // Forecast Track Waypoints (+15m, +30m, +45m)
+  if (!map.getSource(STORM_WAYPOINTS_SOURCE)) {
+    const isDark = theme === 'dark';
+    map.addSource(STORM_WAYPOINTS_SOURCE, { type: 'geojson', data: emptyFc });
+    map.addLayer({
+      id: STORM_WAYPOINTS_DOT,
+      type: 'circle',
+      source: STORM_WAYPOINTS_SOURCE,
+      layout: { visibility: 'none' },
+      paint: {
+        'circle-radius': [
+          'step',
+          ['zoom'],
+          ['case', ['>=', ['get', 'rank'], 3], 2.6, 0],
+          5.6,
+          ['case', ['>=', ['get', 'rank'], 2], 2.8, 0],
+          6.6,
+          2.6,
+        ],
+        'circle-color': isDark ? '#f8fafc' : '#0f172a',
+        'circle-stroke-color': ['coalesce', ['get', 'color'], '#38bdf8'],
+        'circle-stroke-width': 1.4,
+      },
+    });
+    map.addLayer({
+      id: STORM_WAYPOINTS_LABEL,
+      type: 'symbol',
+      source: STORM_WAYPOINTS_SOURCE,
+      minzoom: 7.2,
+      layout: {
+        visibility: 'none',
+        'text-field': ['get', 'label'],
+        'text-font': ['Noto Sans Regular'],
+        'text-size': 9.5,
+        'text-offset': [0, 1.15],
+        'text-allow-overlap': false,
+      },
+      paint: {
+        'text-color': isDark ? '#e2e8f0' : '#0f172a',
+        'text-halo-color': isDark
+          ? 'rgba(6, 13, 26, 0.92)'
+          : 'rgba(255, 255, 255, 0.94)',
+        'text-halo-width': 1.5,
+      },
+    });
+  }
+
+  // NEXRAD Storm Cell Attributes (TVS, Mesocyclone, Hail Size & Cell ID markers)
+  if (!map.getSource(STORM_CELLS_SOURCE)) {
+    const isDark = theme === 'dark';
+    map.addSource(STORM_CELLS_SOURCE, { type: 'geojson', data: emptyFc });
+    map.addLayer({
+      id: STORM_CELLS_HALO,
+      type: 'circle',
+      source: STORM_CELLS_SOURCE,
+      layout: { visibility: 'none' },
+      paint: {
+        'circle-radius': [
+          'step',
+          ['zoom'],
+          [
+            'case',
+            ['==', ['get', 'selected'], 1],
+            15,
+            ['>=', ['get', 'rank'], 5],
+            13,
+            ['>=', ['get', 'rank'], 4],
+            10.5,
+            ['>=', ['get', 'rank'], 3],
+            9.5,
+            0,
+          ],
+          6.0,
+          [
+            'case',
+            ['==', ['get', 'selected'], 1],
+            16,
+            ['>=', ['get', 'rank'], 5],
+            14,
+            ['>=', ['get', 'rank'], 4],
+            11.5,
+            ['>=', ['get', 'rank'], 3],
+            10.5,
+            ['>=', ['get', 'rank'], 2],
+            8.5,
+            0,
+          ],
+        ],
+        'circle-color': ['coalesce', ['get', 'color'], '#38bdf8'],
+        'circle-opacity': [
+          'case',
+          ['==', ['get', 'selected'], 1],
+          0.38,
+          ['>=', ['get', 'rank'], 5],
+          0.34,
+          0.22,
+        ],
+        'circle-stroke-color': ['coalesce', ['get', 'color'], '#38bdf8'],
+        'circle-stroke-width': ['case', ['==', ['get', 'selected'], 1], 2, 1],
+        'circle-stroke-opacity': ['case', ['==', ['get', 'selected'], 1], 0.95, 0.55],
+      },
+    });
+    map.addLayer({
+      id: STORM_CELLS_DOT,
+      type: 'circle',
+      source: STORM_CELLS_SOURCE,
+      layout: { visibility: 'none' },
+      paint: {
+        'circle-radius': [
+          'step',
+          ['zoom'],
+          [
+            'case',
+            ['>=', ['get', 'rank'], 5],
+            6.8,
+            ['>=', ['get', 'rank'], 4],
+            5.6,
+            ['>=', ['get', 'rank'], 3],
+            5.2,
+            ['>=', ['get', 'rank'], 2],
+            4.0,
+            0,
+          ],
+          6.2,
+          [
+            'case',
+            ['>=', ['get', 'rank'], 5],
+            7.5,
+            ['>=', ['get', 'rank'], 4],
+            6.2,
+            ['>=', ['get', 'rank'], 3],
+            5.8,
+            ['>=', ['get', 'rank'], 2],
+            4.6,
+            3.8,
+          ],
+        ],
+        'circle-color': ['coalesce', ['get', 'color'], '#38bdf8'],
+        'circle-stroke-color': isDark ? '#060d1a' : '#ffffff',
+        'circle-stroke-width': 1.6,
+      },
+    });
+    map.addLayer({
+      id: STORM_CELLS_LABEL,
+      type: 'symbol',
+      source: STORM_CELLS_SOURCE,
+      layout: {
+        visibility: 'none',
+        'text-field': ['get', 'badgeLabel'],
+        'text-font': ['Noto Sans Bold'],
+        'text-size': [
+          'case',
+          ['>=', ['get', 'rank'], 5],
+          11.5,
+          ['>=', ['get', 'rank'], 3],
+          10.5,
+          9.5,
+        ],
+        'text-offset': [0, -1.35],
+        'text-allow-overlap': false,
+        'text-padding': 4,
+        'symbol-sort-key': ['-', 10, ['coalesce', ['get', 'rank'], 1]],
+      },
+      paint: {
+        'text-color': [
+          'case',
+          ['>=', ['get', 'rank'], 3],
+          ['coalesce', ['get', 'color'], '#f8fafc'],
+          isDark ? '#f1f5f9' : '#0f172a',
+        ],
+        'text-halo-color': isDark
+          ? 'rgba(6, 13, 26, 0.94)'
+          : 'rgba(255, 255, 255, 0.96)',
+        'text-halo-width': 2.2,
+        'text-opacity': [
+          'step',
+          ['zoom'],
+          ['case', ['>=', ['get', 'rank'], 3], 1, 0],
+          5.2,
+          ['case', ['>=', ['get', 'rank'], 2], 1, 0],
+          6.8,
+          1,
+        ],
       },
     });
   }
@@ -2126,6 +2443,7 @@ function syncOverlaysAndVectors(
   props: RadarMapProps,
 ): void {
   const {
+    theme,
     proMode,
     overlays,
     stations,
@@ -2133,12 +2451,47 @@ function syncOverlaysAndVectors(
     alertsGeoJson,
     spcGeoJson,
     lsrGeoJson,
+    stormTracksBundle,
+    selectedStormCellId,
+    lightningBucket,
     selectedPin,
     userLocation,
     measureMode,
     measurePoints,
     measurePreview,
   } = props;
+
+  // GOES-19 / GOES-18 GLM Lightning Flash Extent Density (above radar, below city labels & alerts)
+  if (!overlays.lightning) {
+    if (map.getLayer(GLM_LAYER)) map.removeLayer(GLM_LAYER);
+    if (map.getSource(GLM_SOURCE)) map.removeSource(GLM_SOURCE);
+  } else {
+    const glmUrl = buildBaricGlmTileUrl(theme, lightningBucket);
+    const existingGlm = map.getSource(GLM_SOURCE) as unknown as { tiles?: string[] } | undefined;
+    if (existingGlm?.tiles?.[0] !== glmUrl || !map.getLayer(GLM_LAYER)) {
+      if (map.getLayer(GLM_LAYER)) map.removeLayer(GLM_LAYER);
+      if (map.getSource(GLM_SOURCE)) map.removeSource(GLM_SOURCE);
+      map.addSource(GLM_SOURCE, {
+        type: 'raster',
+        tiles: [glmUrl],
+        tileSize: 256,
+        maxzoom: 7,
+      });
+      map.addLayer(
+        {
+          id: GLM_LAYER,
+          type: 'raster',
+          source: GLM_SOURCE,
+          paint: {
+            'raster-opacity': theme === 'dark' ? 0.96 : 0.92,
+            'raster-fade-duration': 150,
+            'raster-resampling': 'linear',
+          },
+        },
+        anchor,
+      );
+    }
+  }
 
   // Satellite (beneath composite radar frames)
   const firstCompLayer = map.getLayer(`${COMP_PREFIX}0`) ? `${COMP_PREFIX}0` : anchor;
@@ -2196,6 +2549,44 @@ function syncOverlaysAndVectors(
     if (lsrGeoJson) lsrSrc.setData(lsrGeoJson);
     const vis = proMode && overlays.stormReports ? 'visible' : 'none';
     map.setLayoutProperty(LSR_LAYER, 'visibility', vis);
+  }
+
+  // NEXRAD Storm Tracks, Uncertainty Cones, Waypoints & Cell Badges (Hail / Meso / TVS)
+  const stormVis = overlays.stormTracks && stormTracksBundle ? 'visible' : 'none';
+  const conesSrc = map.getSource(STORM_CONES_SOURCE) as maplibregl.GeoJSONSource | undefined;
+  const tracksSrc = map.getSource(STORM_TRACKS_SOURCE) as maplibregl.GeoJSONSource | undefined;
+  const wpSrc = map.getSource(STORM_WAYPOINTS_SOURCE) as maplibregl.GeoJSONSource | undefined;
+  const cellsSrc = map.getSource(STORM_CELLS_SOURCE) as maplibregl.GeoJSONSource | undefined;
+
+  if (stormTracksBundle) {
+    conesSrc?.setData(stormTracksBundle.conesGeoJson);
+    tracksSrc?.setData(stormTracksBundle.tracksGeoJson);
+    wpSrc?.setData(stormTracksBundle.waypointsGeoJson);
+    if (cellsSrc) {
+      cellsSrc.setData({
+        type: 'FeatureCollection',
+        features: stormTracksBundle.cellsGeoJson.features.map((f) => ({
+          ...f,
+          properties: {
+            ...(f.properties ?? {}),
+            selected: f.properties?.id === selectedStormCellId ? 1 : 0,
+          },
+        })),
+      });
+    }
+  }
+  for (const lid of [
+    STORM_CONES_FILL,
+    STORM_CONES_LINE,
+    STORM_TRACKS_CASING,
+    STORM_TRACKS_LINE,
+    STORM_WAYPOINTS_DOT,
+    STORM_WAYPOINTS_LABEL,
+    STORM_CELLS_HALO,
+    STORM_CELLS_DOT,
+    STORM_CELLS_LABEL,
+  ]) {
+    if (map.getLayer(lid)) map.setLayoutProperty(lid, 'visibility', stormVis);
   }
 
   // Radar Domes (shown in Pro mode when toggle is enabled)

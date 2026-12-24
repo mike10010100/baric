@@ -4,6 +4,7 @@ import { InstallBanner } from './components/InstallBanner';
 import { LocationDrawer } from './components/LocationDrawer';
 import { MeasureBar } from './components/MeasureBar';
 import { ProDock } from './components/ProDock';
+import { StormCellCard } from './components/StormCellCard';
 import { TelemetryBar } from './components/TelemetryBar';
 import { TimelineDock } from './components/TimelineDock';
 import { TopBar } from './components/TopBar';
@@ -18,7 +19,9 @@ import {
   fetchSpcDay1Outlook,
   findAlertsAtPoint,
 } from './providers/alerts';
+import { clearBaricGlmCache } from './providers/lightning';
 import { computePrecipEta } from './providers/precipEta';
+import { fetchNexradStormTracks } from './providers/stormTracks';
 import {
   buildForecastFrames,
   buildInitialTimeline,
@@ -57,6 +60,8 @@ import type {
   SavedLocation,
   SearchResult,
   SingleSiteProduct,
+  StormCellAttribute,
+  StormTracksBundle,
   TdwrProduct,
   TimelineFrame,
   UnitsSystem,
@@ -248,6 +253,8 @@ export function App() {
     nwsAlerts: initialUrl.nwsAlerts ?? true,
     spcOutlook: initialUrl.spcOutlook ?? false,
     stormReports: initialUrl.stormReports ?? false,
+    stormTracks: initialUrl.stormTracks ?? false,
+    lightning: initialUrl.lightning ?? false,
     radarDomes: initialUrl.radarDomes ?? true,
     rangeRings: initialUrl.rangeRings ?? true,
   });
@@ -258,6 +265,11 @@ export function App() {
   const [alertsGeoJson, setAlertsGeoJson] = useState<GeoJSON.FeatureCollection | null>(null);
   const [spcGeoJson, setSpcGeoJson] = useState<GeoJSON.FeatureCollection | null>(null);
   const [lsrGeoJson, setLsrGeoJson] = useState<GeoJSON.FeatureCollection | null>(null);
+  const [stormTracksBundle, setStormTracksBundle] = useState<StormTracksBundle | null>(null);
+  const [selectedStormCell, setSelectedStormCell] = useState<StormCellAttribute | null>(null);
+  const [lightningBucket, setLightningBucket] = useState<number>(() =>
+    Math.floor(Date.now() / 120_000),
+  );
 
   // Pro Single-Site State (WSR-88D Level II Web Worker + FAA TDWR)
   const [selectedStation, setSelectedStation] = useState<RadarStation | null>(null);
@@ -301,6 +313,10 @@ export function App() {
   const pageVisibleRef = useRef(true);
   const futureEnabledRef = useRef(futureEnabled);
   futureEnabledRef.current = futureEnabled;
+  const stormTracksEnabledRef = useRef(overlays.stormTracks);
+  stormTracksEnabledRef.current = overlays.stormTracks;
+  const lightningEnabledRef = useRef(overlays.lightning);
+  lightningEnabledRef.current = overlays.lightning;
 
   // Sync <meta name="color-scheme">, <meta name="theme-color">, localStorage & cross-tab storage
   useEffect(() => {
@@ -392,6 +408,18 @@ export function App() {
     if (clearCache) {
       setTimelineLoading(true);
       clearBaricTileCache();
+      clearBaricGlmCache();
+    }
+    if (lightningEnabledRef.current || clearCache) {
+      setLightningBucket(Math.floor(Date.now() / 120_000));
+    }
+    if (stormTracksEnabledRef.current) {
+      fetchNexradStormTracks()
+        .then((bundle) => {
+          setStormTracksBundle(bundle);
+          setSelectedStormCell((prev) => (prev ? bundle.cellsById[prev.id] ?? null : null));
+        })
+        .catch(() => {});
     }
     try {
       const nextFrames = await fetchRadarTimeline(10);
@@ -515,6 +543,43 @@ export function App() {
     }
   }, [proMode, overlays.stormReports, lsrGeoJson]);
 
+  // On-demand fetch & 3-minute visibility-aware refresh for live IEM NEXRAD Storm Tracks
+  useEffect(() => {
+    if (!overlays.stormTracks) {
+      setSelectedStormCell(null);
+      return;
+    }
+    const ctrl = new AbortController();
+    const loadTracks = () => {
+      fetchNexradStormTracks(ctrl.signal)
+        .then((bundle) => {
+          setStormTracksBundle(bundle);
+          setSelectedStormCell((prev) => (prev ? bundle.cellsById[prev.id] ?? null : null));
+        })
+        .catch(() => {});
+    };
+    loadTracks();
+    const timer = window.setInterval(() => {
+      if (pageVisibleRef.current) loadTracks();
+    }, 3 * 60 * 1000);
+    return () => {
+      ctrl.abort();
+      window.clearInterval(timer);
+    };
+  }, [overlays.stormTracks]);
+
+  // Keep GLM Lightning fresh every 2 minutes while active and tab is visible
+  useEffect(() => {
+    if (!overlays.lightning) return;
+    setLightningBucket(Math.floor(Date.now() / 120_000));
+    const timer = window.setInterval(() => {
+      if (pageVisibleRef.current) {
+        setLightningBucket(Math.floor(Date.now() / 120_000));
+      }
+    }, 2 * 60 * 1000);
+    return () => window.clearInterval(timer);
+  }, [overlays.lightning]);
+
   // Dedicated NEXRAD Level II Web Worker
   useEffect(() => {
     const worker = new Worker(
@@ -628,6 +693,10 @@ export function App() {
         });
       } else if (e.key.toLowerCase() === 'f' && !e.metaKey && !e.ctrlKey) {
         handleToggleFuture();
+      } else if (e.key.toLowerCase() === 't' && !e.metaKey && !e.ctrlKey) {
+        setOverlays((o) => ({ ...o, stormTracks: !o.stormTracks }));
+      } else if (e.key.toLowerCase() === 'l' && !e.metaKey && !e.ctrlKey) {
+        setOverlays((o) => ({ ...o, lightning: !o.lightning }));
       } else if (e.key === 'Escape') {
         if (measureMode) {
           setMeasureMode(false);
@@ -635,6 +704,7 @@ export function App() {
           setMeasurePreview(null);
           return;
         }
+        setSelectedStormCell(null);
         setPointWeather(null);
         setSelectedPin(null);
         setWeatherError(null);
@@ -699,6 +769,7 @@ export function App() {
   const inspectPoint = useCallback(
     (lat: number, lon: number, labelOverride?: string) => {
       urlDirtyRef.current = true;
+      setSelectedStormCell(null);
       setSelectedPin({ lat, lon });
       setWeatherLoading(true);
       setWeatherError(null);
@@ -1098,6 +1169,9 @@ export function App() {
         alertsList={alertsList}
         spcGeoJson={spcGeoJson}
         lsrGeoJson={lsrGeoJson}
+        stormTracksBundle={stormTracksBundle}
+        selectedStormCellId={selectedStormCell?.id ?? null}
+        lightningBucket={lightningBucket}
         selectedPin={selectedPin}
         userLocation={userLocation}
         measureMode={measureMode}
@@ -1110,6 +1184,14 @@ export function App() {
         onMapClick={(lat, lon) => inspectPoint(lat, lon)}
         onSelectStation={handleSelectStation}
         onSelectAlert={setActiveAlert}
+        onSelectStormCell={(cell) => {
+          setSelectedStormCell(cell);
+          if (cell) {
+            setPointWeather(null);
+            setSelectedPin(null);
+            setWeatherError(null);
+          }
+        }}
         onTelemetryChange={setTelemetry}
         onFrameReadinessChange={setReadyFrames}
         onPlaybackFrameChange={setActiveFrameIndex}
@@ -1163,6 +1245,14 @@ export function App() {
         onToggleStormBloom={() => setStormBloom((v) => !v)}
         measureMode={measureMode}
         onToggleMeasureMode={handleToggleMeasureMode}
+        stormTracksEnabled={overlays.stormTracks}
+        onToggleStormTracks={() =>
+          setOverlays((o) => ({ ...o, stormTracks: !o.stormTracks }))
+        }
+        lightningEnabled={overlays.lightning}
+        onToggleLightning={() =>
+          setOverlays((o) => ({ ...o, lightning: !o.lightning }))
+        }
         canInstallPwa={!isStandalonePwa && installPromptEvent !== null}
         isStandalonePwa={isStandalonePwa}
         onInstallPwa={handleInstallPwa}
@@ -1187,7 +1277,14 @@ export function App() {
         canInstallPwa={!isStandalonePwa && installPromptEvent !== null}
         isStandalonePwa={isStandalonePwa}
         suppressed={
-          Boolean(pointWeather || weatherLoading || weatherError || activeAlert || measureMode)
+          Boolean(
+            pointWeather ||
+              weatherLoading ||
+              weatherError ||
+              activeAlert ||
+              selectedStormCell ||
+              measureMode,
+          )
         }
         proMode={proMode}
         onInstallPwa={handleInstallPwa}
@@ -1210,6 +1307,13 @@ export function App() {
           onChangePalette={setPalette}
           overlays={overlays}
           onUpdateOverlays={(patch) => setOverlays((o) => ({ ...o, ...patch }))}
+          stormSevereCount={
+            stormTracksBundle
+              ? stormTracksBundle.tvsCount +
+                stormTracksBundle.mesoCount +
+                stormTracksBundle.hailCount
+              : 0
+          }
           windEnabled={windEnabled}
           onToggleWind={() => setWindEnabled((v) => !v)}
           windAltitude={windAltitude}
@@ -1244,6 +1348,17 @@ export function App() {
           onSelectTdwrProduct={setTdwrProduct}
         />
       )}
+
+      <StormCellCard
+        cell={selectedStormCell}
+        units={units}
+        stations={stations}
+        onClose={() => setSelectedStormCell(null)}
+        onInspectStation={(st, moment) => {
+          setSelectedStormCell(null);
+          handleSelectStation(st, { moment });
+        }}
+      />
 
       <LocationDrawer
         weather={pointWeather}

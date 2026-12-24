@@ -1,0 +1,306 @@
+import * as maplibregl from 'maplibre-gl';
+import type { ResolvedTheme } from '../types/radar';
+import { tileToGeoBounds, type GeoBounds } from './registry';
+
+const REALEARTH_BASE = 'https://realearth.ssec.wisc.edu/tiles';
+const GOES_EAST_PRODUCT = 'GOESEastGLMFEDRadC';
+const GOES_WEST_PRODUCT = 'GOESWestGLMFEDRadC';
+
+const GOES_EAST_BOUNDS: GeoBounds = { west: -126, south: 6, east: -28, north: 58 };
+const GOES_WEST_BOUNDS: GeoBounds = { west: -178, south: 6, east: -100, north: 65 };
+
+const TILE_PX = 256;
+const MAX_CACHE_ENTRIES = 96;
+
+// Pre-computed 1x1 fully transparent RGBA(0,0,0,0) PNG so empty/out-of-domain tiles resolve in 0ms
+const EMPTY_PNG_BYTES = Uint8Array.from(
+  atob(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=',
+  ),
+  (c) => c.charCodeAt(0),
+).buffer;
+
+const tileCache = new Map<string, ArrayBuffer>();
+let protocolRegistered = false;
+
+function intersects(a: GeoBounds, b: GeoBounds): boolean {
+  return a.west < b.east && a.east > b.west && a.south < b.north && a.north > b.south;
+}
+
+function evictCacheIfNeeded(): void {
+  while (tileCache.size > MAX_CACHE_ENTRIES) {
+    const oldest = tileCache.keys().next().value;
+    if (!oldest) break;
+    tileCache.delete(oldest);
+  }
+}
+
+/**
+ * Decodes UW-Madison SSEC RealEarth's jet colormap (dark blue -> blue -> cyan -> green -> yellow -> red)
+ * for GOES GLM Flash Extent Density into a continuous normalized intensity `t in [0.06, 1.0]`.
+ */
+function decodeRealEarthJetIntensity(r: number, g: number, b: number, a: number): number {
+  if (a < 20) return 0;
+  // Dark blue -> pure blue (1-2 flashes / 5 min)
+  if (r < 40 && g < 36 && b > 55) {
+    return 0.08 + (b / 255) * 0.14;
+  }
+  // Blue -> cyan
+  if (r < 52 && b >= g && b > 110) {
+    return 0.22 + (g / 255) * 0.22;
+  }
+  // Cyan -> green
+  if (r < 72 && g > 110) {
+    return 0.44 + (1 - b / 255) * 0.18;
+  }
+  // Green -> yellow
+  if (b < 88 && g >= r) {
+    return 0.62 + (r / 255) * 0.18;
+  }
+  // Yellow -> orange -> red (extreme lightning core)
+  if (b < 88 && r > g) {
+    return 0.8 + (1 - g / 255) * 0.2;
+  }
+  return 0.92;
+}
+
+function lerp(a: number, b: number, t: number): number {
+  return a + (b - a) * t;
+}
+
+/**
+ * Maps normalized GLM flash density [0..1] to luminous electric gold-to-white colors
+ * engineered to stand out cleanly above both rain (blue/purple) and snow (icy cyan-white).
+ */
+function mapGlmColor(
+  t: number,
+  theme: ResolvedTheme,
+): [number, number, number, number] {
+  if (theme === 'dark') {
+    // Translucent warm gold aura -> vivid electric yellow -> incandescent white-gold core
+    if (t < 0.26) {
+      const f = t / 0.26;
+      return [
+        250,
+        Math.round(lerp(194, 218, f)),
+        Math.round(lerp(20, 52, f)),
+        Math.round(lerp(72, 148, f)),
+      ];
+    }
+    if (t < 0.62) {
+      const f = (t - 0.26) / 0.36;
+      return [
+        254,
+        Math.round(lerp(218, 244, f)),
+        Math.round(lerp(52, 148, f)),
+        Math.round(lerp(148, 232, f)),
+      ];
+    }
+    const f = Math.min(1, (t - 0.62) / 0.38);
+    return [255, Math.round(lerp(244, 255, f)), Math.round(lerp(148, 250, f)), Math.round(lerp(232, 255, f))];
+  }
+
+  // Light mode: crisp translucent electric orange-gold -> vivid amber-yellow -> bright gold core
+  if (t < 0.26) {
+    const f = t / 0.26;
+    return [
+      Math.round(lerp(234, 245, f)),
+      Math.round(lerp(122, 158, f)),
+      Math.round(lerp(12, 18, f)),
+      Math.round(lerp(78, 156, f)),
+    ];
+  }
+  if (t < 0.62) {
+    const f = (t - 0.26) / 0.36;
+    return [
+      Math.round(lerp(245, 253, f)),
+      Math.round(lerp(158, 206, f)),
+      Math.round(lerp(18, 36, f)),
+      Math.round(lerp(156, 230, f)),
+    ];
+  }
+  const f = Math.min(1, (t - 0.62) / 0.38);
+  return [255, Math.round(lerp(206, 246, f)), Math.round(lerp(36, 150, f)), Math.round(lerp(230, 255, f))];
+}
+
+async function fetchTilePixels(
+  url: string,
+  signal?: AbortSignal,
+): Promise<Uint8ClampedArray | null> {
+  try {
+    const res = await fetch(url, { mode: 'cors', signal });
+    if (!res.ok) return null;
+    const blob = await res.blob();
+    if (blob.size < 120) return null; // RealEarth empty tile is 102 bytes
+    const bmp = await createImageBitmap(blob);
+    const canvas =
+      typeof OffscreenCanvas !== 'undefined'
+        ? new OffscreenCanvas(TILE_PX, TILE_PX)
+        : Object.assign(document.createElement('canvas'), {
+            width: TILE_PX,
+            height: TILE_PX,
+          });
+    const ctx = canvas.getContext('2d') as
+      | OffscreenCanvasRenderingContext2D
+      | CanvasRenderingContext2D
+      | null;
+    if (!ctx) {
+      bmp.close();
+      return null;
+    }
+    ctx.drawImage(bmp, 0, 0, TILE_PX, TILE_PX);
+    bmp.close();
+    return ctx.getImageData(0, 0, TILE_PX, TILE_PX).data;
+  } catch {
+    return null;
+  }
+}
+
+async function encodeRgbaToPng(rgba: Uint8ClampedArray): Promise<ArrayBuffer> {
+  if (typeof OffscreenCanvas !== 'undefined') {
+    const canvas = new OffscreenCanvas(TILE_PX, TILE_PX);
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      const img = new ImageData(new Uint8ClampedArray(rgba), TILE_PX, TILE_PX);
+      ctx.putImageData(img, 0, 0);
+      const blob = await canvas.convertToBlob({ type: 'image/png' });
+      return blob.arrayBuffer();
+    }
+  }
+  const canvas = document.createElement('canvas');
+  canvas.width = TILE_PX;
+  canvas.height = TILE_PX;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return EMPTY_PNG_BYTES.slice(0);
+  const img = new ImageData(new Uint8ClampedArray(rgba), TILE_PX, TILE_PX);
+  ctx.putImageData(img, 0, 0);
+  const blob = await new Promise<Blob | null>((resolve) =>
+    canvas.toBlob((b) => resolve(b), 'image/png'),
+  );
+  return blob ? blob.arrayBuffer() : EMPTY_PNG_BYTES.slice(0);
+}
+
+/**
+ * Builds a MapLibre raster tile URL template for Baric's fused GOES-19 + GOES-18 GLM Lightning layer.
+ */
+export function buildBaricGlmTileUrl(theme: ResolvedTheme, bucket: number): string {
+  return `baric-glm://${theme}/${bucket}/{z}/{x}/{y}`;
+}
+
+/**
+ * Registers the `baric-glm://` custom MapLibre protocol once.
+ * Fuses GOES-East (GOES-19) and GOES-West (GOES-18) GLM Flash Extent Density tiles from
+ * UW-Madison SSEC RealEarth (`Access-Control-Allow-Origin: *`) and recolors them into
+ * luminous electric gold-white flashes with theme-adaptive contrast.
+ */
+export function registerBaricGlmProtocol(): void {
+  if (protocolRegistered) return;
+  protocolRegistered = true;
+
+  maplibregl.addProtocol(
+    'baric-glm',
+    async (params, abortController): Promise<{ data: ArrayBuffer }> => {
+      const match = /^baric-glm:\/\/(dark|light)\/(\d+)\/(\d+)\/(\d+)\/(\d+)$/.exec(
+        params.url,
+      );
+      if (!match) return { data: EMPTY_PNG_BYTES.slice(0) };
+
+      const theme = match[1] as ResolvedTheme;
+      const bucket = match[2];
+      const z = Number(match[3]);
+      const x = Number(match[4]);
+      const y = Number(match[5]);
+
+      const cacheKey = `${theme}/${bucket}/${z}/${x}/${y}`;
+      const hit = tileCache.get(cacheKey);
+      if (hit) return { data: hit.slice(0) };
+
+      const bounds = tileToGeoBounds(z, x, y);
+      const wantEast = intersects(bounds, GOES_EAST_BOUNDS);
+      const wantWest = intersects(bounds, GOES_WEST_BOUNDS);
+      if (!wantEast && !wantWest) {
+        return { data: EMPTY_PNG_BYTES.slice(0) };
+      }
+
+      const signal = abortController.signal;
+      const urls: string[] = [];
+      if (wantEast) urls.push(`${REALEARTH_BASE}/${GOES_EAST_PRODUCT}/${z}/${x}/${y}.png`);
+      if (wantWest) urls.push(`${REALEARTH_BASE}/${GOES_WEST_PRODUCT}/${z}/${x}/${y}.png`);
+
+      const layers = await Promise.all(urls.map((u) => fetchTilePixels(u, signal)));
+      const valid = layers.filter((d): d is Uint8ClampedArray => d !== null);
+      if (valid.length === 0) {
+        tileCache.set(cacheKey, EMPTY_PNG_BYTES.slice(0));
+        evictCacheIfNeeded();
+        return { data: EMPTY_PNG_BYTES.slice(0) };
+      }
+
+      // Extract unified max flash-extent density field across GOES-East + GOES-West
+      const field = new Float32Array(TILE_PX * TILE_PX);
+      let anyFlash = false;
+      for (const data of valid) {
+        for (let p = 0; p < TILE_PX * TILE_PX; p++) {
+          const o = p * 4;
+          const t = decodeRealEarthJetIntensity(data[o], data[o + 1], data[o + 2], data[o + 3]);
+          if (t > field[p]) {
+            field[p] = t;
+            anyFlash = true;
+          }
+        }
+      }
+
+      if (!anyFlash) {
+        tileCache.set(cacheKey, EMPTY_PNG_BYTES.slice(0));
+        evictCacheIfNeeded();
+        return { data: EMPTY_PNG_BYTES.slice(0) };
+      }
+
+      // Apply subtle 1-pixel luminous halo so individual GLM strikes read cleanly over radar
+      const out = new Uint8ClampedArray(TILE_PX * TILE_PX * 4);
+      for (let py = 0; py < TILE_PX; py++) {
+        const row = py * TILE_PX;
+        for (let px = 0; px < TILE_PX; px++) {
+          const idx = row + px;
+          const core = field[idx];
+          if (core > 0) {
+            const [r, g, b, a] = mapGlmColor(core, theme);
+            const o = idx * 4;
+            out[o] = r;
+            out[o + 1] = g;
+            out[o + 2] = b;
+            out[o + 3] = a;
+          } else {
+            let nbr = 0;
+            if (px > 0 && field[idx - 1] > nbr) nbr = field[idx - 1];
+            if (px < TILE_PX - 1 && field[idx + 1] > nbr) nbr = field[idx + 1];
+            if (py > 0 && field[idx - TILE_PX] > nbr) nbr = field[idx - TILE_PX];
+            if (py < TILE_PX - 1 && field[idx + TILE_PX] > nbr) nbr = field[idx + TILE_PX];
+            if (nbr > 0.05) {
+              const o = idx * 4;
+              if (theme === 'dark') {
+                out[o] = 251;
+                out[o + 1] = 191;
+                out[o + 2] = 36;
+                out[o + 3] = Math.round(Math.min(105, 36 + nbr * 72));
+              } else {
+                out[o] = 217;
+                out[o + 1] = 119;
+                out[o + 2] = 6;
+                out[o + 3] = Math.round(Math.min(98, 34 + nbr * 68));
+              }
+            }
+          }
+        }
+      }
+
+      const png = await encodeRgbaToPng(out);
+      tileCache.set(cacheKey, png);
+      evictCacheIfNeeded();
+      return { data: png.slice(0) };
+    },
+  );
+}
+
+export function clearBaricGlmCache(): void {
+  tileCache.clear();
+}
