@@ -8,10 +8,12 @@ import {
   Link2,
   MapPin,
   Radio,
+  Ruler,
   Search,
   Settings2,
   SlidersHorizontal,
   Sparkles,
+  Star,
   Wind,
   X,
 } from 'lucide-react';
@@ -26,6 +28,7 @@ import type {
   RadarStation,
   RegionPreset,
   ResolvedTheme,
+  SavedLocation,
   SearchResult,
   UnitsSystem,
   WindAltitude,
@@ -38,6 +41,9 @@ interface TopBarProps {
   statusLabel: string;
   isLoading: boolean;
   stations: RadarStation[];
+  savedLocations: SavedLocation[];
+  onSelectSavedLocation: (loc: SavedLocation) => void;
+  onRemoveSavedLocation: (id: string) => void;
   activeRegionId: string;
   onSelectRegion: (region: RegionPreset) => void;
   onSelectSearchResult: (result: SearchResult) => void;
@@ -70,6 +76,8 @@ interface TopBarProps {
   onToggleLiquidFlow: () => void;
   stormBloom: boolean;
   onToggleStormBloom: () => void;
+  measureMode: boolean;
+  onToggleMeasureMode: () => void;
   canInstallPwa: boolean;
   isStandalonePwa: boolean;
   onInstallPwa: () => void;
@@ -83,6 +91,9 @@ export function TopBar(props: TopBarProps) {
     statusLabel,
     isLoading,
     stations,
+    savedLocations,
+    onSelectSavedLocation,
+    onRemoveSavedLocation,
     activeRegionId,
     onSelectRegion,
     onSelectSearchResult,
@@ -115,6 +126,8 @@ export function TopBar(props: TopBarProps) {
     onToggleLiquidFlow,
     stormBloom,
     onToggleStormBloom,
+    measureMode,
+    onToggleMeasureMode,
     canInstallPwa,
     isStandalonePwa,
     onInstallPwa,
@@ -291,7 +304,11 @@ export function TopBar(props: TopBarProps) {
             className="search-input"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            onFocus={() => results.length > 0 && setSearchOpen(true)}
+            onFocus={() => {
+              if (results.length > 0 || (!query.trim() && savedLocations.length > 0)) {
+                setSearchOpen(true);
+              }
+            }}
             placeholder="City, ZIP, or radar (KLOT)…"
             aria-label="Search city, ZIP code, or radar station"
             autoComplete="off"
@@ -315,7 +332,48 @@ export function TopBar(props: TopBarProps) {
             </kbd>
           )}
 
-          {searchOpen && results.length > 0 && (
+          {searchOpen && !query.trim() && savedLocations.length > 0 && (
+            <div className="floating-menu search-results saved-places-menu" role="region" aria-label="Saved places">
+              <div className="menu-heading">Saved Places</div>
+              <ul className="saved-places-list" role="listbox">
+                {savedLocations.map((loc) => (
+                  <li key={loc.id} className="saved-place-row">
+                    <button
+                      type="button"
+                      className="menu-row saved-place-btn"
+                      onClick={() => {
+                        onSelectSavedLocation(loc);
+                        setSearchOpen(false);
+                      }}
+                    >
+                      <Star size={14} className="row-icon saved-star" fill="currentColor" />
+                      <span className="row-text">
+                        <span className="row-title">{loc.name}</span>
+                        <span className="row-sub">
+                          {Math.abs(loc.lat).toFixed(2)}°{loc.lat >= 0 ? 'N' : 'S'},{' '}
+                          {Math.abs(loc.lon).toFixed(2)}°{loc.lon >= 0 ? 'E' : 'W'}
+                        </span>
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      className="icon-mini-btn saved-remove-btn"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onRemoveSavedLocation(loc.id);
+                      }}
+                      aria-label={`Remove ${loc.name} from saved places`}
+                      title="Remove saved place"
+                    >
+                      <X size={13} />
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          {searchOpen && query.trim().length > 0 && results.length > 0 && (
             <ul className="floating-menu search-results" role="listbox">
               {results.map((item) => (
                 <li key={item.id}>
@@ -669,6 +727,25 @@ export function TopBar(props: TopBarProps) {
               title="Subtle GPU glow halo around intense >= 45 dBZ cores in Dark mode"
             >
               {stormBloom ? 'On' : 'Off'}
+            </button>
+          </div>
+          <div className="setting-label-row">
+            <span className="setting-label">Distance &amp; Storm ETA</span>
+            <button
+              type="button"
+              className={`chip-toggle ${measureMode ? 'is-on' : ''}`}
+              onClick={() => {
+                onToggleMeasureMode();
+                const pop = document.getElementById('baric-settings-popover') as
+                  | (HTMLElement & { hidePopover?: () => void })
+                  | null;
+                pop?.hidePopover?.();
+              }}
+              aria-pressed={measureMode}
+              title="Measure distance, bearing & storm arrival ETA between two map points (M)"
+            >
+              <Ruler size={12} aria-hidden="true" style={{ marginRight: 4, verticalAlign: -1 }} />
+              {measureMode ? 'Measuring' : 'Measure (M)'}
             </button>
           </div>
         </div>

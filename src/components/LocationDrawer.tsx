@@ -7,9 +7,11 @@ import {
   Gauge,
   Loader2,
   Radio,
+  Star,
   Wind,
   X,
 } from 'lucide-react';
+import type { PrecipEtaSummary } from '../providers/precipEta';
 import { compassFromDeg, describeWmoCode } from '../providers/weather';
 import { formatPressure } from '../providers/wind';
 import type {
@@ -24,6 +26,9 @@ interface LocationDrawerProps {
   loading: boolean;
   error: string | null;
   pointAlerts: WeatherAlertFeature[];
+  precipEta: PrecipEtaSummary | null;
+  isSaved: boolean;
+  onToggleSave: () => void;
   units: UnitsSystem;
   onClose: () => void;
   onInspectStation: (station: RadarStation) => void;
@@ -54,6 +59,9 @@ export function LocationDrawer(props: LocationDrawerProps) {
     loading,
     error,
     pointAlerts,
+    precipEta,
+    isSaved,
+    onToggleSave,
     units,
     onClose,
     onInspectStation,
@@ -87,6 +95,18 @@ export function LocationDrawer(props: LocationDrawerProps) {
           )}
         </div>
         <div className="drawer-header-actions">
+          {weather && !loading && (
+            <button
+              type="button"
+              className={`drawer-action-btn drawer-save-btn ${isSaved ? 'is-saved' : ''}`}
+              onClick={onToggleSave}
+              aria-pressed={isSaved}
+              aria-label={isSaved ? 'Remove from Saved Places' : 'Save location'}
+              title={isSaved ? 'Remove from Saved Places' : 'Pin to Saved Places'}
+            >
+              <Star size={16} fill={isSaved ? 'currentColor' : 'none'} />
+            </button>
+          )}
           <button
             type="button"
             className="drawer-action-btn drawer-expand-btn"
@@ -158,6 +178,41 @@ export function LocationDrawer(props: LocationDrawerProps) {
               </div>
             </div>
           </div>
+
+          {/* Optical-Flow + 15-Min Precip Arrival / Ending Countdown */}
+          {precipEta && (
+            <div
+              className={`precip-eta-card is-${precipEta.status} is-${precipEta.precipType}`}
+              aria-label="Precipitation timing forecast"
+            >
+              <div className="precip-eta-top">
+                <span className="precip-eta-headline">
+                  <span className="precip-eta-dot" aria-hidden="true" />
+                  {precipEta.headline}
+                </span>
+                <span className="precip-eta-source">{precipEta.sourceLabel}</span>
+              </div>
+              <div className="precip-eta-sub">{precipEta.subline}</div>
+              {precipEta.bars.some((b) => b.level01 > 0) && (
+                <div className="precip-eta-bars" aria-hidden="true">
+                  {precipEta.bars.map((b) => (
+                    <div key={b.offsetMin} className="eta-bar-col">
+                      <div className="eta-bar-track">
+                        <div
+                          className={`eta-bar-fill is-${b.precipType}`}
+                          style={{
+                            height: b.level01 > 0 ? `${Math.max(14, Math.round(b.level01 * 100))}%` : '4%',
+                            opacity: b.level01 > 0 ? 1 : 0.2,
+                          }}
+                        />
+                      </div>
+                      <span className="eta-bar-lbl">{b.label}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Metrics Row */}
           <div className="metrics-grid">
