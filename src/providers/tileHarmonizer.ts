@@ -70,10 +70,11 @@ export interface CachedFlowRgba {
 }
 
 // Palette-independent field cache (64 KB per 256px tile, 256 KB per 512px tile).
-// Enables zero-network instant palette switching, GPU shader compositing, and optical-flow nowcasts!
-const fieldCache = new LruCache<string, CachedField>(460);
-const telemetryByCoord = new LruCache<string, Uint8Array>(460);
-const flowRgbaCache = new LruCache<string, CachedFlowRgba>(300);
+// Sized generously (1000 tiles ~64 MB max) so an entire 18-frame loop + 3x3 neighbor halos
+// + previous zoom level stay 100% resident in RAM with zero loop-eviction thrash!
+const fieldCache = new LruCache<string, CachedField>(1000);
+const telemetryByCoord = new LruCache<string, Uint8Array>(1000);
+const flowRgbaCache = new LruCache<string, CachedFlowRgba>(600);
 const inflightFlows = new Set<string>();
 
 const fieldListeners = new Set<() => void>();

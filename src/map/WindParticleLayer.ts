@@ -473,6 +473,9 @@ export class WindParticleLayer implements maplibregl.CustomLayerInterface {
     const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
 
     gl.useProgram(this.program);
+    gl.disable(gl.DEPTH_TEST);
+    gl.disable(gl.STENCIL_TEST);
+    gl.colorMask(true, true, true, true);
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
 

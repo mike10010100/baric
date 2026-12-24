@@ -55,6 +55,7 @@ interface RadarMapProps {
   smoothRadar: boolean;
   frames: TimelineFrame[];
   activeFrameIndex: number;
+  liveFrameIndex: number;
   isPlaying: boolean;
   speed: number;
   loopPrimed: boolean;
@@ -85,8 +86,8 @@ interface RadarMapProps {
   onSelectAlert: (alert: WeatherAlertFeature) => void;
   onTelemetryChange: (telemetry: CursorTelemetry | null) => void;
   onFrameReadinessChange: (readyIndices: number[]) => void;
+  onPlaybackFrameChange: (index: number) => void;
   onQualityChange: (quality: RadarQualityState) => void;
-  onInteractingChange?: (interacting: boolean) => void;
 }
 
 const COMP_PREFIX = 'radome-comp-frame-';
@@ -116,6 +117,43 @@ const USER_LOC_DOT = 'radome-user-loc-dot';
 const PIN_SOURCE = 'radome-pin-src';
 const PIN_RING = 'radome-pin-ring';
 const PIN_DOT = 'radome-pin-dot';
+
+function computeContiguousLoopRange(
+  ready: Set<number>,
+  totalFrames: number,
+  liveIdx: number,
+): { start: number; end: number; count: number } {
+  if (totalFrames <= 0 || ready.size === 0) {
+    return { start: 0, end: 0, count: 0 };
+  }
+  let anchor = -1;
+  const clampedLive = Math.max(0, Math.min(totalFrames - 1, liveIdx));
+  if (ready.has(clampedLive)) {
+    anchor = clampedLive;
+  } else {
+    for (let i = clampedLive - 1; i >= 0; i--) {
+      if (ready.has(i)) {
+        anchor = i;
+        break;
+      }
+    }
+    if (anchor === -1) {
+      for (let i = totalFrames - 1; i >= 0; i--) {
+        if (ready.has(i)) {
+          anchor = i;
+          break;
+        }
+      }
+    }
+  }
+  if (anchor === -1) return { start: 0, end: 0, count: 0 };
+
+  let start = anchor;
+  while (start > 0 && ready.has(start - 1)) start--;
+  let end = anchor;
+  while (end < totalFrames - 1 && ready.has(end + 1)) end++;
+  return { start, end, count: end - start + 1 };
+}
 
 function buildStationsGeoJson(
   stations: RadarStation[],
@@ -186,12 +224,20 @@ export function RadarMap(props: RadarMapProps) {
   const zoomInteractingRef = useRef<boolean>(false);
   const lastOpacityRef = useRef<Map<string, number>>(new Map());
   const readySetRef = useRef<Set<number>>(new Set());
+  const loopRangeRef = useRef<{ start: number; end: number; count: number }>({
+    start: 0,
+    end: 0,
+    count: 0,
+  });
+  const playheadRef = useRef<number>(activeFrameIndex);
+  const lastEmittedFrameRef = useRef<number>(activeFrameIndex);
   const frameUrlsRef = useRef<string[]>([]);
   const caUrlsRef = useRef<string[]>([]);
   const hiresUrlRef = useRef<string>('');
   const hiresLoadedRef = useRef<boolean>(false);
   const readySigRef = useRef<string>('');
   const qualitySigRef = useRef<RadarQualityState | ''>('');
+  const reportReadinessRef = useRef<() => void>(() => {});
   const evaluateQualityRef = useRef<() => void>(() => {});
   const syncGpuVisibilityRef = useRef<() => void>(() => {});
   const refreshWindRef = useRef<() => void>(() => {});
@@ -391,33 +437,45 @@ export function RadarMap(props: RadarMapProps) {
       latestRef.current.onTelemetryChange(null);
     });
 
-    // Report which timeline frames have finished loading tiles so playback never steps onto a blank frame!
-    // Counts a frame ready if EITHER MapLibre's source is loaded OR GpuRadarLayer already holds cached
-    // VRAM/RAM coverage for it (preventing 18/18 -> 1/18 stalls when zooming during playback!).
+    // Report strictly 100%-complete timeline frames so playback NEVER steps onto a half-loaded frame!
+    // Also maintains the contiguous ready loop range [start..end] so playback smoothly plays the
+    // complete ready prefix and seamlessly extends into Future/HRRR as each frame finishes 100%!
     const reportReadiness = () => {
-      if (zoomInteractingRef.current) return;
       const cur = latestRef.current;
       const gpu = gpuLayerRef.current;
+      const useGpuReadiness = cur.liquidFlow && cur.compositeMode !== 'us-ptype';
       const ready: number[] = [];
+
       for (let i = 0; i < cur.frames.length; i++) {
-        const id = `${COMP_PREFIX}${i}`;
-        const srcReady = Boolean(map.getSource(id) && map.isSourceLoaded(id));
-        const gpuReady =
-          !srcReady &&
-          cur.liquidFlow &&
-          cur.compositeMode !== 'us-ptype' &&
-          Boolean(gpu?.hasFrameCoverage(i));
-        if (srcReady || gpuReady) {
-          ready.push(i);
+        if (useGpuReadiness) {
+          if (gpu?.hasFrameCoverage(i)) {
+            ready.push(i);
+          }
+        } else {
+          const id = `${COMP_PREFIX}${i}`;
+          if (map.getSource(id) && map.isSourceLoaded(id)) {
+            ready.push(i);
+          }
         }
       }
-      readySetRef.current = new Set(ready);
+
+      const nextSet = new Set(ready);
+      readySetRef.current = nextSet;
+      const range = computeContiguousLoopRange(
+        nextSet,
+        cur.frames.length,
+        cur.liveFrameIndex,
+      );
+      loopRangeRef.current = range;
+      gpu?.setLoopBounds(range.start, range.end, cur.liveFrameIndex);
+
       const sig = ready.join(',');
       if (sig !== readySigRef.current) {
         readySigRef.current = sig;
         cur.onFrameReadinessChange(ready);
       }
     };
+    reportReadinessRef.current = reportReadiness;
 
     const setLayerOpacity = (layerId: string, opacity: number) => {
       if (lastOpacityRef.current.get(layerId) === opacity) return;
@@ -427,7 +485,9 @@ export function RadarMap(props: RadarMapProps) {
       }
     };
 
-    // Synchronize GPU composite shader takeover (active during Liquid Flow playback, dBZ core filter, or storm bloom)
+    // Single source of truth for GPU composite takeover vs. MapLibre raster fallback!
+    // NEVER sets MapLibre raster opacity to 0 unless GpuRadarLayer confirms strict 100% coverage!
+    // NEVER overwrites `playhead` during active playback so incoming background tiles never jerk the loop!
     const syncGpuVisibility = () => {
       const cur = latestRef.current;
       const gpu = gpuLayerRef.current;
@@ -455,9 +515,13 @@ export function RadarMap(props: RadarMapProps) {
         stormBloom: cur.stormBloom,
         theme: cur.theme,
         frames: cur.frames,
-        playhead: cur.activeFrameIndex,
         isPlaying: cur.isPlaying && cur.liquidFlow,
       });
+
+      if (!cur.isPlaying || !cur.liquidFlow) {
+        playheadRef.current = cur.activeFrameIndex;
+        gpu.setPlayhead(cur.activeFrameIndex);
+      }
 
       const covered = wantGpu && gpu.hasRenderableCoverage();
       gpuTakingOverRef.current = covered;
@@ -482,12 +546,46 @@ export function RadarMap(props: RadarMapProps) {
     };
     syncGpuVisibilityRef.current = syncGpuVisibility;
 
-    // Coalesce burst tile-arrival callbacks to at most 1 syncGpuVisibility() per animation frame!
+    // Throttle non-active MapLibre raster fetches during active zoom gestures (eliminates 36-source tile storm!)
+    const applyZoomLayerVisibility = (interacting: boolean) => {
+      const cur = latestRef.current;
+      if (!styleReadyRef.current || cur.frames.length === 0) return;
+      for (let i = 0; i < cur.frames.length; i++) {
+        const frame = cur.frames[i];
+        const id = `${COMP_PREFIX}${i}`;
+        if (map.getLayer(id)) {
+          const shouldBeVisible = interacting
+            ? i === cur.activeFrameIndex
+            : frame.kind === 'hrrr'
+              ? i === cur.activeFrameIndex || cur.isPlaying || cur.futureEnabled
+              : i === cur.activeFrameIndex || cur.loopPrimed || cur.isPlaying;
+          const nextVis = shouldBeVisible ? 'visible' : 'none';
+          if (map.getLayoutProperty(id, 'visibility') !== nextVis) {
+            map.setLayoutProperty(id, 'visibility', nextVis);
+          }
+        }
+        const caId = `${CA_PREFIX}${i}`;
+        if (map.getLayer(caId)) {
+          const shouldShowCa =
+            frame.kind !== 'hrrr' &&
+            (interacting
+              ? i === cur.activeFrameIndex
+              : i === cur.activeFrameIndex || cur.canadaLoopPrimed || cur.isPlaying);
+          const nextCaVis = shouldShowCa ? 'visible' : 'none';
+          if (map.getLayoutProperty(caId, 'visibility') !== nextCaVis) {
+            map.setLayoutProperty(caId, 'visibility', nextCaVis);
+          }
+        }
+      }
+    };
+
+    // Coalesce burst tile-arrival callbacks to at most 1 readiness + GPU sync per animation frame!
     let gpuSyncRaf = 0;
     const scheduleGpuSync = () => {
       if (gpuSyncRaf) return;
       gpuSyncRaf = requestAnimationFrame(() => {
         gpuSyncRaf = 0;
+        reportReadiness();
         syncGpuVisibility();
       });
     };
@@ -614,7 +712,10 @@ export function RadarMap(props: RadarMapProps) {
       scheduleGpuSync();
     });
 
-    // Smooth hardware WebGL zoom during playback: lock GPU textures & pause frame stepping during zoom gestures
+    // Smooth hardware WebGL zoom during playback:
+    // - Keeps GPU locked on already-uploaded VRAM textures while zooming in (continuous 60 FPS!)
+    // - Throttles non-active MapLibre raster layers during the gesture (no 36-source tile storm!)
+    // - Immediately falls back to MapLibre's active raster pyramid if zooming out exposes uncached bounds!
     let zoomSettleTimer: number | null = null;
     map.on('zoomstart', () => {
       if (zoomSettleTimer) {
@@ -623,7 +724,11 @@ export function RadarMap(props: RadarMapProps) {
       }
       zoomInteractingRef.current = true;
       gpuLayerRef.current?.setInteracting(true);
-      latestRef.current.onInteractingChange?.(true);
+      applyZoomLayerVisibility(true);
+      syncGpuVisibility();
+    });
+    map.on('move', () => {
+      scheduleGpuSync();
     });
     map.on('zoomend', () => {
       if (zoomSettleTimer) window.clearTimeout(zoomSettleTimer);
@@ -631,10 +736,10 @@ export function RadarMap(props: RadarMapProps) {
         zoomSettleTimer = null;
         zoomInteractingRef.current = false;
         gpuLayerRef.current?.setInteracting(false);
-        latestRef.current.onInteractingChange?.(false);
+        applyZoomLayerVisibility(false);
         reportReadiness();
-        scheduleGpuSync();
-      }, 160);
+        syncGpuVisibility();
+      }, 180);
     });
 
     map.on('dataloading', (ev) => {
@@ -744,13 +849,26 @@ export function RadarMap(props: RadarMapProps) {
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !styleReadyRef.current) return;
-    syncCompositeLayers(map, anchorLayerRef.current, latestRef.current, {
-      frameUrlsRef,
-      caUrlsRef,
-      hiresUrlRef,
-      hiresLoadedRef,
-      lastOpacityRef,
-    });
+    // Detect external frame seeks (user dragged scrubber, clicked step arrows, toggled +6h off, or refreshed)
+    if (activeFrameIndex !== lastEmittedFrameRef.current) {
+      lastEmittedFrameRef.current = activeFrameIndex;
+      playheadRef.current = activeFrameIndex;
+      gpuLayerRef.current?.setPlayhead(activeFrameIndex);
+    }
+    syncCompositeLayers(
+      map,
+      anchorLayerRef.current,
+      latestRef.current,
+      {
+        frameUrlsRef,
+        caUrlsRef,
+        hiresUrlRef,
+        hiresLoadedRef,
+        lastOpacityRef,
+      },
+      zoomInteractingRef.current,
+    );
+    reportReadinessRef.current();
     syncGpuVisibilityRef.current();
     evaluateQualityRef.current();
   }, [
@@ -779,40 +897,97 @@ export function RadarMap(props: RadarMapProps) {
     refreshWindRef.current();
   }, [windEnabled, windAltitude, theme, activeFrameIndex, frames]);
 
-  // 3c. Smooth 60 FPS Liquid Flow playhead interpolation between buffered frames (0 React re-renders/sec!)
-  // Automatically yields GPU completely to MapLibre during active zoom gestures & never forces repaints on static holds!
+  // 3c. Single Unified 60 FPS Playhead Engine (zero timer drift, zero backwards playhead snaps,
+  // strict 100%-complete contiguous frames, seamless Past -> Nowcast -> HRRR extension!)
   useEffect(() => {
-    if (!isPlaying || !liquidFlow || frames.length <= 1 || compositeMode === 'us-ptype') {
+    if (!isPlaying || frames.length <= 1) {
       return;
     }
     const gpu = gpuLayerRef.current;
-    if (!gpu) return;
+    const useGpu = liquidFlow && compositeMode !== 'us-ptype' && gpu !== null;
 
-    const startMs = performance.now();
-    const durationMs = 560 / Math.max(0.25, speed);
-    let lastSentPlayhead = activeFrameIndex;
+    reportReadinessRef.current();
+    syncGpuVisibilityRef.current();
+
+    const initRange = loopRangeRef.current;
+    if (initRange.count >= 2) {
+      if (playheadRef.current < initRange.start || playheadRef.current >= initRange.end) {
+        playheadRef.current = initRange.start;
+        if (useGpu) gpu.setPlayhead(initRange.start);
+        if (lastEmittedFrameRef.current !== initRange.start) {
+          lastEmittedFrameRef.current = initRange.start;
+          latestRef.current.onPlaybackFrameChange(initRange.start);
+        }
+      }
+    }
+
+    let lastNow = performance.now();
+    let endHoldMs = 0;
+    let hasAdvancedOnce = false;
     let rafId = 0;
 
     const tick = (now: number) => {
-      if (!document.hidden && !zoomInteractingRef.current) {
-        const nextIdx = activeFrameIndex + 1;
-        const canMorph =
-          nextIdx < frames.length &&
-          readySetRef.current.has(activeFrameIndex) &&
-          readySetRef.current.has(nextIdx);
-        const targetPlayhead = canMorph
-          ? activeFrameIndex + Math.min(0.999, Math.max(0, (now - startMs) / durationMs))
-          : activeFrameIndex;
-        if (Math.abs(targetPlayhead - lastSentPlayhead) > 0.002) {
-          lastSentPlayhead = targetPlayhead;
-          gpu.setPlayhead(targetPlayhead);
+      const dtMs = Math.min(50, Math.max(0, now - lastNow));
+      lastNow = now;
+
+      if (!document.hidden) {
+        const range = loopRangeRef.current;
+        const canAdvance =
+          range.count >= 2 &&
+          (!zoomInteractingRef.current || (useGpu && gpuTakingOverRef.current));
+
+        if (canAdvance) {
+          const frameDurationMs = 560 / Math.max(0.25, speed);
+          const holdDurationMs = 360 / Math.max(0.5, speed);
+
+          if (playheadRef.current < range.start) {
+            playheadRef.current = range.start;
+            endHoldMs = 0;
+          } else if (playheadRef.current >= range.end) {
+            if (!hasAdvancedOnce) {
+              playheadRef.current = range.start;
+              endHoldMs = 0;
+            } else {
+              playheadRef.current = range.end;
+              endHoldMs += dtMs;
+              if (endHoldMs >= holdDurationMs) {
+                endHoldMs = 0;
+                playheadRef.current = range.start;
+              }
+            }
+          } else {
+            endHoldMs = 0;
+            const next = playheadRef.current + dtMs / frameDurationMs;
+            if (next >= range.end) {
+              playheadRef.current = range.end;
+              endHoldMs = 0;
+            } else {
+              playheadRef.current = next;
+            }
+          }
+          hasAdvancedOnce = true;
+
+          if (useGpu) {
+            gpu.setPlayhead(playheadRef.current);
+          }
+
+          const floorIdx = Math.max(
+            0,
+            Math.min(frames.length - 1, Math.floor(playheadRef.current)),
+          );
+          if (floorIdx !== lastEmittedFrameRef.current) {
+            lastEmittedFrameRef.current = floorIdx;
+            latestRef.current.onPlaybackFrameChange(floorIdx);
+          }
         }
       }
+
       rafId = requestAnimationFrame(tick);
     };
+
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, [isPlaying, liquidFlow, activeFrameIndex, frames.length, speed, compositeMode]);
+  }, [isPlaying, speed, frames.length, liquidFlow, compositeMode]);
 
   // 4. Synchronize single-site WebGL polar radar + FAA TDWR WMS + Range Rings
   useEffect(() => {
@@ -1157,6 +1332,7 @@ function syncCompositeLayers(
   anchor: string | undefined,
   props: RadarMapProps,
   refs: CompositeRefs,
+  zoomInteracting = false,
 ): void {
   const {
     compositeMode,
@@ -1254,29 +1430,20 @@ function syncCompositeLayers(
 
   // Keep observed & nowcast frames mounted once primed; pre-warm HRRR frames once the user
   // explicitly toggles Future (+6h) ON so Past -> Future playback never stalls on cold tiles!
-  const gpuCoversComposite =
-    compositeMode !== 'us-ptype' &&
-    ((isPlaying && props.liquidFlow) ||
-      props.minDbz > 0 ||
-      (props.stormBloom && props.theme === 'dark'));
-  const targetRasterOpacity = gpuCoversComposite ? 0 : effectiveOpacity;
-
+  // Note: `raster-opacity` is owned exclusively by `syncGpuVisibility()` right after this call
+  // so MapLibre raster layers NEVER blank to 0 unless `GpuRadarLayer` confirms 100% coverage!
   for (let i = 0; i < frames.length; i++) {
     const id = `${COMP_PREFIX}${i}`;
     if (!map.getLayer(id)) continue;
     const frame = frames[i];
-    const shouldBeVisible =
-      frame.kind === 'hrrr'
+    const shouldBeVisible = zoomInteracting
+      ? i === activeFrameIndex
+      : frame.kind === 'hrrr'
         ? i === activeFrameIndex || isPlaying || futureEnabled
         : i === activeFrameIndex || loopPrimed || isPlaying;
     const nextVis = shouldBeVisible ? 'visible' : 'none';
     if (map.getLayoutProperty(id, 'visibility') !== nextVis) {
       map.setLayoutProperty(id, 'visibility', nextVis);
-    }
-    const op = i === activeFrameIndex ? targetRasterOpacity : 0;
-    if (refs.lastOpacityRef.current.get(id) !== op) {
-      refs.lastOpacityRef.current.set(id, op);
-      map.setPaintProperty(id, 'raster-opacity', op);
     }
     if (map.getPaintProperty(id, 'raster-resampling') !== resampling) {
       map.setPaintProperty(id, 'raster-resampling', resampling);
@@ -1416,15 +1583,12 @@ function syncCompositeLayers(
         continue;
       }
       // Keep HTTP/1.1 ECCC GeoMet on active-frame-only until the user actually plays/scrubs the loop!
-      const shouldBeVisible = i === activeFrameIndex || canadaLoopPrimed || isPlaying;
+      const shouldBeVisible = zoomInteracting
+        ? i === activeFrameIndex
+        : i === activeFrameIndex || canadaLoopPrimed || isPlaying;
       const nextVis = shouldBeVisible ? 'visible' : 'none';
       if (map.getLayoutProperty(id, 'visibility') !== nextVis) {
         map.setLayoutProperty(id, 'visibility', nextVis);
-      }
-      const op = i === activeFrameIndex ? targetRasterOpacity : 0;
-      if (refs.lastOpacityRef.current.get(id) !== op) {
-        refs.lastOpacityRef.current.set(id, op);
-        map.setPaintProperty(id, 'raster-opacity', op);
       }
       if (map.getPaintProperty(id, 'raster-resampling') !== resampling) {
         map.setPaintProperty(id, 'raster-resampling', resampling);
