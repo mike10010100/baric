@@ -1822,7 +1822,7 @@ function syncCompositeLayers(
           },
           paint: {
             'raster-opacity': 0,
-            'raster-opacity-transition': { duration: 100, delay: 0 },
+            'raster-opacity-transition': { duration: 0, delay: 0 },
             'raster-fade-duration': 0,
             'raster-resampling': resampling,
           },
@@ -1885,6 +1885,7 @@ function syncCompositeLayers(
           source: HIRES_ACTIVE,
           paint: {
             'raster-opacity': effectiveOpacity,
+            'raster-opacity-transition': { duration: 0, delay: 0 },
             'raster-fade-duration': 160,
             'raster-resampling': resampling,
           },
@@ -1964,7 +1965,7 @@ function syncCompositeLayers(
             },
             paint: {
               'raster-opacity': 0,
-              'raster-opacity-transition': { duration: 140, delay: 0 },
+              'raster-opacity-transition': { duration: 0, delay: 0 },
               'raster-fade-duration': 0,
               'raster-resampling': resampling,
             },
