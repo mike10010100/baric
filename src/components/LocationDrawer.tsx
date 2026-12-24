@@ -1,5 +1,8 @@
+import { useEffect, useState } from 'react';
 import {
   AlertTriangle,
+  ChevronDown,
+  ChevronUp,
   Droplets,
   Loader2,
   Radio,
@@ -55,15 +58,22 @@ export function LocationDrawer(props: LocationDrawerProps) {
     onOpenAlert,
   } = props;
 
+  const [expanded, setExpanded] = useState(false);
+
+  // Reset to compact half-height sheet whenever a new location is inspected
+  useEffect(() => {
+    setExpanded(false);
+  }, [weather?.lat, weather?.lon]);
+
   if (!weather && !loading && !error) return null;
 
   return (
     <aside
-      className="location-drawer glass-surface"
+      className={`location-drawer glass-surface ${expanded ? 'is-expanded' : ''}`}
       aria-label="Local weather details"
     >
       <div className="drawer-header">
-        <div>
+        <div className="drawer-title-group">
           <h2 className="drawer-title">
             {loading ? 'Loading local conditions…' : weather?.placeName ?? 'Location'}
           </h2>
@@ -74,14 +84,26 @@ export function LocationDrawer(props: LocationDrawerProps) {
             </div>
           )}
         </div>
-        <button
-          type="button"
-          className="icon-mini-btn"
-          onClick={onClose}
-          aria-label="Close weather details"
-        >
-          <X size={16} />
-        </button>
+        <div className="drawer-header-actions">
+          <button
+            type="button"
+            className="drawer-action-btn drawer-expand-btn"
+            onClick={() => setExpanded((v) => !v)}
+            aria-label={expanded ? 'Shrink weather sheet' : 'Expand weather sheet'}
+            title={expanded ? 'Compact view' : 'Expand details'}
+          >
+            {expanded ? <ChevronDown size={17} /> : <ChevronUp size={17} />}
+          </button>
+          <button
+            type="button"
+            className="drawer-action-btn drawer-close-btn"
+            onClick={onClose}
+            aria-label="Close weather details"
+            title="Close (Esc)"
+          >
+            <X size={17} />
+          </button>
+        </div>
       </div>
 
       {loading && (
