@@ -391,9 +391,44 @@ const ECCC_SNOW_TABLE: AgencyStop[] = [
   { r: 204, g: 153, b: 255, intensity: 1.0 },
 ];
 
-// NOAA OpenGeo / IEM N0Q NWS reflectivity RGB table
+// Exact NOAA OpenGeo conus_bref_qcd / alaska_bref_qcd ramp (sampled directly from GetLegendGraphic).
+// Values below +8 dBZ (olive/tan/gray/slate clear-air ground clutter) map to intensity 0 (transparent!).
+const OPENGEO_BREF_TABLE: AgencyStop[] = [
+  { r: 141, g: 129, b: 127, intensity: 0.0 },
+  { r: 147, g: 140, b: 96, intensity: 0.0 },
+  { r: 160, g: 157, b: 101, intensity: 0.0 },
+  { r: 180, g: 180, b: 134, intensity: 0.0 },
+  { r: 201, g: 203, b: 167, intensity: 0.0 },
+  { r: 196, g: 199, b: 180, intensity: 0.0 },
+  { r: 173, g: 179, b: 180, intensity: 0.0 },
+  { r: 154, g: 161, b: 181, intensity: 0.0 },
+  { r: 125, g: 138, b: 175, intensity: 0.0 },
+  { r: 94, g: 114, b: 167, intensity: 0.0 },
+  { r: 72, g: 98, b: 160, intensity: 0.04 },
+  { r: 80, g: 133, b: 183, intensity: 0.14 },
+  { r: 91, g: 180, b: 198, intensity: 0.21 },
+  { r: 83, g: 208, b: 168, intensity: 0.28 },
+  { r: 45, g: 214, b: 85, intensity: 0.35 },
+  { r: 13, g: 197, b: 19, intensity: 0.42 },
+  { r: 11, g: 143, b: 15, intensity: 0.48 },
+  { r: 10, g: 111, b: 11, intensity: 0.54 },
+  { r: 73, g: 128, b: 6, intensity: 0.59 },
+  { r: 240, g: 218, b: 0, intensity: 0.65 },
+  { r: 240, g: 178, b: 32, intensity: 0.71 },
+  { r: 254, g: 177, b: 1, intensity: 0.75 },
+  { r: 245, g: 18, b: 12, intensity: 0.81 },
+  { r: 193, g: 10, b: 11, intensity: 0.85 },
+  { r: 167, g: 10, b: 11, intensity: 0.88 },
+  { r: 254, g: 252, b: 255, intensity: 0.91 },
+  { r: 235, g: 157, b: 252, intensity: 0.94 },
+  { r: 237, g: 116, b: 253, intensity: 0.97 },
+  { r: 167, g: 0, b: 249, intensity: 0.99 },
+  { r: 110, g: 0, b: 221, intensity: 1.0 },
+];
+
+// IEM N0Q NWS reflectivity RGB table
 const NWS_BREF_TABLE: AgencyStop[] = [
-  { r: 100, g: 100, b: 100, intensity: 0.08 },
+  { r: 100, g: 100, b: 100, intensity: 0.0 },
   { r: 4, g: 233, b: 231, intensity: 0.16 },
   { r: 1, g: 159, b: 244, intensity: 0.25 },
   { r: 3, g: 0, b: 244, intensity: 0.32 },
@@ -425,11 +460,17 @@ const EUROPE_PRECIP_TABLE: AgencyStop[] = [
   { r: 255, g: 0, b: 255, intensity: 1.0 },
 ];
 
-export type AgencyDecoderKind = 'eccc-rain' | 'eccc-snow' | 'nws-bref' | 'europe';
+export type AgencyDecoderKind =
+  | 'eccc-rain'
+  | 'eccc-snow'
+  | 'opengeo-bref'
+  | 'nws-bref'
+  | 'europe';
 
 const DECODER_TABLES: Record<AgencyDecoderKind, AgencyStop[]> = {
   'eccc-rain': ECCC_RAIN_TABLE,
   'eccc-snow': ECCC_SNOW_TABLE,
+  'opengeo-bref': OPENGEO_BREF_TABLE,
   'nws-bref': NWS_BREF_TABLE,
   europe: EUROPE_PRECIP_TABLE,
 };
@@ -441,7 +482,7 @@ function projectRgbToIntensity(
   table: AgencyStop[],
 ): number {
   let bestDist = Infinity;
-  let bestIntensity = 0.16;
+  let bestIntensity = 0;
 
   for (let i = 0; i < table.length - 1; i++) {
     const s0 = table[i];
@@ -492,7 +533,7 @@ export function getAgencyDecoderLut(kind: AgencyDecoderKind): Uint8Array {
       for (let bi = 0; bi < 32; bi++) {
         const b = (bi << 3) + 4;
         const val = projectRgbToIntensity(r, g, b, table);
-        lut[idx++] = Math.min(255, Math.max(1, Math.round(val * 255)));
+        lut[idx++] = Math.min(255, Math.max(0, Math.round(val * 255)));
       }
     }
   }

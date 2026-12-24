@@ -47,8 +47,8 @@ interface ProDockProps {
 }
 
 const COMPOSITE_OPTIONS: Array<{ id: CompositeMode; label: string; sub: string }> = [
-  { id: 'unified', label: 'Unified Multi-Agency', sub: 'ECCC 1km + NOAA + EU' },
-  { id: 'us-noaa', label: 'NOAA QC Base Refl', sub: 'CONUS · AK · HI · PR' },
+  { id: 'unified', label: 'Unified Multi-Agency', sub: 'NOAA Fast + Canada ECCC + EU' },
+  { id: 'us-noaa', label: 'NOAA QC Base Refl', sub: 'CONUS · AK · HI · PR (2-min)' },
   { id: 'us-ptype', label: 'NOAA Precip Type', sub: 'Rain / Snow / Ice / Mix' },
   { id: 'us-iem', label: 'IEM NEXRAD N0Q', sub: '5-min US loop' },
   { id: 'europe-beta', label: 'Europe (Beta)', sub: 'DWD Germany + FMI' },

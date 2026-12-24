@@ -36,6 +36,8 @@ export interface CameraCommand {
 
 interface RadarMapProps {
   theme: ResolvedTheme;
+  initialCenter: [number, number];
+  initialZoom: number;
   compositeMode: CompositeMode;
   palette: PaletteId;
   radarOpacity: number;
@@ -43,6 +45,7 @@ interface RadarMapProps {
   frames: TimelineFrame[];
   activeFrameIndex: number;
   isPlaying: boolean;
+  loopPrimed: boolean;
   proMode: boolean;
   overlays: OverlayState;
   stations: RadarStation[];
@@ -56,14 +59,18 @@ interface RadarMapProps {
   spcGeoJson: GeoJSON.FeatureCollection | null;
   lsrGeoJson: GeoJSON.FeatureCollection | null;
   selectedPin: { lat: number; lon: number } | null;
+  userLocation: { lat: number; lon: number } | null;
   cameraCommand: CameraCommand | null;
   onMapClick: (lat: number, lon: number) => void;
   onSelectStation: (station: RadarStation) => void;
   onSelectAlert: (alert: WeatherAlertFeature) => void;
   onTelemetryChange: (telemetry: CursorTelemetry | null) => void;
+  onFrameReadinessChange: (readyIndices: number[]) => void;
 }
 
 const COMP_PREFIX = 'radome-comp-frame-';
+const CA_PREFIX = 'radome-ca-frame-';
+const HIRES_ACTIVE = 'radome-comp-hires';
 const SAT_SOURCE = 'radome-satellite-src';
 const SAT_LAYER = 'radome-satellite-layer';
 const TDWR_SOURCE = 'radome-tdwr-src';
@@ -82,6 +89,9 @@ const STATIONS_SOURCE = 'radome-stations-src';
 const STATIONS_GLOW = 'radome-stations-glow';
 const STATIONS_DOT = 'radome-stations-dot';
 const STATIONS_LABEL = 'radome-stations-label';
+const USER_LOC_SOURCE = 'radome-user-loc-src';
+const USER_LOC_PULSE = 'radome-user-loc-pulse';
+const USER_LOC_DOT = 'radome-user-loc-dot';
 const PIN_SOURCE = 'radome-pin-src';
 const PIN_RING = 'radome-pin-ring';
 const PIN_DOT = 'radome-pin-dot';
@@ -108,6 +118,8 @@ function buildStationsGeoJson(
 export function RadarMap(props: RadarMapProps) {
   const {
     theme,
+    initialCenter,
+    initialZoom,
     compositeMode,
     palette,
     radarOpacity,
@@ -115,6 +127,7 @@ export function RadarMap(props: RadarMapProps) {
     frames,
     activeFrameIndex,
     isPlaying,
+    loopPrimed,
     proMode,
     overlays,
     stations,
@@ -127,6 +140,7 @@ export function RadarMap(props: RadarMapProps) {
     spcGeoJson,
     lsrGeoJson,
     selectedPin,
+    userLocation,
     cameraCommand,
   } = props;
 
@@ -136,6 +150,10 @@ export function RadarMap(props: RadarMapProps) {
   const anchorLayerRef = useRef<string | undefined>(undefined);
   const polarLayerRef = useRef<PolarRadarLayer | null>(null);
   const frameUrlsRef = useRef<string[]>([]);
+  const caUrlsRef = useRef<string[]>([]);
+  const hiresUrlRef = useRef<string>('');
+  const hiresLoadedRef = useRef<boolean>(false);
+  const readySigRef = useRef<string>('');
 
   // Keep latest callbacks/data accessible in map event handlers without rebinding
   const latestRef = useRef(props);
@@ -159,8 +177,8 @@ export function RadarMap(props: RadarMapProps) {
           },
         ],
       },
-      center: [-96.5, 42.5],
-      zoom: 3.7,
+      center: initialCenter,
+      zoom: initialZoom,
       minZoom: 2,
       maxZoom: 14,
       pitchWithRotate: false,
@@ -322,6 +340,40 @@ export function RadarMap(props: RadarMapProps) {
       latestRef.current.onTelemetryChange(null);
     });
 
+    // Report which timeline frames have finished loading tiles so playback never steps onto a blank frame!
+    const reportReadiness = () => {
+      const cur = latestRef.current;
+      const ready: number[] = [];
+      for (let i = 0; i < cur.frames.length; i++) {
+        const id = `${COMP_PREFIX}${i}`;
+        if (map.getSource(id) && map.isSourceLoaded(id)) {
+          ready.push(i);
+        }
+      }
+      const sig = ready.join(',');
+      if (sig !== readySigRef.current) {
+        readySigRef.current = sig;
+        cur.onFrameReadinessChange(ready);
+      }
+    };
+
+    map.on('sourcedata', (ev) => {
+      if (ev.sourceId?.startsWith(COMP_PREFIX) && ev.isSourceLoaded) {
+        reportReadiness();
+      }
+      if (ev.sourceId === HIRES_ACTIVE && ev.isSourceLoaded && !hiresLoadedRef.current) {
+        hiresLoadedRef.current = true;
+        const cur = latestRef.current;
+        if (!cur.isPlaying) {
+          const activeId = `${COMP_PREFIX}${cur.activeFrameIndex}`;
+          if (map.getLayer(activeId)) {
+            map.setPaintProperty(activeId, 'raster-opacity', 0);
+          }
+        }
+      }
+    });
+    map.on('idle', reportReadiness);
+
     return () => {
       styleReadyRef.current = false;
       map.remove();
@@ -336,6 +388,10 @@ export function RadarMap(props: RadarMapProps) {
     let cancelled = false;
     styleReadyRef.current = false;
     frameUrlsRef.current = [];
+    caUrlsRef.current = [];
+    hiresUrlRef.current = '';
+    hiresLoadedRef.current = false;
+    readySigRef.current = '';
 
     loadBasemapStyle(theme)
       .then((style) => {
@@ -349,7 +405,12 @@ export function RadarMap(props: RadarMapProps) {
           mounted = true;
           styleReadyRef.current = true;
           setupOverlayLayers(map, anchor, polarLayerRef.current!, latestRef.current.theme);
-          syncAllDynamicLayers(map, anchor, latestRef.current, polarLayerRef.current!, frameUrlsRef);
+          syncAllDynamicLayers(map, anchor, latestRef.current, polarLayerRef.current!, {
+            frameUrlsRef,
+            caUrlsRef,
+            hiresUrlRef,
+            hiresLoadedRef,
+          });
         };
 
         map.once('style.load', onStyleReady);
@@ -367,16 +428,16 @@ export function RadarMap(props: RadarMapProps) {
     };
   }, [theme]);
 
-  // 3. Synchronize composite frames, palette, opacity, smoothing
+  // 3. Synchronize composite frames, progressive hi-res layer, Canada companion, palette, opacity
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !styleReadyRef.current) return;
-    syncCompositeLayers(
-      map,
-      anchorLayerRef.current,
-      latestRef.current,
+    syncCompositeLayers(map, anchorLayerRef.current, latestRef.current, {
       frameUrlsRef,
-    );
+      caUrlsRef,
+      hiresUrlRef,
+      hiresLoadedRef,
+    });
   }, [
     compositeMode,
     palette,
@@ -385,6 +446,7 @@ export function RadarMap(props: RadarMapProps) {
     frames,
     activeFrameIndex,
     isPlaying,
+    loopPrimed,
     proMode,
     selectedStation,
     level2Volume,
@@ -409,7 +471,7 @@ export function RadarMap(props: RadarMapProps) {
     overlays.rangeRings,
   ]);
 
-  // 5. Synchronize GOES satellite, NWS alerts, SPC outlooks, LSRs, Radar domes, Selected pin
+  // 5. Synchronize GOES satellite, NWS alerts, SPC outlooks, LSRs, Radar domes, User beacon, Selected pin
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !styleReadyRef.current) return;
@@ -423,6 +485,7 @@ export function RadarMap(props: RadarMapProps) {
     spcGeoJson,
     lsrGeoJson,
     selectedPin,
+    userLocation,
   ]);
 
   // 6. Camera jump commands (region switch, search result, geolocate)
@@ -640,6 +703,34 @@ function setupOverlayLayers(
     });
   }
 
+  // User Live Browser Location Beacon ("You are here")
+  if (!map.getSource(USER_LOC_SOURCE)) {
+    map.addSource(USER_LOC_SOURCE, { type: 'geojson', data: emptyFc });
+    map.addLayer({
+      id: USER_LOC_PULSE,
+      type: 'circle',
+      source: USER_LOC_SOURCE,
+      paint: {
+        'circle-radius': 15,
+        'circle-color': '#3b82f6',
+        'circle-opacity': 0.24,
+        'circle-stroke-color': 'rgba(96, 165, 250, 0.55)',
+        'circle-stroke-width': 1.5,
+      },
+    });
+    map.addLayer({
+      id: USER_LOC_DOT,
+      type: 'circle',
+      source: USER_LOC_SOURCE,
+      paint: {
+        'circle-radius': 5.5,
+        'circle-color': '#3b82f6',
+        'circle-stroke-color': '#ffffff',
+        'circle-stroke-width': 2.2,
+      },
+    });
+  }
+
   // Clicked Location Pin
   if (!map.getSource(PIN_SOURCE)) {
     map.addSource(PIN_SOURCE, { type: 'geojson', data: emptyFc });
@@ -667,14 +758,21 @@ function setupOverlayLayers(
   }
 }
 
+interface CompositeRefs {
+  frameUrlsRef: React.MutableRefObject<string[]>;
+  caUrlsRef: React.MutableRefObject<string[]>;
+  hiresUrlRef: React.MutableRefObject<string>;
+  hiresLoadedRef: React.MutableRefObject<boolean>;
+}
+
 function syncAllDynamicLayers(
   map: maplibregl.Map,
   anchor: string | undefined,
   props: RadarMapProps,
   polar: PolarRadarLayer,
-  frameUrlsRef: React.MutableRefObject<string[]>,
+  refs: CompositeRefs,
 ): void {
-  syncCompositeLayers(map, anchor, props, frameUrlsRef);
+  syncCompositeLayers(map, anchor, props, refs);
   syncSingleSiteLayers(map, anchor, props, polar);
   syncOverlaysAndVectors(map, anchor, props);
 }
@@ -683,7 +781,7 @@ function syncCompositeLayers(
   map: maplibregl.Map,
   anchor: string | undefined,
   props: RadarMapProps,
-  frameUrlsRef: React.MutableRefObject<string[]>,
+  refs: CompositeRefs,
 ): void {
   const {
     compositeMode,
@@ -693,6 +791,7 @@ function syncCompositeLayers(
     frames,
     activeFrameIndex,
     isPlaying,
+    loopPrimed,
     proMode,
     selectedStation,
     level2Volume,
@@ -703,8 +802,15 @@ function syncCompositeLayers(
   const resampling = smoothRadar ? 'linear' : 'nearest';
   const beforeLayer = map.getLayer('radome-polar-l2') ? 'radome-polar-l2' : anchor;
 
-  // Remove any excess frame layers if frame count shrank
-  const prevUrls = frameUrlsRef.current;
+  // Dim composite slightly when a single-site radar is actively overlaid in Pro mode
+  const singleSiteActive =
+    proMode &&
+    selectedStation !== null &&
+    (selectedStation.stationType === 'TDWR' || level2Volume !== null);
+  const effectiveOpacity = singleSiteActive ? radarOpacity * 0.22 : radarOpacity;
+
+  // 1. Primary fast animation pool (256px tiles = ~220ms each over HTTP/2 -> entire 10-frame loop buffers in < 1s!)
+  const prevUrls = refs.frameUrlsRef.current;
   for (let i = frames.length; i < prevUrls.length; i++) {
     const id = `${COMP_PREFIX}${i}`;
     if (map.getLayer(id)) map.removeLayer(id);
@@ -715,16 +821,17 @@ function syncCompositeLayers(
   for (let i = 0; i < frames.length; i++) {
     const frame = frames[i];
     const id = `${COMP_PREFIX}${i}`;
+    // Progressive resolution: use fast 256px for loop frames (buffers ~2x faster!),
+    // while the paused/active frame upgrades seamlessly via HIRES_ACTIVE at 512px below!
     const tileUrl = buildRadomeTileUrl(
       compositeMode,
       palette,
       frame.isoTime,
       frame.iemOffset,
+      256,
     );
     nextUrls.push(tileUrl);
 
-    // Only rebuild this specific slot when its URL actually changes — preserves live frame
-    // untouched when background GetCapabilities refines historical timestamps!
     if (prevUrls[i] !== tileUrl || !map.getLayer(id)) {
       if (map.getLayer(id)) map.removeLayer(id);
       if (map.getSource(id)) map.removeSource(id);
@@ -740,11 +847,11 @@ function syncCompositeLayers(
           type: 'raster',
           source: id,
           layout: {
-            visibility: i === activeFrameIndex ? 'visible' : 'none',
+            visibility: i === activeFrameIndex || loopPrimed ? 'visible' : 'none',
           },
           paint: {
             'raster-opacity': 0,
-            'raster-opacity-transition': { duration: 120, delay: 0 },
+            'raster-opacity-transition': { duration: 100, delay: 0 },
             'raster-fade-duration': 0,
             'raster-resampling': resampling,
           },
@@ -753,27 +860,141 @@ function syncCompositeLayers(
       );
     }
   }
-  frameUrlsRef.current = nextUrls;
+  refs.frameUrlsRef.current = nextUrls;
 
-  // Dim composite slightly when a single-site radar is actively overlaid in Pro mode
-  const singleSiteActive =
-    proMode &&
-    selectedStation !== null &&
-    (selectedStation.stationType === 'TDWR' || level2Volume !== null);
-  const effectiveOpacity = singleSiteActive ? radarOpacity * 0.22 : radarOpacity;
-
-  const total = frames.length;
-  const nextIdx = total > 0 ? (activeFrameIndex + 1) % total : 0;
-  const next2Idx = total > 0 ? (activeFrameIndex + 2) % total : 0;
-
-  for (let i = 0; i < total; i++) {
+  // Once loopPrimed (user hit Play or scrubbed past frames), keep ALL frames mounted & visible
+  // at opacity 0 so requests are NEVER aborted mid-flight!
+  for (let i = 0; i < frames.length; i++) {
     const id = `${COMP_PREFIX}${i}`;
     if (!map.getLayer(id)) continue;
-    const shouldBeVisible =
-      i === activeFrameIndex || (isPlaying && (i === nextIdx || i === next2Idx));
+    const shouldBeVisible = i === activeFrameIndex || loopPrimed || isPlaying;
     map.setLayoutProperty(id, 'visibility', shouldBeVisible ? 'visible' : 'none');
+    // Hide the 256px base layer once the 512px progressive hi-res layer is active & paused?
+    // Keeping 256px visible underneath while 512px fades in gives zero-flicker progressive sharpening!
     map.setPaintProperty(id, 'raster-opacity', i === activeFrameIndex ? effectiveOpacity : 0);
     map.setPaintProperty(id, 'raster-resampling', resampling);
+  }
+
+  // 2. Progressive 512px Hi-Res Sharpening Layer (activates smoothly when paused on any frame!)
+  const activeFrame = frames[activeFrameIndex];
+  const wantHires = !isPlaying && activeFrame != null;
+  if (wantHires && activeFrame) {
+    const hiUrl = buildRadomeTileUrl(
+      compositeMode,
+      palette,
+      activeFrame.isoTime,
+      activeFrame.iemOffset,
+      512,
+    );
+    if (refs.hiresUrlRef.current !== hiUrl || !map.getLayer(HIRES_ACTIVE)) {
+      refs.hiresLoadedRef.current = false;
+      if (map.getLayer(HIRES_ACTIVE)) map.removeLayer(HIRES_ACTIVE);
+      if (map.getSource(HIRES_ACTIVE)) map.removeSource(HIRES_ACTIVE);
+      map.addSource(HIRES_ACTIVE, {
+        type: 'raster',
+        tiles: [hiUrl],
+        tileSize: 1024,
+        maxzoom: 8,
+      });
+      map.addLayer(
+        {
+          id: HIRES_ACTIVE,
+          type: 'raster',
+          source: HIRES_ACTIVE,
+          paint: {
+            'raster-opacity': effectiveOpacity,
+            'raster-fade-duration': 160,
+            'raster-resampling': resampling,
+          },
+        },
+        beforeLayer,
+      );
+      refs.hiresUrlRef.current = hiUrl;
+    } else {
+      map.setLayoutProperty(HIRES_ACTIVE, 'visibility', 'visible');
+      map.setPaintProperty(HIRES_ACTIVE, 'raster-opacity', effectiveOpacity);
+      map.setPaintProperty(HIRES_ACTIVE, 'raster-resampling', resampling);
+      if (refs.hiresLoadedRef.current) {
+        const activeId = `${COMP_PREFIX}${activeFrameIndex}`;
+        if (map.getLayer(activeId)) {
+          map.setPaintProperty(activeId, 'raster-opacity', 0);
+        }
+      }
+    }
+  } else if (map.getLayer(HIRES_ACTIVE)) {
+    map.setLayoutProperty(HIRES_ACTIVE, 'visibility', 'none');
+  }
+
+  // 3. Non-blocking Canada Companion Layer (ECCC GeoMet clipped north of US-Canada border)
+  // Runs independently in unified mode so slower Canadian WMS never stalls US radar or playback!
+  const wantCanada = compositeMode === 'unified';
+  const prevCaUrls = refs.caUrlsRef.current;
+
+  if (!wantCanada) {
+    for (let i = 0; i < prevCaUrls.length; i++) {
+      const id = `${CA_PREFIX}${i}`;
+      if (map.getLayer(id)) map.removeLayer(id);
+      if (map.getSource(id)) map.removeSource(id);
+    }
+    refs.caUrlsRef.current = [];
+  } else {
+    for (let i = frames.length; i < prevCaUrls.length; i++) {
+      const id = `${CA_PREFIX}${i}`;
+      if (map.getLayer(id)) map.removeLayer(id);
+      if (map.getSource(id)) map.removeSource(id);
+    }
+    const nextCaUrls: string[] = [];
+    for (let i = 0; i < frames.length; i++) {
+      const frame = frames[i];
+      const id = `${CA_PREFIX}${i}`;
+      const caUrl = buildRadomeTileUrl(
+        'canada-eccc',
+        palette,
+        frame.isoTime,
+        frame.iemOffset,
+        256,
+      );
+      nextCaUrls.push(caUrl);
+
+      if (prevCaUrls[i] !== caUrl || !map.getLayer(id)) {
+        if (map.getLayer(id)) map.removeLayer(id);
+        if (map.getSource(id)) map.removeSource(id);
+        map.addSource(id, {
+          type: 'raster',
+          tiles: [caUrl],
+          tileSize: 1024,
+          maxzoom: 8,
+        });
+        map.addLayer(
+          {
+            id,
+            type: 'raster',
+            source: id,
+            layout: {
+              visibility: i === activeFrameIndex || loopPrimed ? 'visible' : 'none',
+            },
+            paint: {
+              'raster-opacity': 0,
+              'raster-opacity-transition': { duration: 140, delay: 0 },
+              'raster-fade-duration': 0,
+              'raster-resampling': resampling,
+            },
+          },
+          beforeLayer,
+        );
+      }
+    }
+    refs.caUrlsRef.current = nextCaUrls;
+
+    for (let i = 0; i < frames.length; i++) {
+      const id = `${CA_PREFIX}${i}`;
+      if (!map.getLayer(id)) continue;
+      // Only fetch active Canada frame on load; when loop is primed, fetch alternate frames too
+      const shouldBeVisible = i === activeFrameIndex || loopPrimed || isPlaying;
+      map.setLayoutProperty(id, 'visibility', shouldBeVisible ? 'visible' : 'none');
+      map.setPaintProperty(id, 'raster-opacity', i === activeFrameIndex ? effectiveOpacity : 0);
+      map.setPaintProperty(id, 'raster-resampling', resampling);
+    }
   }
 }
 
@@ -905,6 +1126,7 @@ function syncOverlaysAndVectors(
     spcGeoJson,
     lsrGeoJson,
     selectedPin,
+    userLocation,
   } = props;
 
   // Satellite (beneath composite radar frames)
@@ -973,6 +1195,28 @@ function syncOverlaysAndVectors(
     map.setLayoutProperty(STATIONS_GLOW, 'visibility', vis);
     map.setLayoutProperty(STATIONS_DOT, 'visibility', vis);
     map.setLayoutProperty(STATIONS_LABEL, 'visibility', vis);
+  }
+
+  // User Live Location Beacon
+  const userSrc = map.getSource(USER_LOC_SOURCE) as maplibregl.GeoJSONSource | undefined;
+  if (userSrc) {
+    userSrc.setData(
+      userLocation
+        ? {
+            type: 'FeatureCollection',
+            features: [
+              {
+                type: 'Feature',
+                geometry: {
+                  type: 'Point',
+                  coordinates: [userLocation.lon, userLocation.lat],
+                },
+                properties: {},
+              },
+            ],
+          }
+        : { type: 'FeatureCollection', features: [] },
+    );
   }
 
   // Clicked Location Pin

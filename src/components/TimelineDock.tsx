@@ -2,6 +2,7 @@ import { useEffect, useRef } from 'react';
 import {
   ChevronLeft,
   ChevronRight,
+  Loader2,
   Pause,
   Play,
   RefreshCw,
@@ -24,6 +25,7 @@ interface TimelineDockProps {
   frames: TimelineFrame[];
   activeIndex: number;
   isPlaying: boolean;
+  readyCount: number;
   speed: number;
   onTogglePlay: () => void;
   onChangeIndex: (idx: number) => void;
@@ -42,6 +44,7 @@ export function TimelineDock(props: TimelineDockProps) {
     frames,
     activeIndex,
     isPlaying,
+    readyCount,
     speed,
     onTogglePlay,
     onChangeIndex,
@@ -79,6 +82,7 @@ export function TimelineDock(props: TimelineDockProps) {
       : activeFrame?.timestampMs ?? Date.now();
 
   const minsDelta = Math.max(0, Math.round((Date.now() - displayTs) / 60000));
+  const isBuffering = isPlaying && frames.length > 1 && readyCount < frames.length;
 
   return (
     <section className="timeline-dock glass-surface" aria-label="Radar playback timeline">
@@ -90,9 +94,21 @@ export function TimelineDock(props: TimelineDockProps) {
             className="play-btn"
             onClick={onTogglePlay}
             aria-label={isPlaying ? 'Pause radar loop' : 'Play radar loop'}
-            title={isPlaying ? 'Pause (Space)' : 'Play loop (Space)'}
+            title={
+              isBuffering
+                ? `Buffering radar frames (${readyCount}/${frames.length})…`
+                : isPlaying
+                  ? 'Pause (Space)'
+                  : 'Play loop (Space)'
+            }
           >
-            {isPlaying ? <Pause size={16} /> : <Play size={16} />}
+            {isBuffering && readyCount < 3 ? (
+              <Loader2 size={16} className="spin" />
+            ) : isPlaying ? (
+              <Pause size={16} />
+            ) : (
+              <Play size={16} />
+            )}
           </button>
 
           <button
@@ -159,7 +175,11 @@ export function TimelineDock(props: TimelineDockProps) {
             </span>
             <span className="time-utc">{formatUtcTime(displayTs)}</span>
           </div>
-          {activeFrame?.isLive && !isSingleWsr ? (
+          {isBuffering ? (
+            <span className="buffer-pill" title="Buffering historical radar frames">
+              {readyCount}/{frames.length}
+            </span>
+          ) : activeFrame?.isLive && !isSingleWsr ? (
             <span className="live-pill">LIVE</span>
           ) : (
             <span className="delta-pill">-{minsDelta}m</span>

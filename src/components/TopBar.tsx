@@ -36,6 +36,8 @@ interface TopBarProps {
   onSelectRegion: (region: RegionPreset) => void;
   onSelectSearchResult: (result: SearchResult) => void;
   onLocateMe: () => void;
+  hasUserLocation: boolean;
+  locating: boolean;
   alertsCount: number;
   alertsEnabled: boolean;
   onToggleAlerts: () => void;
@@ -63,6 +65,8 @@ export function TopBar(props: TopBarProps) {
     onSelectRegion,
     onSelectSearchResult,
     onLocateMe,
+    hasUserLocation,
+    locating,
     alertsCount,
     alertsEnabled,
     onToggleAlerts,
@@ -271,10 +275,14 @@ export function TopBar(props: TopBarProps) {
 
         <button
           type="button"
-          className="icon-btn"
+          className={`icon-btn locate-btn ${hasUserLocation ? 'is-located' : ''} ${locating ? 'is-locating' : ''}`}
           onClick={onLocateMe}
-          title="Jump to my location"
-          aria-label="Jump to my location"
+          title={
+            hasUserLocation
+              ? 'Re-center on your location & open local forecast'
+              : 'Detect my location'
+          }
+          aria-label="Center on my location"
         >
           <Crosshair size={16} />
         </button>
