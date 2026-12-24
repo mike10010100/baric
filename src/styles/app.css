@@ -1136,12 +1136,62 @@ input[type="range"].radome-range:focus-visible {
   bottom: 14px;
   left: 50%;
   transform: translateX(-50%);
-  width: min(610px, calc(100vw - 28px));
+  width: min(650px, calc(100vw - 28px));
   z-index: 20;
   padding: 10px 14px 10px;
   display: flex;
   flex-direction: column;
   gap: 7px;
+  overflow: hidden;
+}
+
+/* Razor-thin progressive resolution shimmer bar along top edge of timeline dock */
+.dock-progress-track {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2.5px;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 220ms ease;
+  background: var(--accent-soft);
+  overflow: hidden;
+}
+
+.dock-progress-track.is-active {
+  opacity: 1;
+}
+
+.dock-progress-shimmer {
+  width: 44%;
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    var(--accent) 45%,
+    #7dd3fc 55%,
+    transparent 100%
+  );
+  animation: dockShimmer 1.15s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+@keyframes dockShimmer {
+  0% { transform: translateX(-110%); }
+  100% { transform: translateX(250%); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dock-progress-shimmer {
+    width: 100%;
+    animation: none;
+    background: var(--accent);
+    opacity: 0.7;
+  }
+  .spin {
+    animation: none;
+  }
 }
 
 .timeline-row {
@@ -1233,19 +1283,47 @@ input[type="range"].radome-range:focus-visible {
 
 .live-pill,
 .delta-pill,
-.buffer-pill {
+.buffer-pill,
+.quality-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   font-family: var(--font-mono);
   font-size: 10px;
   font-weight: 700;
   padding: 2px 6px;
   border-radius: 6px;
   letter-spacing: 0.05em;
+  white-space: nowrap;
 }
 
 .buffer-pill {
   background: var(--accent-soft);
   color: var(--accent);
   border: 1px solid var(--accent);
+}
+
+.quality-pill {
+  transition: background 180ms ease, color 180ms ease, border-color 180ms ease;
+}
+
+.quality-pill.is-loading,
+.quality-pill.is-sharpening {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border: 1px solid var(--accent);
+}
+
+.quality-pill.is-hd {
+  background: var(--surface-sub);
+  color: var(--text);
+  border: 1px solid var(--border);
+}
+
+.quality-pill.is-preview {
+  background: var(--surface-sub);
+  color: var(--text-muted);
+  border: 1px solid var(--border);
 }
 
 .live-pill {
@@ -1774,10 +1852,16 @@ input[type="range"].radome-range:focus-visible {
 
   .pro-toggle-btn.is-pro,
   .tilt-chip.is-active,
-  .play-btn {
+  .play-btn,
+  .quality-pill.is-sharpening,
+  .quality-pill.is-loading {
     background: Highlight;
     color: HighlightText;
     border: 1px solid Highlight;
+  }
+
+  .dock-progress-shimmer {
+    background: Highlight;
   }
 }
 

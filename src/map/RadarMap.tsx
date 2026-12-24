@@ -19,6 +19,7 @@ import type {
   Level2Volume,
   OverlayState,
   PaletteId,
+  RadarQualityState,
   RadarStation,
   ResolvedTheme,
   SingleSiteProduct,
@@ -46,6 +47,7 @@ interface RadarMapProps {
   activeFrameIndex: number;
   isPlaying: boolean;
   loopPrimed: boolean;
+  canadaLoopPrimed: boolean;
   proMode: boolean;
   overlays: OverlayState;
   stations: RadarStation[];
@@ -66,6 +68,7 @@ interface RadarMapProps {
   onSelectAlert: (alert: WeatherAlertFeature) => void;
   onTelemetryChange: (telemetry: CursorTelemetry | null) => void;
   onFrameReadinessChange: (readyIndices: number[]) => void;
+  onQualityChange: (quality: RadarQualityState) => void;
 }
 
 const COMP_PREFIX = 'radome-comp-frame-';
@@ -128,6 +131,7 @@ export function RadarMap(props: RadarMapProps) {
     activeFrameIndex,
     isPlaying,
     loopPrimed,
+    canadaLoopPrimed,
     proMode,
     overlays,
     stations,
@@ -154,6 +158,8 @@ export function RadarMap(props: RadarMapProps) {
   const hiresUrlRef = useRef<string>('');
   const hiresLoadedRef = useRef<boolean>(false);
   const readySigRef = useRef<string>('');
+  const qualitySigRef = useRef<RadarQualityState | ''>('');
+  const evaluateQualityRef = useRef<() => void>(() => {});
 
   // Keep latest callbacks/data accessible in map event handlers without rebinding
   const latestRef = useRef(props);
@@ -357,22 +363,80 @@ export function RadarMap(props: RadarMapProps) {
       }
     };
 
+    // Track progressive resolution state (loading -> sharpening SD→HD -> hd) and manage seamless 256px->512px handoff
+    const evaluateQuality = () => {
+      const cur = latestRef.current;
+      if (!styleReadyRef.current || cur.frames.length === 0) return;
+
+      let next: RadarQualityState;
+      const activeCompId = `${COMP_PREFIX}${cur.activeFrameIndex}`;
+      const singleSiteActive =
+        cur.proMode &&
+        cur.selectedStation !== null &&
+        (cur.selectedStation.stationType === 'TDWR' || cur.level2Volume !== null);
+      const effectiveOpacity = singleSiteActive ? cur.radarOpacity * 0.22 : cur.radarOpacity;
+
+      if (cur.isPlaying) {
+        next = 'preview';
+      } else {
+        const compLoaded = Boolean(map.getSource(activeCompId) && map.isSourceLoaded(activeCompId));
+        const hiresLoaded = Boolean(map.getSource(HIRES_ACTIVE) && map.isSourceLoaded(HIRES_ACTIVE));
+
+        if (hiresLoaded) {
+          next = 'hd';
+          if (!hiresLoadedRef.current) {
+            hiresLoadedRef.current = true;
+            if (map.getLayer(activeCompId)) {
+              map.setPaintProperty(activeCompId, 'raster-opacity', 0);
+            }
+          }
+        } else if (compLoaded) {
+          next = 'sharpening';
+          if (hiresLoadedRef.current) {
+            hiresLoadedRef.current = false;
+            if (map.getLayer(activeCompId)) {
+              map.setPaintProperty(activeCompId, 'raster-opacity', effectiveOpacity);
+            }
+          }
+        } else {
+          next = 'loading';
+          if (hiresLoadedRef.current) {
+            hiresLoadedRef.current = false;
+            if (map.getLayer(activeCompId)) {
+              map.setPaintProperty(activeCompId, 'raster-opacity', effectiveOpacity);
+            }
+          }
+        }
+      }
+
+      if (next !== qualitySigRef.current) {
+        qualitySigRef.current = next;
+        cur.onQualityChange(next);
+      }
+    };
+    evaluateQualityRef.current = evaluateQuality;
+
+    map.on('dataloading', (ev) => {
+      const srcId = (ev as { sourceId?: string }).sourceId;
+      if (srcId === HIRES_ACTIVE || srcId?.startsWith(COMP_PREFIX)) {
+        evaluateQuality();
+      }
+    });
+
     map.on('sourcedata', (ev) => {
       if (ev.sourceId?.startsWith(COMP_PREFIX) && ev.isSourceLoaded) {
         reportReadiness();
       }
-      if (ev.sourceId === HIRES_ACTIVE && ev.isSourceLoaded && !hiresLoadedRef.current) {
-        hiresLoadedRef.current = true;
-        const cur = latestRef.current;
-        if (!cur.isPlaying) {
-          const activeId = `${COMP_PREFIX}${cur.activeFrameIndex}`;
-          if (map.getLayer(activeId)) {
-            map.setPaintProperty(activeId, 'raster-opacity', 0);
-          }
-        }
+      if (ev.sourceId === HIRES_ACTIVE || ev.sourceId?.startsWith(COMP_PREFIX)) {
+        evaluateQuality();
       }
     });
-    map.on('idle', reportReadiness);
+
+    map.on('moveend', evaluateQuality);
+    map.on('idle', () => {
+      reportReadiness();
+      evaluateQuality();
+    });
 
     return () => {
       styleReadyRef.current = false;
@@ -392,6 +456,7 @@ export function RadarMap(props: RadarMapProps) {
     hiresUrlRef.current = '';
     hiresLoadedRef.current = false;
     readySigRef.current = '';
+    qualitySigRef.current = '';
 
     loadBasemapStyle(theme)
       .then((style) => {
@@ -411,6 +476,7 @@ export function RadarMap(props: RadarMapProps) {
             hiresUrlRef,
             hiresLoadedRef,
           });
+          evaluateQualityRef.current();
         };
 
         map.once('style.load', onStyleReady);
@@ -438,6 +504,7 @@ export function RadarMap(props: RadarMapProps) {
       hiresUrlRef,
       hiresLoadedRef,
     });
+    evaluateQualityRef.current();
   }, [
     compositeMode,
     palette,
@@ -447,6 +514,7 @@ export function RadarMap(props: RadarMapProps) {
     activeFrameIndex,
     isPlaying,
     loopPrimed,
+    canadaLoopPrimed,
     proMode,
     selectedStation,
     level2Volume,
@@ -792,6 +860,7 @@ function syncCompositeLayers(
     activeFrameIndex,
     isPlaying,
     loopPrimed,
+    canadaLoopPrimed,
     proMode,
     selectedStation,
     level2Volume,
@@ -971,7 +1040,7 @@ function syncCompositeLayers(
             type: 'raster',
             source: id,
             layout: {
-              visibility: i === activeFrameIndex || loopPrimed ? 'visible' : 'none',
+              visibility: i === activeFrameIndex || canadaLoopPrimed || isPlaying ? 'visible' : 'none',
             },
             paint: {
               'raster-opacity': 0,
@@ -989,8 +1058,8 @@ function syncCompositeLayers(
     for (let i = 0; i < frames.length; i++) {
       const id = `${CA_PREFIX}${i}`;
       if (!map.getLayer(id)) continue;
-      // Only fetch active Canada frame on load; when loop is primed, fetch alternate frames too
-      const shouldBeVisible = i === activeFrameIndex || loopPrimed || isPlaying;
+      // Keep HTTP/1.1 ECCC GeoMet on active-frame-only until the user actually plays/scrubs the loop!
+      const shouldBeVisible = i === activeFrameIndex || canadaLoopPrimed || isPlaying;
       map.setLayoutProperty(id, 'visibility', shouldBeVisible ? 'visible' : 'none');
       map.setPaintProperty(id, 'raster-opacity', i === activeFrameIndex ? effectiveOpacity : 0);
       map.setPaintProperty(id, 'raster-resampling', resampling);

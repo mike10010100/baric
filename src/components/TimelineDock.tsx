@@ -16,6 +16,7 @@ import { formatUtcTime } from '../providers/registry';
 import type {
   CompositeMode,
   PaletteId,
+  RadarQualityState,
   RadarStation,
   SingleSiteProduct,
   TimelineFrame,
@@ -26,6 +27,7 @@ interface TimelineDockProps {
   activeIndex: number;
   isPlaying: boolean;
   readyCount: number;
+  radarQuality: RadarQualityState;
   speed: number;
   onTogglePlay: () => void;
   onChangeIndex: (idx: number) => void;
@@ -45,6 +47,7 @@ export function TimelineDock(props: TimelineDockProps) {
     activeIndex,
     isPlaying,
     readyCount,
+    radarQuality,
     speed,
     onTogglePlay,
     onChangeIndex,
@@ -83,9 +86,25 @@ export function TimelineDock(props: TimelineDockProps) {
 
   const minsDelta = Math.max(0, Math.round((Date.now() - displayTs) / 60000));
   const isBuffering = isPlaying && frames.length > 1 && readyCount < frames.length;
+  const showResolutionShimmer =
+    !isSingleWsr &&
+    !isPlaying &&
+    (radarQuality === 'loading' || radarQuality === 'sharpening');
 
   return (
     <section className="timeline-dock glass-surface" aria-label="Radar playback timeline">
+      <div
+        className={`dock-progress-track ${showResolutionShimmer ? 'is-active' : ''}`}
+        role="progressbar"
+        aria-hidden={!showResolutionShimmer}
+        aria-label={
+          radarQuality === 'loading'
+            ? 'Loading radar tiles'
+            : 'Sharpening radar to 512px HD'
+        }
+      >
+        <div className="dock-progress-shimmer" />
+      </div>
       <div className="timeline-row">
         {/* Playback controls */}
         <div className="playback-controls">
@@ -177,12 +196,39 @@ export function TimelineDock(props: TimelineDockProps) {
           </div>
           {isBuffering ? (
             <span className="buffer-pill" title="Buffering historical radar frames">
+              <Loader2 size={10} className="spin" />
               {readyCount}/{frames.length}
             </span>
           ) : activeFrame?.isLive && !isSingleWsr ? (
             <span className="live-pill">LIVE</span>
           ) : (
             <span className="delta-pill">-{minsDelta}m</span>
+          )}
+          {!isSingleWsr && !isBuffering && (
+            <span
+              className={`quality-pill is-${radarQuality}`}
+              aria-live="polite"
+              title={
+                radarQuality === 'hd'
+                  ? 'Full-resolution 512px HD radar loaded'
+                  : radarQuality === 'sharpening'
+                    ? 'Fast preview visible — streaming crisp 512px HD tiles'
+                    : radarQuality === 'preview'
+                      ? 'Playing smooth 256px loop (pauses sharpen to 512px HD)'
+                      : 'Loading live radar tiles'
+              }
+            >
+              {(radarQuality === 'loading' || radarQuality === 'sharpening') && (
+                <Loader2 size={10} className="spin" aria-hidden="true" />
+              )}
+              {radarQuality === 'hd'
+                ? 'HD'
+                : radarQuality === 'sharpening'
+                  ? 'SD→HD'
+                  : radarQuality === 'preview'
+                    ? 'LOOP'
+                    : 'SYNC'}
+            </span>
           )}
           <button
             type="button"
