@@ -6,9 +6,12 @@ import {
 } from '../data/palettes';
 import type { CompositeMode, PaletteId } from '../types/radar';
 import {
-  advectNowcastField,
-  estimateOpticalFlow,
+  PAD_RATIO,
+  advectPaddedNowcastField,
+  buildPaddedField,
+  estimatePaddedOpticalFlow,
   type OpticalFlowField,
+  type PaddedField,
 } from './opticalFlow';
 import { resolveUpstreamTasks, tileToMercatorBbox, type UpstreamTileTask } from './registry';
 import type { TileWorkerRequest, TileWorkerResponse } from './tileWorker';
@@ -110,15 +113,42 @@ export function getCachedTileField(
   return fieldCache.get(buildFieldCacheKey(mode, resPx, timeIso, iemOffset, z, x, y));
 }
 
-export function getOrComputeOpticalFlow(
-  flowKey: string,
-  prevField: Uint8Array,
-  currField: Uint8Array,
+export function getNeighborTileFields(
+  mode: CompositeMode,
   resPx: number,
+  timeIso: string,
+  iemOffset: string,
+  z: number,
+  x: number,
+  y: number,
+): Array<Uint8Array | undefined> {
+  const n = 2 ** z;
+  const out: Array<Uint8Array | undefined> = new Array(9);
+  for (let dy = -1; dy <= 1; dy++) {
+    const ny = y + dy;
+    for (let dx = -1; dx <= 1; dx++) {
+      const nx = x + dx;
+      const idx = (dy + 1) * 3 + (dx + 1);
+      if (nx < 0 || nx >= n || ny < 0 || ny >= n) continue;
+      const entry = fieldCache.get(
+        buildFieldCacheKey(mode, resPx, timeIso, iemOffset, z, nx, ny),
+      );
+      if (entry && !entry.empty && entry.packedField) {
+        out[idx] = entry.packedField;
+      }
+    }
+  }
+  return out;
+}
+
+export function getOrComputePaddedOpticalFlow(
+  flowKey: string,
+  prevPadded: PaddedField,
+  currPadded: PaddedField,
 ): OpticalFlowField {
   const cached = flowCache.get(flowKey);
   if (cached) return cached;
-  const computed = estimateOpticalFlow(prevField, currField, resPx);
+  const computed = estimatePaddedOpticalFlow(prevPadded, currPadded);
   flowCache.set(flowKey, computed);
   return computed;
 }
@@ -382,39 +412,103 @@ export function registerRadomeTileProtocol(): void {
       return { data: bitmap };
     }
 
-    // Client-side Optical-Flow Nowcast (+15m / +30m / +45m) computed directly from cached live scans!
+    // Client-side Optical-Flow Nowcast (+15m / +30m / +45m) with seamless 3×3 neighbor halo stitching!
     if (timeIso.startsWith('nowcast:')) {
       const payload = timeIso.slice(8);
       const [scaleStr, rawBase, rawPrev] = payload.split('|');
       const scale = Math.max(0.25, Math.min(5, parseFloat(scaleStr) || 1.25));
       const baseIso = rawBase === 'live' ? '' : rawBase || '';
       const prevIso = rawPrev === 'live' ? '' : rawPrev || '';
-      const nowRes = 256; // Optical-flow nowcast operates cleanly on fast 256px scans
+      const nowRes = 256;
+      const padPx = Math.round(nowRes * PAD_RATIO); // 80 px halo
+      const n = 2 ** z;
 
-      const [currEntry, prevEntry] = await Promise.all([
-        ensureFieldCached(mode, nowRes, baseIso, '', z, x, y, paletteId, abortController.signal, false),
-        ensureFieldCached(mode, nowRes, prevIso, '', z, x, y, paletteId, abortController.signal, false),
+      // For fast HTTP/2 modes (NOAA OpenGeo), fetch any missing tiles in the 3×3 neighborhood
+      // (deduplicated via inflightFetches) so storms flow seamlessly across every tile edge!
+      // For HTTP/1.1 / academic servers (ECCC, IEM, EU), fetch only center tile and stitch cached neighbors.
+      const fetchFullRing = mode === 'unified' || mode === 'us-noaa';
+
+      const loadRing = async (iso: string): Promise<Array<Uint8Array | undefined>> => {
+        const ring: Array<Uint8Array | undefined> = new Array(9);
+        const jobs: Promise<void>[] = [];
+        for (let dy = -1; dy <= 1; dy++) {
+          const ny = y + dy;
+          for (let dx = -1; dx <= 1; dx++) {
+            const nx = x + dx;
+            const idx = (dy + 1) * 3 + (dx + 1);
+            if (nx < 0 || nx >= n || ny < 0 || ny >= n) continue;
+            const isCenter = dx === 0 && dy === 0;
+            if (isCenter || fetchFullRing) {
+              jobs.push(
+                ensureFieldCached(
+                  mode,
+                  nowRes,
+                  iso,
+                  '',
+                  z,
+                  nx,
+                  ny,
+                  paletteId,
+                  abortController.signal,
+                  false,
+                ).then((entry) => {
+                  if (entry && !entry.empty && entry.packedField) {
+                    ring[idx] = entry.packedField;
+                  }
+                }),
+              );
+            } else {
+              const cachedNbr = fieldCache.get(
+                buildFieldCacheKey(mode, nowRes, iso, '', z, nx, ny),
+              );
+              if (cachedNbr && !cachedNbr.empty && cachedNbr.packedField) {
+                ring[idx] = cachedNbr.packedField;
+              }
+            }
+          }
+        }
+        await Promise.all(jobs);
+        return ring;
+      };
+
+      const [currRing, prevRing] = await Promise.all([
+        loadRing(baseIso),
+        loadRing(prevIso),
       ]);
 
-      if (!currEntry || currEntry.empty || !currEntry.packedField) {
+      // Skip only if BOTH center AND all 8 neighbors are completely empty (storms can move into empty tiles!)
+      const hasAnyCurr = currRing.some(Boolean);
+      if (!hasAnyCurr) {
         fieldCache.set(fieldKey, { empty: true, resPx: nowRes });
         notifyFieldListeners();
         return { data: await createEmptyBitmap() };
       }
 
+      const currPadded = buildPaddedField(currRing, nowRes, padPx);
       let advected: Uint8Array;
-      const decay = Math.max(0.8, 1 - scale * 0.045);
-      if (prevEntry && !prevEntry.empty && prevEntry.packedField) {
-        const fKey = `${mode}/${nowRes}/${prevIso || 'live'}->${baseIso || 'live'}/${z}/${x}/${y}`;
-        const flow = getOrComputeOpticalFlow(
-          fKey,
-          prevEntry.packedField,
-          currEntry.packedField,
-          nowRes,
-        );
-        advected = advectNowcastField(currEntry.packedField, nowRes, flow, scale, decay);
+      const decay = Math.max(0.82, 1 - scale * 0.04);
+
+      if (prevRing.some(Boolean)) {
+        const prevPadded = buildPaddedField(prevRing, nowRes, padPx);
+        const fKey = `padflow:${mode}/${nowRes}/${prevIso || 'live'}->${baseIso || 'live'}/${z}/${x}/${y}`;
+        const flow = getOrComputePaddedOpticalFlow(fKey, prevPadded, currPadded);
+        advected = advectPaddedNowcastField(currPadded, flow, scale, decay);
       } else {
-        advected = currEntry.packedField;
+        advected = currRing[4] ?? new Uint8Array(nowRes * nowRes);
+      }
+
+      // Check whether advected center tile actually contains any echoes
+      let anyEcho = false;
+      for (let i = 0; i < advected.length; i++) {
+        if (advected[i] !== 0) {
+          anyEcho = true;
+          break;
+        }
+      }
+      if (!anyEcho) {
+        fieldCache.set(fieldKey, { empty: true, resPx: nowRes });
+        notifyFieldListeners();
+        return { data: await createEmptyBitmap() };
       }
 
       const telemetry = buildTelemetryGrid(advected, nowRes);
