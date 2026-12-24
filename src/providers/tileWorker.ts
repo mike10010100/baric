@@ -1,7 +1,13 @@
 import {
+  PRECIP_CLASS_SHIFT,
+  PRECIP_INTENSITY_MASK,
+  PRECIP_RAIN,
+  PRECIP_SNOW,
   RADAR_PALETTES,
   buildLut,
   getAgencyDecoderLut,
+  getPackedDecoderLut,
+  type PackedDecoderKind,
 } from '../data/palettes';
 import type { PaletteId } from '../types/radar';
 import {
@@ -48,20 +54,28 @@ const CANADA_CLIP_MERCATOR: Array<[number, number]> = CANADA_CLIP_POLYGON.map(
   },
 );
 
-const rainLutCache = new Map<PaletteId, Uint8Array>();
-const snowLutCache = new Map<PaletteId, Uint8Array>();
+interface PaletteLuts {
+  rainLut: Uint8Array;
+  snowLut: Uint8Array;
+  mixLut: Uint8Array;
+  iceLut: Uint8Array;
+}
 
-function getLuts(paletteId: PaletteId): { rainLut: Uint8Array; snowLut: Uint8Array } {
-  let rainLut = rainLutCache.get(paletteId);
-  let snowLut = snowLutCache.get(paletteId);
-  if (!rainLut || !snowLut) {
+const lutCache = new Map<PaletteId, PaletteLuts>();
+
+function getLuts(paletteId: PaletteId): PaletteLuts {
+  let cached = lutCache.get(paletteId);
+  if (!cached) {
     const meta = RADAR_PALETTES[paletteId] ?? RADAR_PALETTES.atmospheric;
-    rainLut = buildLut(meta.rainStops, 0, 75);
-    snowLut = buildLut(meta.snowStops, 0, 1);
-    rainLutCache.set(paletteId, rainLut);
-    snowLutCache.set(paletteId, snowLut);
+    cached = {
+      rainLut: buildLut(meta.rainStops, 0, 75),
+      snowLut: buildLut(meta.snowStops, 0, 1),
+      mixLut: buildLut(meta.mixStops, 0, 1),
+      iceLut: buildLut(meta.iceStops, 0, 1),
+    };
+    lutCache.set(paletteId, cached);
   }
-  return { rainLut, snowLut };
+  return cached;
 }
 
 function applyCanadaClip(
@@ -156,7 +170,8 @@ function renderPackedFieldToBitmap(
   resPx: number,
   paletteId: PaletteId,
 ): ImageBitmap {
-  const { rainLut, snowLut } = getLuts(paletteId);
+  const { rainLut, snowLut, mixLut, iceLut } = getLuts(paletteId);
+  const luts = [rainLut, snowLut, mixLut, iceLut];
   const canvas = new OffscreenCanvas(resPx, resPx);
   const ctx = canvas.getContext('2d')!;
   const out = ctx.createImageData(resPx, resPx);
@@ -166,10 +181,11 @@ function renderPackedFieldToBitmap(
   for (let p = 0; p < pixelCount; p++) {
     const packed = packedField[p];
     if (packed === 0) continue;
-    const isSnow = (packed & 128) !== 0;
-    const level = packed & 127;
-    const lutIdx = Math.min(255, Math.round((level / 127) * 255)) * 4;
-    const lut = isSnow ? snowLut : rainLut;
+    const pClass = (packed >> PRECIP_CLASS_SHIFT) & 3;
+    const level = packed & PRECIP_INTENSITY_MASK;
+    if (level === 0) continue;
+    const lutIdx = Math.min(255, Math.round((level / 63) * 255)) * 4;
+    const lut = luts[pClass];
     const o = p * 4;
     outData[o] = lut[lutIdx];
     outData[o + 1] = lut[lutIdx + 1];
@@ -195,6 +211,8 @@ async function fetchTaskPixels(
     const bitmap = await createImageBitmap(blob);
     const canvas = new OffscreenCanvas(resPx, resPx);
     const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
+    // Preserve crisp discrete colors for categorical precip-type masks & multi-class ramps
+    ctx.imageSmoothingEnabled = !(task.isPrecipMask || task.isMultiClass);
     if (task.clipToCanada) {
       ctx.save();
       applyCanadaClip(ctx, bbox, resPx);
@@ -337,20 +355,71 @@ self.onmessage = async (ev: MessageEvent<TileWorkerRequest>) => {
     }
 
     const pixelCount = resPx * resPx;
-    const rainField = new Uint8Array(pixelCount);
-    const snowField = new Uint8Array(pixelCount);
+    const intensityField = new Uint8Array(pixelCount);
+    const classField = new Uint8Array(pixelCount);
+    const maskClassField = new Uint8Array(pixelCount);
+    const maskFloorField = new Uint8Array(pixelCount);
     let anyData = false;
     let anyFailed = false;
 
     for (let tIdx = 0; tIdx < tasks.length; tIdx++) {
       const entry = results[tIdx];
-      if (!entry.ok) anyFailed = true;
+      const task = tasks[tIdx];
+      if (!entry.ok && !task.isPrecipMask) anyFailed = true;
       const buf = entry.pixels;
       if (!buf) continue;
-      const task = tasks[tIdx];
-      const target = task.isSnow ? snowField : rainField;
-      const lut = getAgencyDecoderLut(task.decoder);
 
+      if (task.isPrecipMask) {
+        const packedLut = getPackedDecoderLut(task.decoder as PackedDecoderKind);
+        const allowFloor = task.decoder === 'eccc-sfcptype-mask';
+        for (let p = 0; p < pixelCount; p++) {
+          const o = p * 4;
+          if (buf[o + 3] < 40) continue;
+          const r = buf[o];
+          const g = buf[o + 1];
+          const b = buf[o + 2];
+          if (r < 12 && g < 12 && b < 12) continue;
+          const decoded = packedLut[((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3)];
+          const cls = (decoded >> PRECIP_CLASS_SHIFT) & 3;
+          if (cls > 0) {
+            maskClassField[p] = cls;
+            if (allowFloor) {
+              const floorVal = decoded & PRECIP_INTENSITY_MASK;
+              if (floorVal > maskFloorField[p]) {
+                maskFloorField[p] = floorVal;
+                anyData = true;
+              }
+            }
+          }
+        }
+        continue;
+      }
+
+      if (task.isMultiClass) {
+        const packedLut = getPackedDecoderLut(task.decoder as PackedDecoderKind);
+        for (let p = 0; p < pixelCount; p++) {
+          const o = p * 4;
+          const a = buf[o + 3];
+          if (a < 18) continue;
+          const r = buf[o];
+          const g = buf[o + 1];
+          const b = buf[o + 2];
+          if (r < 12 && g < 12 && b < 12) continue;
+          const decoded = packedLut[((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3)];
+          let v63 = decoded & PRECIP_INTENSITY_MASK;
+          if (v63 === 0) continue;
+          if (a < 220) v63 = Math.round((v63 * a) / 220);
+          if (v63 > intensityField[p]) {
+            intensityField[p] = v63;
+            classField[p] = (decoded >> PRECIP_CLASS_SHIFT) & 3;
+            anyData = true;
+          }
+        }
+        continue;
+      }
+
+      const lut = getAgencyDecoderLut(task.decoder);
+      const taskClass = task.isSnow ? PRECIP_SNOW : PRECIP_RAIN;
       for (let p = 0; p < pixelCount; p++) {
         const o = p * 4;
         const a = buf[o + 3];
@@ -362,9 +431,10 @@ self.onmessage = async (ev: MessageEvent<TileWorkerRequest>) => {
         let v255 = lut[((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3)];
         if (v255 === 0) continue;
         if (a < 220) v255 = Math.round((v255 * a) / 220);
-        const v127 = v255 >> 1;
-        if (v127 > target[p]) {
-          target[p] = v127;
+        const v63 = Math.min(63, Math.round((v255 / 255) * 63));
+        if (v63 > intensityField[p]) {
+          intensityField[p] = v63;
+          classField[p] = taskClass;
           anyData = true;
         }
       }
@@ -375,16 +445,31 @@ self.onmessage = async (ev: MessageEvent<TileWorkerRequest>) => {
       return;
     }
 
-    // Compact 1-byte-per-pixel palette-independent field (bits 0..6 = intensity, bit 7 = snow)
+    // Compact 1-byte-per-pixel palette-independent field:
+    // bits 0..5 = intensity (0..63), bits 6..7 = precip class (0=Rain, 1=Snow, 2=Mix, 3=Ice)
     const packedField = new Uint8Array(pixelCount);
+    let anyPacked = false;
     for (let p = 0; p < pixelCount; p++) {
-      const rv = rainField[p];
-      const sv = snowField[p];
-      if (sv > rv && sv > 2) {
-        packedField[p] = 128 | sv;
-      } else if (rv > 2) {
-        packedField[p] = rv;
+      let v = intensityField[p];
+      let cls = classField[p];
+      const mCls = maskClassField[p];
+      if (mCls > 0) {
+        if (v > 1) {
+          cls = mCls;
+        } else if (maskFloorField[p] > 1) {
+          v = maskFloorField[p];
+          cls = mCls;
+        }
       }
+      if (v > 1) {
+        packedField[p] = (cls << PRECIP_CLASS_SHIFT) | Math.min(63, v);
+        anyPacked = true;
+      }
+    }
+
+    if (!anyPacked) {
+      postEmpty(msg.id, !anyFailed);
+      return;
     }
 
     const bitmap = renderPackedFieldToBitmap(packedField, resPx, paletteId);

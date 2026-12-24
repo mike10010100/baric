@@ -50,6 +50,7 @@ interface RadarMapProps {
   initialCenter: [number, number];
   initialZoom: number;
   compositeMode: CompositeMode;
+  winterPrecip: boolean;
   palette: PaletteId;
   radarOpacity: number;
   smoothRadar: boolean;
@@ -185,6 +186,7 @@ export function RadarMap(props: RadarMapProps) {
     initialCenter,
     initialZoom,
     compositeMode,
+    winterPrecip,
     palette,
     radarOpacity,
     smoothRadar,
@@ -424,6 +426,7 @@ export function RadarMap(props: RadarMapProps) {
         lon,
         map.getZoom(),
         activeFrame?.isoTime ?? '',
+        cur.winterPrecip,
       );
       const forecastHour = Math.max(0, (activeFrame?.forecastMinutes ?? 0) / 60);
       const windSample =
@@ -516,6 +519,7 @@ export function RadarMap(props: RadarMapProps) {
       gpu.setConfig({
         enabled: wantGpu,
         compositeMode: cur.compositeMode,
+        winterPrecip: cur.winterPrecip,
         palette: cur.palette,
         opacity: effectiveOpacity,
         smooth: cur.smoothRadar,
@@ -898,6 +902,7 @@ export function RadarMap(props: RadarMapProps) {
     evaluateQualityRef.current();
   }, [
     compositeMode,
+    winterPrecip,
     palette,
     radarOpacity,
     smoothRadar,
@@ -1401,6 +1406,7 @@ function syncCompositeLayers(
 ): void {
   const {
     compositeMode,
+    winterPrecip,
     palette,
     radarOpacity,
     smoothRadar,
@@ -1451,6 +1457,7 @@ function syncCompositeLayers(
       frame.isoTime,
       frame.iemOffset,
       256,
+      winterPrecip,
     );
     nextUrls.push(tileUrl);
 
@@ -1525,6 +1532,7 @@ function syncCompositeLayers(
       activeFrame.isoTime,
       activeFrame.iemOffset,
       512,
+      winterPrecip,
     );
     if (refs.hiresUrlRef.current !== hiUrl || !map.getLayer(HIRES_ACTIVE)) {
       refs.hiresLoadedRef.current = false;
@@ -1598,6 +1606,7 @@ function syncCompositeLayers(
         frame.isoTime,
         frame.iemOffset,
         256,
+        winterPrecip,
       );
       nextCaUrls.push(caUrl);
 

@@ -1,13 +1,21 @@
 import { WIND_ALTITUDES, formatWindCompass } from '../providers/wind';
-import type { CursorTelemetry, UnitsSystem } from '../types/radar';
+import type { CursorTelemetry, PrecipType, UnitsSystem } from '../types/radar';
 
 interface TelemetryBarProps {
   telemetry: CursorTelemetry | null;
   units: UnitsSystem;
   proMode: boolean;
+  winterPrecip: boolean;
 }
 
-export function TelemetryBar({ telemetry, units, proMode }: TelemetryBarProps) {
+const PRECIP_LABEL: Record<PrecipType, string> = {
+  rain: 'Rain',
+  snow: 'Snow',
+  mix: 'Wintry Mix',
+  ice: 'Freezing Rain',
+};
+
+export function TelemetryBar({ telemetry, units, proMode, winterPrecip }: TelemetryBarProps) {
   if (!telemetry) return null;
 
   const hasWind = telemetry.windSpeedKmh != null && telemetry.windDirectionDeg != null;
@@ -72,12 +80,14 @@ export function TelemetryBar({ telemetry, units, proMode }: TelemetryBarProps) {
     );
   }
 
+  const ptype = telemetry.compositePrecipType ?? 'rain';
+
   return (
     <div className="telemetry-pill glass-pill" aria-live="off">
       {telemetry.compositeDbz != null && (
-        <span className="tel-value">
-          ~{telemetry.compositeDbz} dBZ ·{' '}
-          {telemetry.compositePrecipType === 'snow' ? 'Snow' : 'Rain'}
+        <span className={`tel-value ${winterPrecip ? `is-${ptype}` : ''}`}>
+          ~{telemetry.compositeDbz} dBZ
+          {winterPrecip ? ` · ${PRECIP_LABEL[ptype]}` : ''}
         </span>
       )}
       {windReadout && <span className="tel-wind">Wind {windReadout}</span>}

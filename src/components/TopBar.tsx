@@ -62,6 +62,8 @@ interface TopBarProps {
   onChangeOpacity: (v: number) => void;
   smoothRadar: boolean;
   onToggleSmooth: () => void;
+  winterPrecip: boolean;
+  onToggleWinterPrecip: () => void;
   liquidFlow: boolean;
   onToggleLiquidFlow: () => void;
   stormBloom: boolean;
@@ -103,6 +105,8 @@ export function TopBar(props: TopBarProps) {
     onChangeOpacity,
     smoothRadar,
     onToggleSmooth,
+    winterPrecip,
+    onToggleWinterPrecip,
     liquidFlow,
     onToggleLiquidFlow,
     stormBloom,
@@ -577,6 +581,18 @@ export function TopBar(props: TopBarProps) {
         </div>
 
         <div className="setting-group">
+          <div className="setting-label-row">
+            <span className="setting-label">Winter Precip Type</span>
+            <button
+              type="button"
+              className={`chip-toggle ${winterPrecip ? 'is-on' : ''}`}
+              onClick={onToggleWinterPrecip}
+              aria-pressed={winterPrecip}
+              title="Distinguish Rain, Snow, Wintry Mix, and Freezing Rain in Unified & Future Radar"
+            >
+              {winterPrecip ? 'Rain · Snow · Ice' : 'Pure Reflectivity'}
+            </button>
+          </div>
           <div className="setting-label-row">
             <span className="setting-label">Gate Filtering</span>
             <button

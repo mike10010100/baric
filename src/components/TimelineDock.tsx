@@ -12,6 +12,7 @@ import {
   RADAR_PALETTES,
   buildGradientCss,
   getMomentColorSpec,
+  sampleStops,
 } from '../data/palettes';
 import { formatUtcTime } from '../providers/registry';
 import type {
@@ -40,6 +41,7 @@ interface TimelineDockProps {
   onRefresh: () => void;
   palette: PaletteId;
   compositeMode: CompositeMode;
+  winterPrecip: boolean;
   proMode: boolean;
   selectedStation: RadarStation | null;
   selectedMoment: SingleSiteProduct;
@@ -64,6 +66,7 @@ export function TimelineDock(props: TimelineDockProps) {
     onRefresh,
     palette,
     compositeMode,
+    winterPrecip,
     proMode,
     selectedStation,
     selectedMoment,
@@ -108,6 +111,17 @@ export function TimelineDock(props: TimelineDockProps) {
     !isSingleWsr &&
     !isPlaying &&
     (radarQuality === 'loading' || radarQuality === 'sharpening');
+
+  const showWinterLegend =
+    !isSingleWsr &&
+    winterPrecip &&
+    (compositeMode === 'unified' || compositeMode === 'canada-eccc');
+  const toRgbCss = (rgba: [number, number, number, number]) =>
+    `rgb(${rgba[0]}, ${rgba[1]}, ${rgba[2]})`;
+  const rainSwatch = toRgbCss(sampleStops(paletteMeta.rainStops, 26));
+  const snowSwatch = toRgbCss(sampleStops(paletteMeta.snowStops, 0.4));
+  const mixSwatch = toRgbCss(sampleStops(paletteMeta.mixStops, 0.52));
+  const iceSwatch = toRgbCss(sampleStops(paletteMeta.iceStops, 0.52));
 
   return (
     <section
@@ -311,7 +325,10 @@ export function TimelineDock(props: TimelineDockProps) {
       </div>
 
       {/* Adaptive Color Legend */}
-      <div className="legend-row" aria-label="Radar color scale">
+      <div
+        className={`legend-row ${showWinterLegend ? 'has-winter' : ''}`}
+        aria-label="Radar color scale"
+      >
         {momentSpec ? (
           <>
             <span className="legend-title">
@@ -340,21 +357,45 @@ export function TimelineDock(props: TimelineDockProps) {
         ) : compositeMode === 'us-ptype' ? (
           <div className="ptype-legend">
             <span className="ptype-item">
-              <i style={{ background: '#22c55e' }} /> Rain
+              <i style={{ background: '#0450a4' }} /> Stratiform Rain
             </span>
             <span className="ptype-item">
-              <i style={{ background: '#f59e0b' }} /> Heavy Rain
+              <i style={{ background: '#6effff' }} /> Cool Rain
             </span>
             <span className="ptype-item">
-              <i style={{ background: '#ec4899' }} /> Freezing / Mix
+              <i style={{ background: '#c8c8c8' }} /> Snow
             </span>
             <span className="ptype-item">
-              <i style={{ background: '#60a5fa' }} /> Snow
+              <i style={{ background: '#ff3232' }} /> Convective
+            </span>
+            <span className="ptype-item">
+              <i style={{ background: '#960096' }} /> Hail
             </span>
           </div>
         ) : (
           <>
-            <span className="legend-title">Intensity</span>
+            {showWinterLegend ? (
+              <div className="winter-legend-keys" aria-label="Precipitation type key">
+                <span className="winter-key">
+                  <i style={{ background: rainSwatch }} />
+                  Rain
+                </span>
+                <span className="winter-key">
+                  <i style={{ background: snowSwatch }} />
+                  Snow
+                </span>
+                <span className="winter-key">
+                  <i style={{ background: mixSwatch }} />
+                  Mix
+                </span>
+                <span className="winter-key">
+                  <i style={{ background: iceSwatch }} />
+                  Ice
+                </span>
+              </div>
+            ) : (
+              <span className="legend-title">Intensity</span>
+            )}
             <div className="legend-bar-wrap">
               <div
                 className="legend-gradient"
