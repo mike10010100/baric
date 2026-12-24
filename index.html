@@ -4,6 +4,13 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#060d1a" />
+    <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f4f7fb" />
+    <meta name="application-name" content="Baric" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="Baric" />
     <script>
       try {
         var saved =
@@ -12,6 +19,10 @@
           localStorage.getItem('radome:color-scheme');
         if (saved === 'light' || saved === 'dark') {
           document.querySelector('meta[name="color-scheme"]').content = saved;
+          var color = saved === 'dark' ? '#060d1a' : '#f4f7fb';
+          document.querySelectorAll('meta[name="theme-color"]').forEach(function (el) {
+            el.setAttribute('content', color);
+          });
         }
       } catch (e) {}
     </script>
@@ -27,16 +38,14 @@
     />
     <meta property="og:type" content="website" />
     <meta property="og:url" content="https://baric.app" />
+    <meta property="og:image" content="https://baric.app/screenshots/desktop-wide.png" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="manifest" href="./manifest.webmanifest" />
     <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+    <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png" />
     <link rel="preconnect" href="https://tiles.openfreemap.org" crossorigin />
     <link rel="preconnect" href="https://geo.weather.gc.ca" crossorigin />
     <link rel="preconnect" href="https://api.weather.gov" crossorigin />
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link
-      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap"
-      rel="stylesheet"
-    />
   </head>
   <body>
     <div id="root"></div>
