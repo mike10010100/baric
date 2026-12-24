@@ -149,7 +149,18 @@ interface GpuTexEntry {
   tex: WebGLTexture;
   resPx: number;
   padPx: number;
+  nbrMask: number;
+  caMask: number;
   lastUsed: number;
+}
+
+interface TileGrid {
+  z: number;
+  xMin: number;
+  xMax: number;
+  yMin: number;
+  yMax: number;
+  total: number;
 }
 
 export interface GpuRadarConfig {
@@ -162,25 +173,25 @@ export interface GpuRadarConfig {
   stormBloom: boolean;
   theme: ResolvedTheme;
   frames: TimelineFrame[];
-  /** Continuous floating-point frame index (e.g. 4.35 during 60 FPS Liquid Flow) */
-  playhead: number;
   isPlaying: boolean;
 }
 
-const MAX_GPU_TEXTURES = 84;
-const MAX_FLOW_TEXTURES = 48;
-const MAX_UPLOADS_PER_FRAME = 4;
+// Generous GPU texture LRU so an entire 18-frame × 12-tile loop stays 100% resident in VRAM
+// with zero per-loop eviction thrashing, and zero skipped tiles (no black box cutouts ever!).
+const MAX_GPU_TEXTURES = 360;
+const MAX_FLOW_TEXTURES = 180;
+const GPU_PAD_PX = 16;
 
 /**
  * Custom MapLibre GL WebGL Composite Radar Shader Layer.
  *
- * Reads palette-independent 1-byte intensity fields directly from RAM (`fieldCache`)
- * and executes:
- * - 60 FPS bidirectional Optical-Flow "Liquid Loop" morphing between adjacent timestamps
- * - Real-time GPU dBZ Core Isolation thresholding (0..50 dBZ)
- * - Optional atmospheric severe-core bloom (>= 45 dBZ) in Dark mode
- * - Zero-network 0 ms GPU palette LUT swaps
- * - Seamless borderless US + Canada compositing inside the shader
+ * Guarantees:
+ * - Strict 100% tile coverage (`hits === total`) before taking over from MapLibre's raster
+ *   pyramid and before morphing `frameA -> frameB` (zero half-loaded frames, zero black holes!).
+ * - Never omits a visible tile during `render()` (no upload-cap dropouts, no zoom dropouts!).
+ * - In-place WebGL texture updates when neighbors/Canada arrive (zero duplicate LRU bloat).
+ * - Dedicated `playhead` state decoupled from `setConfig()` so background tile loads can never
+ *   reset or jerk the 60 FPS Liquid Flow playhead backwards!
  */
 export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
   readonly id = 'radome-gpu-composite';
@@ -219,6 +230,10 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
   private packScratch = new Uint8Array(560 * 560 * 4);
   private interacting = false;
   private lastGoodZoom: number | null = null;
+  private playhead = 0;
+  private loopStart = 0;
+  private loopEnd = 0;
+  private liveIdx = 0;
 
   private config: GpuRadarConfig = {
     enabled: false,
@@ -230,15 +245,19 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
     stormBloom: false,
     theme: 'dark',
     frames: [],
-    playhead: 0,
     isPlaying: false,
   };
   private uploadedPalette: PaletteId | null = null;
   private lastSmooth = true;
 
+  /** Updates visual/timeline config WITHOUT overwriting the live 60 FPS playhead! */
   setConfig(next: GpuRadarConfig): void {
     const smoothChanged = next.smooth !== this.lastSmooth;
+    const maxIdx = Math.max(0, next.frames.length - 1);
     this.config = next;
+    if (this.playhead > maxIdx) {
+      this.playhead = maxIdx;
+    }
     if (smoothChanged && this.gl) {
       this.lastSmooth = next.smooth;
       const filter = next.smooth ? this.gl.LINEAR : this.gl.NEAREST;
@@ -251,15 +270,22 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
     this.map?.triggerRepaint();
   }
 
-  /** Fast playhead update used by 60 FPS requestAnimationFrame without React re-renders */
+  /** Fast playhead update driven strictly by the single 60 FPS clock (or paused scrubber seek) */
   setPlayhead(playhead: number): void {
-    this.config = { ...this.config, playhead };
+    this.playhead = playhead;
     this.map?.triggerRepaint();
   }
 
+  /** Tracks the active contiguous ready loop bounds so zoom upgrades happen atomically across the loop */
+  setLoopBounds(start: number, end: number, liveIdx: number): void {
+    this.loopStart = start;
+    this.loopEnd = end;
+    this.liveIdx = liveIdx;
+  }
+
   /**
-   * Locks GPU zoom level and pauses new texture/flow uploads during active pinch/wheel zoom
-   * so MapLibre scales existing GPU textures at locked 60 FPS with zero stutter!
+   * During active wheel/pinch zoom, prioritizes the already-uploaded `lastGoodZoom` VRAM textures
+   * and avoids optional neighbor re-uploads / async flow dispatch so WebGL scales smoothly at 60 FPS!
    */
   setInteracting(active: boolean): void {
     this.interacting = active;
@@ -268,60 +294,125 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
     }
   }
 
-  /** Reports whether this layer currently has cached fields to paint the active viewport */
-  hasRenderableCoverage(): boolean {
-    if (!this.config.enabled || !this.map || this.config.frames.length === 0) return false;
-    if (this.config.compositeMode === 'us-ptype') return false;
-    const { z } = this.pickCoveringZoom();
-    return z !== null;
-  }
-
-  /** Reports whether a specific frame index already has cached coverage at current or fallback zoom */
-  hasFrameCoverage(frameIdx: number): boolean {
-    if (!this.map || frameIdx < 0 || frameIdx >= this.config.frames.length) return false;
-    const frame = this.config.frames[frameIdx];
-    const mode = this.config.compositeMode;
-    const zoom = this.map.getZoom();
+  private getViewportTileGrid(z: number): TileGrid {
+    if (!this.map) {
+      return { z, xMin: 0, xMax: -1, yMin: 0, yMax: -1, total: 0 };
+    }
     const bounds = this.map.getBounds();
-    const idealZ = Math.max(1, Math.min(8, Math.floor(zoom) - 1));
-    const zList = Array.from(
-      new Set(
-        [idealZ, this.lastGoodZoom, Math.max(1, idealZ - 1), Math.min(8, idealZ + 1)].filter(
-          (v): v is number => v !== null,
-        ),
-      ),
-    );
-    const west = Math.max(-179.9, bounds.getWest());
-    const east = Math.min(179.9, bounds.getEast());
+    const n = 2 ** z;
+    const rawWest = bounds.getWest();
+    const rawEast = bounds.getEast();
     const north = Math.min(84.5, bounds.getNorth());
     const south = Math.max(-84.5, bounds.getSouth());
 
-    for (const z of zList) {
-      const n = 2 ** z;
-      const xMin = Math.max(0, Math.min(n - 1, Math.floor(((west + 180) / 360) * n)));
-      const xMax = Math.max(0, Math.min(n - 1, Math.floor(((east + 180) / 360) * n)));
-      const latToY = (lat: number) => {
-        const rad = (lat * Math.PI) / 180;
-        return Math.floor(
-          ((1 - Math.log(Math.tan(rad) + 1 / Math.cos(rad)) / Math.PI) / 2) * n,
-        );
-      };
-      const yMin = Math.max(0, Math.min(n - 1, latToY(north)));
-      const yMax = Math.max(0, Math.min(n - 1, latToY(south)));
-      let hits = 0;
-      let total = 0;
-      for (let y = yMin; y <= yMax; y++) {
-        for (let x = xMin; x <= xMax; x++) {
-          total++;
-          if (
-            getCachedTileField(mode, 256, frame.isoTime, frame.iemOffset, z, x, y) ||
-            getCachedTileField(mode, 512, frame.isoTime, frame.iemOffset, z, x, y)
-          ) {
-            hits++;
-          }
-        }
+    let xMin: number;
+    let xMax: number;
+    if (rawEast - rawWest >= 359) {
+      xMin = 0;
+      xMax = n - 1;
+    } else {
+      const west = Math.max(-179.9, Math.min(179.9, rawWest));
+      const east = Math.max(-179.9, Math.min(179.9, rawEast));
+      xMin = Math.max(0, Math.min(n - 1, Math.floor(((west + 180) / 360) * n)));
+      xMax = Math.max(0, Math.min(n - 1, Math.floor(((east + 180) / 360) * n)));
+      if (xMax < xMin) {
+        xMin = 0;
+        xMax = n - 1;
       }
-      if (total > 0 && hits >= Math.ceil(total * 0.6)) return true;
+    }
+
+    const latToY = (lat: number) => {
+      const rad = (lat * Math.PI) / 180;
+      return Math.floor(
+        ((1 - Math.log(Math.tan(rad) + 1 / Math.cos(rad)) / Math.PI) / 2) * n,
+      );
+    };
+    const yMin = Math.max(0, Math.min(n - 1, latToY(north)));
+    const yMax = Math.max(0, Math.min(n - 1, latToY(south)));
+    const total = (xMax - xMin + 1) * (yMax - yMin + 1);
+    return { z, xMin, xMax, yMin, yMax, total };
+  }
+
+  /**
+   * Checks STRICT 100% tile coverage (`hits === total`) for `frameIdx` at zoom `z`.
+   * Note: clear-sky tiles store `{ empty: true }` in `fieldCache`, so `entry !== undefined`
+   * distinguishes genuinely fetched clear sky from still-loading missing tiles!
+   */
+  private isFrameFullyCachedAtZoom(
+    frameIdx: number,
+    z: number,
+    allow512: boolean,
+  ): boolean {
+    if (frameIdx < 0 || frameIdx >= this.config.frames.length) return false;
+    const grid = this.getViewportTileGrid(z);
+    if (grid.total === 0 || grid.total > 48) return false;
+
+    const frame = this.config.frames[frameIdx];
+    const mode = this.config.compositeMode;
+
+    for (let y = grid.yMin; y <= grid.yMax; y++) {
+      for (let x = grid.xMin; x <= grid.xMax; x++) {
+        const hit512 = allow512
+          ? getCachedTileField(mode, 512, frame.isoTime, frame.iemOffset, z, x, y)
+          : undefined;
+        const hit256 = getCachedTileField(mode, 256, frame.isoTime, frame.iemOffset, z, x, y);
+        if (!hit512 && !hit256) return false;
+      }
+    }
+    return true;
+  }
+
+  /** Checks whether ALL frames in the current contiguous loop have 100% coverage at zoom `z`. */
+  private areLoopFramesFullyCachedAtZoom(z: number, idxA: number, idxB: number): boolean {
+    const maxIdx = this.config.frames.length - 1;
+    if (maxIdx < 0) return false;
+    const start = Math.max(0, Math.min(maxIdx, this.loopStart));
+    const end = Math.max(start, Math.min(maxIdx, this.loopEnd));
+
+    // For large zoom-ins (e.g. continental z=2 -> metro z=6), upgrade as soon as the observed
+    // history and active transition pair are 100% cached at idealZ instead of staying blurry
+    // while a slow outer HRRR forecast tile downloads!
+    const bigZoomIn = this.lastGoodZoom !== null && z - this.lastGoodZoom >= 3;
+    if (bigZoomIn) {
+      if (!this.isFrameFullyCachedAtZoom(idxA, z, false)) return false;
+      if (idxB !== idxA && !this.isFrameFullyCachedAtZoom(idxB, z, false)) return false;
+      const obsEnd = Math.min(end, Math.max(start, this.liveIdx));
+      for (let i = start; i <= obsEnd; i++) {
+        if (!this.isFrameFullyCachedAtZoom(i, z, false)) return false;
+      }
+      return true;
+    }
+
+    for (let i = start; i <= end; i++) {
+      if (!this.isFrameFullyCachedAtZoom(i, z, false)) return false;
+    }
+    return true;
+  }
+
+  /** Reports whether this layer currently has strict 100% tile coverage to paint the viewport */
+  hasRenderableCoverage(): boolean {
+    if (!this.config.enabled || !this.map || this.config.frames.length === 0) return false;
+    if (this.config.compositeMode === 'us-ptype') return false;
+    return this.pickCoveringZoom() !== null;
+  }
+
+  /** Reports whether a specific frame index has strict 100% cached coverage at an active zoom */
+  hasFrameCoverage(frameIdx: number): boolean {
+    if (!this.map || frameIdx < 0 || frameIdx >= this.config.frames.length) return false;
+    const zoom = this.map.getZoom();
+    const idealZ = Math.max(1, Math.min(8, Math.floor(zoom) - 1));
+    const zList = Array.from(
+      new Set(
+        (this.interacting
+          ? [this.lastGoodZoom, idealZ, Math.max(1, idealZ - 1), Math.min(8, idealZ + 1)]
+          : [idealZ, this.lastGoodZoom, Math.max(1, idealZ - 1), Math.min(8, idealZ + 1)]
+        ).filter((v): v is number => v !== null),
+      ),
+    );
+    for (const z of zList) {
+      if (this.isFrameFullyCachedAtZoom(frameIdx, z, !this.config.isPlaying)) {
+        return true;
+      }
     }
     return false;
   }
@@ -424,32 +515,36 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
   }
 
   private evictIfNeeded(gl: WebGLRenderingContext, map: Map<string, GpuTexEntry>, cap: number): void {
-    if (map.size <= cap) return;
-    let oldestKey: string | null = null;
-    let oldestTs = Infinity;
-    for (const [k, v] of map.entries()) {
-      if (v.lastUsed < oldestTs) {
-        oldestTs = v.lastUsed;
-        oldestKey = k;
+    while (map.size > cap) {
+      let oldestKey: string | null = null;
+      let oldestTs = Infinity;
+      for (const [k, v] of map.entries()) {
+        if (v.lastUsed < oldestTs) {
+          oldestTs = v.lastUsed;
+          oldestKey = k;
+        }
       }
-    }
-    if (oldestKey) {
+      if (!oldestKey) break;
       const entry = map.get(oldestKey);
       if (entry) gl.deleteTexture(entry.tex);
       map.delete(oldestKey);
     }
   }
 
+  /**
+   * Always returns a valid GPU texture for a visible tile (NEVER returns null -> zero black boxes!).
+   * Uses a stable per-tile cache key and updates textures in-place when neighbor/Canada halos arrive
+   * so VRAM never leaks duplicate mask variants.
+   */
   private getOrUploadFieldTexture(
     gl: WebGLRenderingContext,
     key: string,
     primaryRing: Array<Uint8Array | undefined>,
     resPx: number,
     padPx: number,
-    uploadBudget: { remaining: number; deferred: boolean },
     canadaRing?: Array<Uint8Array | undefined>,
     canadaResPx?: number,
-  ): GpuTexEntry | null {
+  ): GpuTexEntry {
     let nbrMask = 0;
     for (let i = 0; i < 9; i++) {
       if (primaryRing[i]) nbrMask |= 1 << i;
@@ -460,37 +555,17 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
         if (canadaRing[i]) caMask |= 1 << i;
       }
     }
-    const exactKey = `${key}|p${padPx}|n${nbrMask}|c${caMask}`;
-    const existing = this.fieldTextures.get(exactKey);
+
+    const stableKey = `${key}|p${padPx}`;
+    const existing = this.fieldTextures.get(stableKey);
     if (existing) {
       existing.lastUsed = ++this.useCounter;
-      return existing;
-    }
-
-    // While actively zooming or when per-frame upload budget is spent, reuse any prior
-    // texture for this same tile (even with an older neighbor mask) so zoom never stalls!
-    const basePrefix = `${key}|p${padPx}|`;
-    let fallback: GpuTexEntry | null = null;
-    if (this.interacting || uploadBudget.remaining <= 0) {
-      for (const [k, v] of this.fieldTextures.entries()) {
-        if (k.startsWith(basePrefix)) {
-          fallback = v;
-          break;
-        }
-      }
-      if (fallback) {
-        fallback.lastUsed = ++this.useCounter;
-        if (!this.interacting) uploadBudget.deferred = true;
-        return fallback;
-      }
-      if (this.interacting) return null;
-      if (uploadBudget.remaining <= 0) {
-        uploadBudget.deferred = true;
-        return null;
+      // Fast path: identical masks OR currently mid-zoom (skip optional neighbor refresh while zooming)
+      if ((existing.nbrMask === nbrMask && existing.caMask === caMask) || this.interacting) {
+        return existing;
       }
     }
 
-    uploadBudget.remaining--;
     const padded = buildPaddedField(primaryRing, resPx, padPx);
     const size = padded.size;
     const pixelCount = size * size;
@@ -531,7 +606,7 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
       }
     }
 
-    const tex = gl.createTexture()!;
+    const tex = existing ? existing.tex : gl.createTexture()!;
     const filter = this.config.smooth ? gl.LINEAR : gl.NEAREST;
     gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
@@ -541,8 +616,21 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
 
-    const entry: GpuTexEntry = { tex, resPx, padPx, lastUsed: ++this.useCounter };
-    this.fieldTextures.set(exactKey, entry);
+    if (existing) {
+      existing.nbrMask = nbrMask;
+      existing.caMask = caMask;
+      return existing;
+    }
+
+    const entry: GpuTexEntry = {
+      tex,
+      resPx,
+      padPx,
+      nbrMask,
+      caMask,
+      lastUsed: ++this.useCounter,
+    };
+    this.fieldTextures.set(stableKey, entry);
     this.evictIfNeeded(gl, this.fieldTextures, MAX_GPU_TEXTURES);
     return entry;
   }
@@ -599,6 +687,8 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
       tex,
       resPx: cached.dim || FLOW_VERTS,
       padPx: 0,
+      nbrMask: 0,
+      caMask: 0,
       lastUsed: ++this.useCounter,
     };
     this.flowTextures.set(flowKey, entry);
@@ -606,72 +696,66 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
     return entry;
   }
 
-  private pickCoveringZoom(): {
-    z: number | null;
-    xMin: number;
-    xMax: number;
-    yMin: number;
-    yMax: number;
-  } {
-    if (!this.map || this.config.frames.length === 0) {
-      return { z: null, xMin: 0, xMax: 0, yMin: 0, yMax: 0 };
-    }
+  /**
+   * Selects a zoom level with STRICT 100% tile coverage (`hits === total`) for the active frame.
+   * - During playback: holds `lastGoodZoom` smoothly until ALL frames in the active loop reach
+   *   100% coverage at `idealZ`, then upgrades atomically in a single frame (zero zoom flicker!).
+   * - When no zoom has 100% coverage (e.g. panning/zooming to a completely uncached area),
+   *   returns `null` so MapLibre's native multi-zoom raster pyramid stays visible cleanly!
+   */
+  private pickCoveringZoom(): TileGrid | null {
+    if (!this.map || this.config.frames.length === 0) return null;
 
     const zoom = this.map.getZoom();
-    const bounds = this.map.getBounds();
-    const idxA = Math.max(0, Math.min(this.config.frames.length - 1, Math.floor(this.config.playhead)));
-    const frameA = this.config.frames[idxA];
-    const mode = this.config.compositeMode;
-
-    // MapLibre with tileSize: 1024 requests tile zoom = floor(zoom) - 1 (capped at maxzoom 8)
+    const maxIdx = this.config.frames.length - 1;
+    const idxA = Math.max(0, Math.min(maxIdx, Math.floor(this.playhead)));
+    const idxB = Math.min(maxIdx, idxA + 1);
     const idealZ = Math.max(1, Math.min(8, Math.floor(zoom) - 1));
-    // During active pinch/wheel zoom, prioritize the already-uploaded zoom level so
-    // hardware scaling stays locked at 60 FPS; after zoom settles, fall back smoothly to
-    // lastGoodZoom until the new zoom's tiles finish loading (zero 1/18 stall or flicker!).
-    const rawOrder: Array<number | null> = this.interacting
-      ? [this.lastGoodZoom, idealZ, Math.max(1, idealZ - 1), Math.min(8, idealZ + 1)]
-      : [idealZ, this.lastGoodZoom, Math.max(1, idealZ - 1), Math.min(8, idealZ + 1)];
-    const zOrder = Array.from(new Set(rawOrder.filter((v): v is number => v !== null)));
 
-    for (const z of zOrder) {
-      const n = 2 ** z;
-      const west = Math.max(-179.9, bounds.getWest());
-      const east = Math.min(179.9, bounds.getEast());
-      const north = Math.min(84.5, bounds.getNorth());
-      const south = Math.max(-84.5, bounds.getSouth());
+    if (this.config.isPlaying) {
+      // 1. When settled, atomically upgrade to sharp `idealZ` once the active loop is 100% ready
+      if (!this.interacting && this.areLoopFramesFullyCachedAtZoom(idealZ, idxA, idxB)) {
+        this.lastGoodZoom = idealZ;
+        return this.getViewportTileGrid(idealZ);
+      }
 
-      const xMin = Math.max(0, Math.min(n - 1, Math.floor(((west + 180) / 360) * n)));
-      const xMax = Math.max(0, Math.min(n - 1, Math.floor(((east + 180) / 360) * n)));
-      const latToY = (lat: number) => {
-        const rad = (lat * Math.PI) / 180;
-        return Math.floor(
-          ((1 - Math.log(Math.tan(rad) + 1 / Math.cos(rad)) / Math.PI) / 2) * n,
-        );
-      };
-      const yMin = Math.max(0, Math.min(n - 1, latToY(north)));
-      const yMax = Math.max(0, Math.min(n - 1, latToY(south)));
+      // 2. Keep `lastGoodZoom` rock-solid during zoom gestures & while `idealZ` warms in the background
+      if (
+        this.lastGoodZoom !== null &&
+        this.isFrameFullyCachedAtZoom(idxA, this.lastGoodZoom, false)
+      ) {
+        return this.getViewportTileGrid(this.lastGoodZoom);
+      }
 
-      let hits = 0;
-      let total = 0;
-      for (let y = yMin; y <= yMax; y++) {
-        for (let x = xMin; x <= xMax; x++) {
-          total++;
-          const f512 = !this.config.isPlaying
-            ? getCachedTileField(mode, 512, frameA.isoTime, frameA.iemOffset, z, x, y)
-            : undefined;
-          const f256 = getCachedTileField(mode, 256, frameA.isoTime, frameA.iemOffset, z, x, y);
-          if (f512 || f256) hits++;
+      // 3. Fallback to any nearby zoom that has strict 100% coverage for `idxA`
+      const candidates = Array.from(
+        new Set([idealZ, Math.max(1, idealZ - 1), Math.min(8, idealZ + 1)]),
+      );
+      for (const z of candidates) {
+        if (this.isFrameFullyCachedAtZoom(idxA, z, false)) {
+          if (!this.interacting) this.lastGoodZoom = z;
+          return this.getViewportTileGrid(z);
         }
       }
-      if (total > 0 && hits >= Math.ceil(total * 0.6)) {
-        if (!this.interacting) {
-          this.lastGoodZoom = z;
-        }
-        return { z, xMin, xMax, yMin, yMax };
-      }
+      return null;
     }
 
-    return { z: null, xMin: 0, xMax: 0, yMin: 0, yMax: 0 };
+    // Paused mode: prefer sharp `idealZ` when settled, `lastGoodZoom` while zooming
+    const zOrder = Array.from(
+      new Set(
+        (this.interacting
+          ? [this.lastGoodZoom, idealZ, Math.max(1, idealZ - 1), Math.min(8, idealZ + 1)]
+          : [idealZ, this.lastGoodZoom, Math.max(1, idealZ - 1), Math.min(8, idealZ + 1)]
+        ).filter((v): v is number => v !== null),
+      ),
+    );
+    for (const z of zOrder) {
+      if (this.isFrameFullyCachedAtZoom(idxA, z, true)) {
+        if (!this.interacting) this.lastGoodZoom = z;
+        return this.getViewportTileGrid(z);
+      }
+    }
+    return null;
   }
 
   render(
@@ -690,8 +774,8 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
       return;
     }
 
-    const { z, xMin, xMax, yMin, yMax } = this.pickCoveringZoom();
-    if (z === null) return;
+    const grid = this.pickCoveringZoom();
+    if (!grid) return;
 
     const matrix =
       args.defaultProjectionData?.mainMatrix ?? args.modelViewProjectionMatrix;
@@ -699,16 +783,27 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
 
     this.uploadLuts(gl, cfg.palette);
 
+    const { z, xMin, xMax, yMin, yMax } = grid;
     const maxIdx = cfg.frames.length - 1;
-    const clampedPlayhead = Math.max(0, Math.min(maxIdx, cfg.playhead));
+    const clampedPlayhead = Math.max(0, Math.min(maxIdx, this.playhead));
     const idxA = Math.floor(clampedPlayhead);
     const idxB = Math.min(maxIdx, idxA + 1);
     const rawFrac = clampedPlayhead - idxA;
     const frameA = cfg.frames[idxA];
     const frameB = cfg.frames[idxB];
-    const isMorphing = cfg.isPlaying && idxA !== idxB && rawFrac > 0.002;
+
+    // STRICT atomic morphing: ONLY morph `frameA -> frameB` when 100% of visible tiles at zoom `z`
+    // exist for BOTH `frameA` AND `frameB` (never morph half the map while freezing the other half!).
+    const isMorphing =
+      cfg.isPlaying &&
+      idxA !== idxB &&
+      rawFrac > 0.002 &&
+      this.isFrameFullyCachedAtZoom(idxB, z, false);
 
     gl.useProgram(this.program);
+    gl.disable(gl.DEPTH_TEST);
+    gl.disable(gl.STENCIL_TEST);
+    gl.colorMask(true, true, true, true);
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
 
@@ -736,12 +831,11 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
     // and full optical-flow advection across observed/nowcast scans so storm bands never shear!
     const allowOpticalFlow =
       isMorphing && frameA.kind !== 'hrrr' && frameB.kind !== 'hrrr';
-    const uploadBudget = { remaining: MAX_UPLOADS_PER_FRAME, deferred: false };
 
     for (let y = yMin; y <= yMax; y++) {
       for (let x = xMin; x <= xMax; x++) {
         const entryA =
-          (!isMorphing
+          (!cfg.isPlaying
             ? getCachedTileField(mode, 512, frameA.isoTime, frameA.iemOffset, z, x, y)
             : undefined) ??
           getCachedTileField(mode, 256, frameA.isoTime, frameA.iemOffset, z, x, y);
@@ -753,10 +847,42 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
 
         const fieldA = entryA?.packedField;
         const caFieldA = caA?.packedField;
-        if (!fieldA && !caFieldA && !isMorphing) continue;
-
         const resA = fieldA ? entryA!.resPx : caA?.resPx ?? 256;
-        const gpuPadPx = isMorphing ? 16 : 8;
+
+        const entryB = isMorphing
+          ? getCachedTileField(mode, 256, frameB.isoTime, frameB.iemOffset, z, x, y)
+          : undefined;
+        const caB =
+          isMorphing && mode === 'unified' && frameB.kind !== 'hrrr'
+            ? getCachedTileField('canada-eccc', 256, frameB.isoTime, frameB.iemOffset, z, x, y)
+            : undefined;
+        const fieldB = entryB?.packedField;
+        const caFieldB = caB?.packedField;
+
+        // Skip genuinely clear-sky tiles (no echoes on A or B, and no neighboring echoes entering)
+        if (!fieldA && !caFieldA && !fieldB && !caFieldB) {
+          if (!isMorphing) continue;
+          const ringACheck = getNeighborTileFields(
+            mode,
+            resA,
+            frameA.isoTime,
+            frameA.iemOffset,
+            z,
+            x,
+            y,
+          );
+          const ringBCheck = getNeighborTileFields(
+            mode,
+            256,
+            frameB.isoTime,
+            frameB.iemOffset,
+            z,
+            x,
+            y,
+          );
+          if (!ringACheck.some(Boolean) && !ringBCheck.some(Boolean)) continue;
+        }
+
         const ringA = getNeighborTileFields(
           mode,
           resA,
@@ -785,12 +911,10 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
           keyA,
           ringA,
           resA,
-          gpuPadPx,
-          uploadBudget,
+          GPU_PAD_PX,
           caRingA,
           256,
         );
-        if (!texEntryA) continue;
 
         let texB = texEntryA.tex;
         let flowTex = this.neutralFlowTex!;
@@ -798,66 +922,51 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
         let hasFlow = 0;
 
         if (isMorphing) {
-          const entryB = getCachedTileField(mode, 256, frameB.isoTime, frameB.iemOffset, z, x, y);
-          const caB =
+          const resB = fieldB ? entryB!.resPx : caB?.resPx ?? 256;
+          const ringB = getNeighborTileFields(
+            mode,
+            resB,
+            frameB.isoTime,
+            frameB.iemOffset,
+            z,
+            x,
+            y,
+          );
+          const caRingB =
             mode === 'unified' && frameB.kind !== 'hrrr'
-              ? getCachedTileField('canada-eccc', 256, frameB.isoTime, frameB.iemOffset, z, x, y)
+              ? getNeighborTileFields(
+                  'canada-eccc',
+                  256,
+                  frameB.isoTime,
+                  frameB.iemOffset,
+                  z,
+                  x,
+                  y,
+                )
               : undefined;
-          const fieldB = entryB?.packedField;
-          const caFieldB = caB?.packedField;
 
-          if (fieldB || caFieldB) {
-            const resB = fieldB ? entryB!.resPx : caB?.resPx ?? 256;
-            const ringB = getNeighborTileFields(
-              mode,
-              resB,
-              frameB.isoTime,
-              frameB.iemOffset,
-              z,
-              x,
-              y,
-            );
-            const caRingB =
-              mode === 'unified' && frameB.kind !== 'hrrr'
-                ? getNeighborTileFields(
-                    'canada-eccc',
-                    256,
-                    frameB.isoTime,
-                    frameB.iemOffset,
-                    z,
-                    x,
-                    y,
-                  )
-                : undefined;
+          const keyB = `${mode}/${resB}/${frameB.isoTime || 'live'}/${frameB.iemOffset || 'now'}/${z}/${x}/${y}`;
+          const texEntryB = this.getOrUploadFieldTexture(
+            gl,
+            keyB,
+            ringB,
+            resB,
+            GPU_PAD_PX,
+            caRingB,
+            256,
+          );
+          texB = texEntryB.tex;
+          blendT = rawFrac;
 
-            const keyB = `${mode}/${resB}/${frameB.isoTime || 'live'}/${frameB.iemOffset || 'now'}/${z}/${x}/${y}`;
-            const texEntryB = this.getOrUploadFieldTexture(
-              gl,
-              keyB,
-              ringB,
-              resB,
-              gpuPadPx,
-              uploadBudget,
-              caRingB,
-              256,
-            );
-            if (texEntryB) {
-              texB = texEntryB.tex;
-              blendT = rawFrac;
-
-              if (allowOpticalFlow && resA === resB && ringA.some(Boolean) && ringB.some(Boolean)) {
-                const fKey = `gpuflow:${mode}/${resA}/${frameA.isoTime || 'live'}:${frameA.iemOffset}->${frameB.isoTime || 'live'}:${frameB.iemOffset}/${z}/${x}/${y}`;
-                const flowEntry = this.getOrRequestFlowTexture(gl, fKey, ringA, ringB, resA);
-                if (flowEntry) {
-                  flowTex = flowEntry.tex;
-                  hasFlow = 1;
-                }
-              }
+          if (allowOpticalFlow && resA === resB && ringA.some(Boolean) && ringB.some(Boolean)) {
+            const fKey = `gpuflow:${mode}/${resA}/${frameA.isoTime || 'live'}:${frameA.iemOffset}->${frameB.isoTime || 'live'}:${frameB.iemOffset}/${z}/${x}/${y}`;
+            const flowEntry = this.getOrRequestFlowTexture(gl, fKey, ringA, ringB, resA);
+            if (flowEntry) {
+              flowTex = flowEntry.tex;
+              hasFlow = 1;
             }
           }
         }
-
-        if (!fieldA && !caFieldA && blendT === 0) continue;
 
         const mx0 = x / n;
         const mx1 = (x + 1) / n;
@@ -897,8 +1006,5 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
     }
 
     gl.disableVertexAttribArray(this.aUv);
-    if (uploadBudget.deferred) {
-      this.map.triggerRepaint();
-    }
   }
 }
