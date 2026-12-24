@@ -379,11 +379,18 @@ export function App() {
       );
     }
 
-    const interval = setInterval(() => {
-      if (pageVisibleRef.current) refreshLiveFeeds(false);
-    }, 5 * 60 * 1000);
+    // Jittered 5–6 minute refresh timer (prevents thunder-herding upstream NOAA/NWS servers)
+    let refreshTimer: number | null = null;
+    const scheduleRefresh = () => {
+      const jitterMs = Math.floor(Math.random() * 60_000);
+      refreshTimer = window.setTimeout(() => {
+        if (pageVisibleRef.current) refreshLiveFeeds(false);
+        scheduleRefresh();
+      }, 5 * 60 * 1000 + jitterMs);
+    };
+    scheduleRefresh();
     return () => {
-      clearInterval(interval);
+      if (refreshTimer !== null) window.clearTimeout(refreshTimer);
     };
   }, [refreshLiveFeeds]);
 
@@ -484,31 +491,13 @@ export function App() {
     workerRef.current.postMessage(req);
   }, []);
 
-  // Gentle, API-respectful background loop pre-warming for fast HTTP/2 NOAA OpenGeo feeds only.
-  // Waits until live 512px HD radar & initial geolocation settle, and keeps HTTP/1.1 ECCC Canada
-  // strictly on active-frame-only until the user explicitly clicks Play or scrubs!
-  useEffect(() => {
-    const isFastHttp2Mode =
-      compositeMode === 'unified' ||
-      compositeMode === 'us-noaa' ||
-      compositeMode === 'us-ptype';
-    if (
-      !isFastHttp2Mode ||
-      loopPrimed ||
-      isPlaying ||
-      locating ||
-      radarQuality !== 'hd' ||
-      frames.length <= 1
-    ) {
-      return;
-    }
-    const timer = window.setTimeout(() => {
-      if (pageVisibleRef.current) {
-        setLoopPrimed(true);
-      }
-    }, 1500);
-    return () => clearTimeout(timer);
-  }, [compositeMode, loopPrimed, isPlaying, locating, radarQuality, frames.length]);
+  // Good-neighbor loop priming: never fetch 10 historical WMS frames for passive visitors
+  // who only view live radar. Instead, warm the loop on playback intent (hover/focus/click
+  // on Play or scrubber, keyboard shortcuts, or toggling +6h Future Radar).
+  const handlePrimeLoop = useCallback(() => {
+    if (loopPrimed || frames.length <= 1) return;
+    setLoopPrimed(true);
+  }, [loopPrimed, frames.length]);
 
   // Prime all loop sources immediately whenever playback starts (frame advancement is driven
   // by RadarMap's unified 60 FPS contiguous-ready playhead clock with zero timer drift!).
@@ -1039,6 +1028,7 @@ export function App() {
           setCanadaLoopPrimed(true);
           setIsPlaying((p) => !p);
         }}
+        onPrimeLoop={handlePrimeLoop}
         onChangeIndex={(idx) => {
           setIsPlaying(false);
           setLoopPrimed(true);

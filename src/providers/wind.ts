@@ -40,9 +40,21 @@ export interface GeoViewport {
   north: number;
 }
 
-const GRID_COLS = 8;
-const GRID_ROWS = 8;
+const GRID_COLS = 6;
+const GRID_ROWS = 6;
 const FORECAST_HOURS = 7; // hour 0 (live) .. +6h
+const GRID_TTL_MS = 30 * 60 * 1000; // 30-minute client cache
+const MAX_CACHED_GRIDS = 12;
+
+const windGridCache = new Map<string, WindGrid>();
+
+function snapFloor(val: number, step: number): number {
+  return Math.floor(val / step) * step;
+}
+
+function snapCeil(val: number, step: number): number {
+  return Math.ceil(val / step) * step;
+}
 
 /**
  * Checks whether an existing cached WindGrid comfortably covers the viewport
@@ -54,17 +66,16 @@ export function windGridCoversViewport(
   altitude: WindAltitude,
 ): boolean {
   if (!grid || grid.altitude !== altitude) return false;
-  // Expire cached wind grids after 15 minutes
-  if (Date.now() - grid.fetchedAtMs > 15 * 60 * 1000) return false;
+  if (Date.now() - grid.fetchedAtMs > GRID_TTL_MS) return false;
 
   const vpSpanLon = Math.max(1, viewport.east - viewport.west);
   const vpSpanLat = Math.max(1, viewport.north - viewport.south);
   const gridSpanLon = grid.east - grid.west;
   const gridSpanLat = grid.north - grid.south;
 
-  // Refetch if user zoomed in significantly (>2.6x finer) so wind resolution sharpens to local scale
-  if (gridSpanLon > vpSpanLon * 2.8 && vpSpanLon > 1.5) return false;
-  if (gridSpanLat > vpSpanLat * 2.8 && vpSpanLat > 1.0) return false;
+  // Refetch if user zoomed in significantly (>3x finer) so wind resolution sharpens to local scale
+  if (gridSpanLon > vpSpanLon * 3.0 && vpSpanLon > 1.5) return false;
+  if (gridSpanLat > vpSpanLat * 3.0 && vpSpanLat > 1.0) return false;
 
   return (
     viewport.west >= grid.west &&
@@ -83,26 +94,42 @@ interface OpenMeteoWindPoint {
 }
 
 /**
- * Fetches a single-request 8×8 (64-point) multi-hour global wind vector grid from Open-Meteo
- * (CORS: *, zero API keys, ~85 ms) padded around the active viewport.
+ * Fetches a single-request 6×6 (36-point) multi-hour global wind vector grid from Open-Meteo
+ * (CORS: *, zero API keys, CC BY 4.0) snapped to coarse 2° bounds and cached for 30 min so
+ * slight pans, altitude toggles, and concurrent users maximize cache hits and stay gentle on Open-Meteo.
  */
 export async function fetchWindGrid(
   viewport: GeoViewport,
   altitude: WindAltitude,
   signal?: AbortSignal,
 ): Promise<WindGrid> {
-  const rawSpanLon = Math.min(155, Math.max(3.5, viewport.east - viewport.west));
-  const rawSpanLat = Math.min(110, Math.max(2.5, viewport.north - viewport.south));
+  // Check if any cached grid already covers this viewport & altitude cleanly
+  for (const cached of windGridCache.values()) {
+    if (windGridCoversViewport(cached, viewport, altitude)) {
+      return cached;
+    }
+  }
+
+  const rawSpanLon = Math.min(155, Math.max(4, viewport.east - viewport.west));
+  const rawSpanLat = Math.min(110, Math.max(3, viewport.north - viewport.south));
   const centerLon = Math.max(-175, Math.min(175, (viewport.west + viewport.east) / 2));
   const centerLat = Math.max(-72, Math.min(72, (viewport.south + viewport.north) / 2));
 
-  const padLon = rawSpanLon * 0.25;
-  const padLat = rawSpanLat * 0.25;
+  const padLon = rawSpanLon * 0.35;
+  const padLat = rawSpanLat * 0.35;
 
-  const west = Math.max(-179.5, centerLon - rawSpanLon / 2 - padLon);
-  const east = Math.min(179.5, centerLon + rawSpanLon / 2 + padLon);
-  const south = Math.max(-78, centerLat - rawSpanLat / 2 - padLat);
-  const north = Math.min(78, centerLat + rawSpanLat / 2 + padLat);
+  // Snap to coarse degree boundaries (2° local, 4° continental) for clean cache reuse
+  const snapStep = rawSpanLon > 24 ? 4 : 2;
+  const west = Math.max(-178, snapFloor(centerLon - rawSpanLon / 2 - padLon, snapStep));
+  const east = Math.min(178, snapCeil(centerLon + rawSpanLon / 2 + padLon, snapStep));
+  const south = Math.max(-76, snapFloor(centerLat - rawSpanLat / 2 - padLat, snapStep));
+  const north = Math.min(76, snapCeil(centerLat + rawSpanLat / 2 + padLat, snapStep));
+
+  const cacheKey = `${altitude}|${west}|${south}|${east}|${north}`;
+  const exactHit = windGridCache.get(cacheKey);
+  if (exactHit && Date.now() - exactHit.fetchedAtMs <= GRID_TTL_MS) {
+    return exactHit;
+  }
 
   const lats: string[] = [];
   const lons: string[] = [];
@@ -110,8 +137,8 @@ export async function fetchWindGrid(
     const lat = south + (r / (GRID_ROWS - 1)) * (north - south);
     for (let c = 0; c < GRID_COLS; c++) {
       const lon = west + (c / (GRID_COLS - 1)) * (east - west);
-      lats.push(lat.toFixed(3));
-      lons.push(lon.toFixed(3));
+      lats.push(lat.toFixed(1));
+      lons.push(lon.toFixed(1));
     }
   }
 
@@ -166,7 +193,7 @@ export async function fetchWindGrid(
     }
   }
 
-  return {
+  const grid: WindGrid = {
     west,
     south,
     east,
@@ -180,6 +207,13 @@ export async function fetchWindGrid(
     altitude,
     fetchedAtMs: Date.now(),
   };
+
+  windGridCache.set(cacheKey, grid);
+  if (windGridCache.size > MAX_CACHED_GRIDS) {
+    const oldest = windGridCache.keys().next().value;
+    if (oldest) windGridCache.delete(oldest);
+  }
+  return grid;
 }
 
 export interface WindSample {

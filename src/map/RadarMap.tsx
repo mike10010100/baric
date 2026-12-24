@@ -280,7 +280,8 @@ export function RadarMap(props: RadarMapProps) {
     map.addControl(
       new maplibregl.AttributionControl({
         compact: true,
-        customAttribution: 'NOAA NEXRAD · ECCC GeoMet · NWS · OpenFreeMap',
+        customAttribution:
+          'NOAA NEXRAD · ECCC GeoMet · IEM · NWS · Open-Meteo (CC BY 4.0) · OpenFreeMap',
       }),
       'bottom-right',
     );
@@ -775,7 +776,7 @@ export function RadarMap(props: RadarMapProps) {
       });
       if (latestRef.current.windEnabled) {
         if (windTimer) window.clearTimeout(windTimer);
-        windTimer = window.setTimeout(refreshWind, 320);
+        windTimer = window.setTimeout(refreshWind, 750);
       }
     });
     map.on('idle', () => {

@@ -34,6 +34,7 @@ interface TimelineDockProps {
   radarQuality: RadarQualityState;
   speed: number;
   onTogglePlay: () => void;
+  onPrimeLoop?: () => void;
   onChangeIndex: (idx: number) => void;
   onCycleSpeed: () => void;
   onRefresh: () => void;
@@ -57,6 +58,7 @@ export function TimelineDock(props: TimelineDockProps) {
     radarQuality,
     speed,
     onTogglePlay,
+    onPrimeLoop,
     onChangeIndex,
     onCycleSpeed,
     onRefresh,
@@ -126,7 +128,11 @@ export function TimelineDock(props: TimelineDockProps) {
       </div>
       <div className="timeline-row">
         {/* Playback controls */}
-        <div className="playback-controls">
+        <div
+          className="playback-controls"
+          onPointerEnter={onPrimeLoop}
+          onFocus={onPrimeLoop}
+        >
           <button
             type="button"
             className="play-btn"
@@ -175,7 +181,11 @@ export function TimelineDock(props: TimelineDockProps) {
         </div>
 
         {/* Native accessible range scrubber */}
-        <div className="scrubber-wrap">
+        <div
+          className="scrubber-wrap"
+          onPointerEnter={onPrimeLoop}
+          onFocus={onPrimeLoop}
+        >
           <input
             ref={sliderRef}
             type="range"
