@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
+  Compass,
   Crosshair,
   Download,
   Globe2,
@@ -16,6 +17,7 @@ import {
   Star,
   Wind,
   X,
+  Zap,
 } from 'lucide-react';
 import { RADAR_PALETTES, buildGradientCss } from '../data/palettes';
 import { REGION_PRESETS } from '../data/regions';
@@ -78,6 +80,10 @@ interface TopBarProps {
   onToggleStormBloom: () => void;
   measureMode: boolean;
   onToggleMeasureMode: () => void;
+  stormTracksEnabled: boolean;
+  onToggleStormTracks: () => void;
+  lightningEnabled: boolean;
+  onToggleLightning: () => void;
   canInstallPwa: boolean;
   isStandalonePwa: boolean;
   onInstallPwa: () => void;
@@ -128,6 +134,10 @@ export function TopBar(props: TopBarProps) {
     onToggleStormBloom,
     measureMode,
     onToggleMeasureMode,
+    stormTracksEnabled,
+    onToggleStormTracks,
+    lightningEnabled,
+    onToggleLightning,
     canInstallPwa,
     isStandalonePwa,
     onInstallPwa,
@@ -746,6 +756,32 @@ export function TopBar(props: TopBarProps) {
             >
               <Ruler size={12} aria-hidden="true" style={{ marginRight: 4, verticalAlign: -1 }} />
               {measureMode ? 'Measuring' : 'Measure (M)'}
+            </button>
+          </div>
+          <div className="setting-label-row">
+            <span className="setting-label">NEXRAD Storm Tracks</span>
+            <button
+              type="button"
+              className={`chip-toggle ${stormTracksEnabled ? 'is-on' : ''}`}
+              onClick={onToggleStormTracks}
+              aria-pressed={stormTracksEnabled}
+              title="Live NEXRAD storm motion cones (+15m–45m), hail size, Mesocyclone & TVS markers (T)"
+            >
+              <Compass size={12} aria-hidden="true" style={{ marginRight: 4, verticalAlign: -1 }} />
+              {stormTracksEnabled ? 'Active (T)' : 'Off (T)'}
+            </button>
+          </div>
+          <div className="setting-label-row">
+            <span className="setting-label">GOES GLM Lightning</span>
+            <button
+              type="button"
+              className={`chip-toggle is-lightning ${lightningEnabled ? 'is-on' : ''}`}
+              onClick={onToggleLightning}
+              aria-pressed={lightningEnabled}
+              title="Live GOES-19 / GOES-18 GLM 5-min Flash Extent Density lightning overlay (L)"
+            >
+              <Zap size={12} aria-hidden="true" style={{ marginRight: 4, verticalAlign: -1 }} />
+              {lightningEnabled ? 'Live (L)' : 'Off (L)'}
             </button>
           </div>
         </div>

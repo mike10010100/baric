@@ -71,11 +71,20 @@ export const RADAR_PROVIDERS: RadarProviderInfo[] = [
   },
   {
     id: 'iem-nexrad',
-    name: 'US NEXRAD N0Q Mosaic Loop',
+    name: 'US NEXRAD N0Q Mosaic & Storm Tracks',
     agency: 'Iowa Environmental Mesonet',
-    region: 'CONUS',
+    region: 'CONUS · Storm Cells, Hail & TVS',
     bounds: { west: -130.0, south: 21.0, east: -64.0, north: 52.0 },
-    resolution: '1 km · 5 min',
+    resolution: '1 km · 1–5 min',
+    status: 'live',
+  },
+  {
+    id: 'goes-glm-lightning',
+    name: 'GOES-19 / GOES-18 GLM Lightning Density',
+    agency: 'NOAA GOES GLM · UW-Madison SSEC',
+    region: 'CONUS · Pacific · Americas',
+    bounds: { west: -178.0, south: 6.0, east: -28.0, north: 65.0 },
+    resolution: '5-min Flash Extent Density',
     status: 'live',
   },
   {

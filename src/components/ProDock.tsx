@@ -2,6 +2,8 @@ import { useEffect, useRef } from 'react';
 import {
   AlertTriangle,
   Cloud,
+  Compass,
+  Flame,
   Layers,
   Loader2,
   Radio,
@@ -35,6 +37,7 @@ interface ProDockProps {
   onChangePalette: (p: PaletteId) => void;
   overlays: OverlayState;
   onUpdateOverlays: (patch: Partial<OverlayState>) => void;
+  stormSevereCount?: number;
   windEnabled: boolean;
   onToggleWind: () => void;
   windAltitude: WindAltitude;
@@ -87,6 +90,7 @@ export function ProDock(props: ProDockProps) {
     onChangePalette,
     overlays,
     onUpdateOverlays,
+    stormSevereCount = 0,
     windEnabled,
     onToggleWind,
     windAltitude,
@@ -472,6 +476,27 @@ export function ProDock(props: ProDockProps) {
         <div className="overlay-toggles">
           <button
             type="button"
+            className={`overlay-chip ${overlays.stormTracks ? 'is-on' : ''}`}
+            onClick={() => onUpdateOverlays({ stormTracks: !overlays.stormTracks })}
+            aria-pressed={overlays.stormTracks}
+            title="Live NEXRAD storm cell tracks (+15m–45m), hail cores, Mesocyclones & TVS (T)"
+          >
+            <Compass size={13} /> Storm Tracks
+            {overlays.stormTracks && stormSevereCount > 0 && (
+              <span className="overlay-chip-badge">{stormSevereCount}</span>
+            )}
+          </button>
+          <button
+            type="button"
+            className={`overlay-chip is-lightning ${overlays.lightning ? 'is-on' : ''}`}
+            onClick={() => onUpdateOverlays({ lightning: !overlays.lightning })}
+            aria-pressed={overlays.lightning}
+            title="Live GOES-19 / GOES-18 GLM Lightning Flash Extent Density (L)"
+          >
+            <Zap size={13} /> GLM Lightning
+          </button>
+          <button
+            type="button"
             className={`overlay-chip ${overlays.nwsAlerts ? 'is-on' : ''}`}
             onClick={() => onUpdateOverlays({ nwsAlerts: !overlays.nwsAlerts })}
             aria-pressed={overlays.nwsAlerts}
@@ -484,7 +509,7 @@ export function ProDock(props: ProDockProps) {
             onClick={() => onUpdateOverlays({ spcOutlook: !overlays.spcOutlook })}
             aria-pressed={overlays.spcOutlook}
           >
-            <Zap size={13} /> SPC Day 1
+            <Flame size={13} /> SPC Day 1
           </button>
           <button
             type="button"
