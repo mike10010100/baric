@@ -90,8 +90,8 @@ export async function fetchPointWeather(
 ): Promise<PointWeather> {
   const omUrl =
     `https://api.open-meteo.com/v1/forecast?latitude=${lat.toFixed(4)}&longitude=${lon.toFixed(4)}` +
-    `&current=temperature_2m,relative_humidity_2m,apparent_temperature,is_day,precipitation,weather_code,wind_speed_10m,wind_direction_10m,wind_gusts_10m` +
-    `&hourly=temperature_2m,precipitation_probability,precipitation&forecast_hours=18&timezone=auto`;
+    `&current=temperature_2m,relative_humidity_2m,apparent_temperature,is_day,precipitation,pressure_msl,weather_code,wind_speed_10m,wind_direction_10m,wind_gusts_10m` +
+    `&hourly=temperature_2m,precipitation_probability,precipitation,pressure_msl&forecast_hours=18&timezone=auto`;
 
   const [omRes, nwsPoint] = await Promise.all([
     fetch(omUrl).then((r) => (r.ok ? r.json() : null)),
@@ -107,6 +107,19 @@ export async function fetchPointWeather(
   const hourlyTemp: number[] = omRes.hourly?.temperature_2m ?? [];
   const hourlyProb: number[] = omRes.hourly?.precipitation_probability ?? [];
   const hourlyPrecip: number[] = omRes.hourly?.precipitation ?? [];
+  const hourlyPress: number[] = omRes.hourly?.pressure_msl ?? [];
+
+  const pressureHpa =
+    typeof cur.pressure_msl === 'number' && Number.isFinite(cur.pressure_msl)
+      ? cur.pressure_msl
+      : typeof hourlyPress[0] === 'number' && Number.isFinite(hourlyPress[0])
+        ? hourlyPress[0]
+        : null;
+  let pressureTrend: 'rising' | 'falling' | 'steady' | undefined;
+  if (pressureHpa != null && typeof hourlyPress[3] === 'number' && Number.isFinite(hourlyPress[3])) {
+    const delta3h = hourlyPress[3] - pressureHpa;
+    pressureTrend = delta3h <= -0.8 ? 'falling' : delta3h >= 0.8 ? 'rising' : 'steady';
+  }
 
   const hourly = hourlyTimes.slice(0, 12).map((time, idx) => ({
     time,
@@ -132,6 +145,8 @@ export async function fetchPointWeather(
     windDirectionDeg: cur.wind_direction_10m,
     windGustKmh: cur.wind_gusts_10m ?? cur.wind_speed_10m,
     precipMm: cur.precipitation ?? 0,
+    pressureHpa,
+    pressureTrend,
     weatherCode: cur.weather_code ?? 0,
     isDay: cur.is_day === 1,
     hourly,

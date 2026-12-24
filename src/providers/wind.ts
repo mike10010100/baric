@@ -89,6 +89,7 @@ interface OpenMeteoWindPoint {
   current?: {
     wind_speed_10m?: number;
     wind_direction_10m?: number;
+    pressure_msl?: number;
   };
   hourly?: Record<string, number[]>;
 }
@@ -147,12 +148,14 @@ export async function fetchWindGrid(
   const params = new URLSearchParams({
     latitude: lats.join(','),
     longitude: lons.join(','),
-    hourly: `${speedKey},${dirKey}`,
+    hourly: `${speedKey},${dirKey},pressure_msl`,
     wind_speed_unit: 'ms',
     forecast_hours: String(FORECAST_HOURS),
   });
   if (altitude === '10m') {
-    params.set('current', 'wind_speed_10m,wind_direction_10m');
+    params.set('current', 'wind_speed_10m,wind_direction_10m,pressure_msl');
+  } else {
+    params.set('current', 'pressure_msl');
   }
 
   const res = await fetch(`https://api.open-meteo.com/v1/forecast?${params.toString()}`, {
@@ -167,14 +170,26 @@ export async function fetchWindGrid(
   const cellCount = GRID_ROWS * GRID_COLS;
   const u = new Float32Array(FORECAST_HOURS * cellCount);
   const v = new Float32Array(FORECAST_HOURS * cellCount);
+  const pressureHpa = new Float32Array(FORECAST_HOURS * cellCount);
+  pressureHpa.fill(Number.NaN);
   let maxSpeedMs = 4;
 
   for (let idx = 0; idx < Math.min(points.length, cellCount); idx++) {
     const pt = points[idx];
     const hSpeeds = pt.hourly?.[speedKey] ?? [];
     const hDirs = pt.hourly?.[dirKey] ?? [];
+    const hPress = pt.hourly?.pressure_msl ?? [];
 
     for (let h = 0; h < FORECAST_HOURS; h++) {
+      const offset = h * cellCount + idx;
+      let pVal = hPress[h];
+      if (h === 0 && typeof pt.current?.pressure_msl === 'number' && !Number.isNaN(pt.current.pressure_msl)) {
+        pVal = pt.current.pressure_msl;
+      }
+      if (typeof pVal === 'number' && Number.isFinite(pVal) && pVal > 850 && pVal < 1090) {
+        pressureHpa[offset] = pVal;
+      }
+
       let spd = hSpeeds[h];
       let dir = hDirs[h];
       if (h === 0 && altitude === '10m' && pt.current?.wind_speed_10m != null) {
@@ -187,7 +202,6 @@ export async function fetchWindGrid(
       if (spd > maxSpeedMs) maxSpeedMs = spd;
       // Meteorological direction is where wind blows FROM (0° = North -> blows southward -v)
       const rad = (dir * Math.PI) / 180;
-      const offset = h * cellCount + idx;
       u[offset] = -spd * Math.sin(rad);
       v[offset] = -spd * Math.cos(rad);
     }
@@ -203,6 +217,7 @@ export async function fetchWindGrid(
     hours: FORECAST_HOURS,
     u,
     v,
+    pressureHpa,
     maxSpeedMs,
     altitude,
     fetchedAtMs: Date.now(),
@@ -292,4 +307,61 @@ const COMPASS_16 = [
 export function formatWindCompass(deg: number): string {
   const idx = Math.round(((deg % 360) + 360) % 360 / 22.5) % 16;
   return COMPASS_16[idx];
+}
+
+/**
+ * Fast bilinear spatial + linear temporal interpolation of mean sea-level pressure (hPa).
+ */
+export function samplePressureAt(
+  grid: WindGrid,
+  lat: number,
+  lon: number,
+  hourFloat = 0,
+): number | null {
+  if (lat < grid.south || lat > grid.north || lon < grid.west || lon > grid.east) {
+    return null;
+  }
+
+  const fx = ((lon - grid.west) / (grid.east - grid.west || 1)) * (grid.cols - 1);
+  const fy = ((lat - grid.south) / (grid.north - grid.south || 1)) * (grid.rows - 1);
+
+  const c0 = Math.max(0, Math.min(grid.cols - 2, Math.floor(fx)));
+  const r0 = Math.max(0, Math.min(grid.rows - 2, Math.floor(fy)));
+  const tx = Math.max(0, Math.min(1, fx - c0));
+  const ty = Math.max(0, Math.min(1, fy - r0));
+
+  const clampedH = Math.max(0, Math.min(grid.hours - 1, hourFloat));
+  const h0 = Math.floor(clampedH);
+  const h1 = Math.min(grid.hours - 1, h0 + 1);
+  const th = clampedH - h0;
+
+  const cellCount = grid.rows * grid.cols;
+  const sampleSlice = (h: number): number | null => {
+    const base = h * cellCount;
+    const i00 = base + r0 * grid.cols + c0;
+    const p00 = grid.pressureHpa[i00];
+    const p10 = grid.pressureHpa[i00 + 1];
+    const p01 = grid.pressureHpa[i00 + grid.cols];
+    const p11 = grid.pressureHpa[i00 + grid.cols + 1];
+    if (!Number.isFinite(p00) || !Number.isFinite(p10) || !Number.isFinite(p01) || !Number.isFinite(p11)) {
+      return null;
+    }
+    const p0 = p00 + (p10 - p00) * tx;
+    const p1 = p01 + (p11 - p01) * tx;
+    return p0 + (p1 - p0) * ty;
+  };
+
+  const pA = sampleSlice(h0);
+  if (pA === null) return null;
+  if (h1 === h0) return pA;
+  const pB = sampleSlice(h1);
+  if (pB === null) return pA;
+  return pA + (pB - pA) * th;
+}
+
+export function formatPressure(hpa: number, units: 'imperial' | 'metric'): string {
+  if (units === 'imperial') {
+    return `${(hpa * 0.029529983).toFixed(2)} inHg`;
+  }
+  return `${hpa.toFixed(1)} hPa`;
 }

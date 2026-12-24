@@ -38,6 +38,8 @@ interface ProDockProps {
   onToggleWind: () => void;
   windAltitude: WindAltitude;
   onChangeWindAltitude: (alt: WindAltitude) => void;
+  isobarsEnabled: boolean;
+  onToggleIsobars: () => void;
   futureEnabled: boolean;
   onToggleFuture: () => void;
   liquidFlow: boolean;
@@ -86,6 +88,8 @@ export function ProDock(props: ProDockProps) {
     onToggleWind,
     windAltitude,
     onChangeWindAltitude,
+    isobarsEnabled,
+    onToggleIsobars,
     futureEnabled,
     onToggleFuture,
     liquidFlow,
@@ -318,12 +322,12 @@ export function ProDock(props: ProDockProps) {
         </div>
       </div>
 
-      {/* GPU Shaders, Wind Streamlines & Forecast */}
+      {/* GPU Shaders, Wind Streamlines, Baric Isobars & Forecast */}
       <div className="pro-section">
         <div className="pro-section-head">
           <span className="pro-section-title">
             <Wind size={14} aria-hidden="true" />
-            Wind &amp; GPU Shaders
+            Wind, Pressure &amp; Shaders
           </span>
         </div>
 
@@ -335,6 +339,14 @@ export function ProDock(props: ProDockProps) {
             aria-pressed={windEnabled}
           >
             <Wind size={13} /> Wind Flow
+          </button>
+          <button
+            type="button"
+            className={`overlay-chip ${isobarsEnabled ? 'is-on' : ''}`}
+            onClick={onToggleIsobars}
+            aria-pressed={isobarsEnabled}
+          >
+            Isobars (H/L)
           </button>
           <button
             type="button"

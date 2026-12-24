@@ -4,12 +4,14 @@ import {
   ChevronDown,
   ChevronUp,
   Droplets,
+  Gauge,
   Loader2,
   Radio,
   Wind,
   X,
 } from 'lucide-react';
 import { compassFromDeg, describeWmoCode } from '../providers/weather';
+import { formatPressure } from '../providers/wind';
 import type {
   PointWeather,
   RadarStation,
@@ -182,6 +184,28 @@ export function LocationDrawer(props: LocationDrawerProps) {
                   : 'Dry right now'}
               </span>
             </div>
+            {weather.pressureHpa != null && (
+              <div className="metric-card is-wide">
+                <div className="metric-wide-left">
+                  <Gauge size={14} className="metric-icon" />
+                  <span className="metric-label">Pressure</span>
+                </div>
+                <div className="metric-wide-right">
+                  <span className="metric-val">
+                    {formatPressure(weather.pressureHpa, units)}
+                  </span>
+                  {weather.pressureTrend && (
+                    <span className={`metric-trend is-${weather.pressureTrend}`}>
+                      {weather.pressureTrend === 'rising'
+                        ? '↗ Rising'
+                        : weather.pressureTrend === 'falling'
+                          ? '↘ Falling'
+                          : '→ Steady'}
+                    </span>
+                  )}
+                </div>
+              </div>
+            )}
           </div>
 
           {/* 12-Hour Precipitation & Temp Bar Chart */}

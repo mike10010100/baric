@@ -220,10 +220,13 @@ export function App() {
   const [speed, setSpeed] = useState<number>(1);
   const [timelineLoading, setTimelineLoading] = useState(false);
 
-  // WebGL Wind Streamlines & Custom GPU Radar Shader FX
+  // WebGL Wind Streamlines, Live Baric Isobars & Custom GPU Radar Shader FX
   const [windEnabled, setWindEnabled] = useState<boolean>(initialUrl.windEnabled ?? false);
   const [windAltitude, setWindAltitude] = useState<WindAltitude>(
     initialUrl.windAltitude ?? '10m',
+  );
+  const [isobarsEnabled, setIsobarsEnabled] = useState<boolean>(
+    initialUrl.isobarsEnabled ?? false,
   );
   const [liquidFlow, setLiquidFlow] = useState<boolean>(initialUrl.liquidFlow ?? true);
   const [minDbz, setMinDbz] = useState<number>(initialUrl.minDbz ?? 0);
@@ -595,6 +598,8 @@ export function App() {
         setProMode((v) => !v);
       } else if (e.key.toLowerCase() === 'w' && !e.metaKey && !e.ctrlKey) {
         setWindEnabled((v) => !v);
+      } else if (e.key.toLowerCase() === 'i' && !e.metaKey && !e.ctrlKey) {
+        setIsobarsEnabled((v) => !v);
       } else if (e.key.toLowerCase() === 'f' && !e.metaKey && !e.ctrlKey) {
         handleToggleFuture();
       } else if (e.key === 'Escape') {
@@ -722,6 +727,7 @@ export function App() {
         proMode,
         windEnabled,
         windAltitude,
+        isobarsEnabled,
         futureEnabled,
         overlays,
         compositeMode,
@@ -741,6 +747,7 @@ export function App() {
       proMode,
       windEnabled,
       windAltitude,
+      isobarsEnabled,
       futureEnabled,
       overlays,
       compositeMode,
@@ -769,6 +776,7 @@ export function App() {
     proMode,
     windEnabled,
     windAltitude,
+    isobarsEnabled,
     futureEnabled,
     overlays,
     compositeMode,
@@ -946,6 +954,8 @@ export function App() {
         futureEnabled={futureEnabled}
         windEnabled={windEnabled}
         windAltitude={windAltitude}
+        isobarsEnabled={isobarsEnabled}
+        units={units}
         liquidFlow={liquidFlow}
         minDbz={minDbz}
         stormBloom={stormBloom}
@@ -996,6 +1006,8 @@ export function App() {
         windAltitude={windAltitude}
         onToggleWind={() => setWindEnabled((v) => !v)}
         onCycleWindAltitude={handleCycleWindAltitude}
+        isobarsEnabled={isobarsEnabled}
+        onToggleIsobars={() => setIsobarsEnabled((v) => !v)}
         colorSchemePref={colorSchemePref}
         resolvedTheme={resolvedTheme}
         onChangeColorScheme={setColorSchemePref}
@@ -1049,6 +1061,8 @@ export function App() {
           onToggleWind={() => setWindEnabled((v) => !v)}
           windAltitude={windAltitude}
           onChangeWindAltitude={setWindAltitude}
+          isobarsEnabled={isobarsEnabled}
+          onToggleIsobars={() => setIsobarsEnabled((v) => !v)}
           futureEnabled={futureEnabled}
           onToggleFuture={handleToggleFuture}
           liquidFlow={liquidFlow}

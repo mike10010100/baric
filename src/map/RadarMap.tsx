@@ -7,6 +7,14 @@ maplibregl.setWorkerUrl(maplibreWorkerUrl);
 import { PolarRadarLayer } from '../nexrad/PolarRadarLayer';
 import { selectSweepForMoment } from '../nexrad/level2Parser';
 import { buildRangeRingsGeoJson, samplePolarTilt } from '../nexrad/polarMath';
+import {
+  generateIsobarsFromGrid,
+  type IsobarGeoJsonBundle,
+} from '../providers/isobars';
+import type {
+  IsobarWorkerRequest,
+  IsobarWorkerResponse,
+} from '../providers/isobarWorker';
 import { SATELLITE_LAYERS } from '../providers/satellite';
 import {
   buildBaricTileUrl,
@@ -16,6 +24,7 @@ import {
 } from '../providers/tileHarmonizer';
 import {
   fetchWindGrid,
+  samplePressureAt,
   sampleWindAt,
   windGridCoversViewport,
 } from '../providers/wind';
@@ -31,6 +40,7 @@ import type {
   SingleSiteProduct,
   TdwrProduct,
   TimelineFrame,
+  UnitsSystem,
   WeatherAlertFeature,
   WindAltitude,
   WindGrid,
@@ -64,6 +74,8 @@ interface RadarMapProps {
   futureEnabled: boolean;
   windEnabled: boolean;
   windAltitude: WindAltitude;
+  isobarsEnabled: boolean;
+  units: UnitsSystem;
   liquidFlow: boolean;
   minDbz: number;
   stormBloom: boolean;
@@ -101,6 +113,11 @@ const CA_PREFIX = 'baric-ca-frame-';
 const HIRES_ACTIVE = 'baric-comp-hires';
 const SAT_SOURCE = 'baric-satellite-src';
 const SAT_LAYER = 'baric-satellite-layer';
+const ISOBARS_SOURCE = 'baric-isobars-src';
+const ISOBARS_LINE = 'baric-isobars-line';
+const ISOBARS_LABEL = 'baric-isobars-label';
+const CENTERS_SOURCE = 'baric-centers-src';
+const CENTERS_BADGE = 'baric-centers-badge';
 const TDWR_SOURCE = 'baric-tdwr-src';
 const TDWR_LAYER = 'baric-tdwr-layer';
 const SPC_SOURCE = 'baric-spc-src';
@@ -199,6 +216,8 @@ export function RadarMap(props: RadarMapProps) {
     futureEnabled,
     windEnabled,
     windAltitude,
+    isobarsEnabled,
+    units,
     liquidFlow,
     minDbz,
     stormBloom,
@@ -229,6 +248,10 @@ export function RadarMap(props: RadarMapProps) {
   const windLayerRef = useRef<WindParticleLayer | null>(null);
   const windGridRef = useRef<WindGrid | null>(null);
   const windAbortRef = useRef<AbortController | null>(null);
+  const isobarWorkerRef = useRef<Worker | null>(null);
+  const isobarReqIdRef = useRef(0);
+  const isobarBundleRef = useRef<IsobarGeoJsonBundle | null>(null);
+  const isobarSigRef = useRef<string>('');
   const gpuTakingOverRef = useRef<boolean>(false);
   const zoomInteractingRef = useRef<boolean>(false);
   const lastOpacityRef = useRef<Map<string, number>>(new Map());
@@ -299,6 +322,20 @@ export function RadarMap(props: RadarMapProps) {
     gpuLayerRef.current = new GpuRadarLayer();
     windLayerRef.current = new WindParticleLayer();
     mapRef.current = map;
+
+    if (typeof Worker !== 'undefined') {
+      const isoWorker = new Worker(
+        new URL('../providers/isobarWorker.ts', import.meta.url),
+        { type: 'module' },
+      );
+      isoWorker.onmessage = (ev: MessageEvent<IsobarWorkerResponse>) => {
+        const msg = ev.data;
+        if (msg.requestId !== isobarReqIdRef.current) return;
+        isobarBundleRef.current = msg.bundle;
+        applyIsobarBundleToMap(map, msg.bundle, latestRef.current.isobarsEnabled);
+      };
+      isobarWorkerRef.current = isoWorker;
+    }
 
     // Interactive click handler (stations > alerts > point weather)
     map.on('click', (e) => {
@@ -419,7 +456,7 @@ export function RadarMap(props: RadarMapProps) {
         }
       }
 
-      // Otherwise sample cached composite intensity grid + live wind field
+      // Otherwise sample cached composite intensity grid + live wind & sea-level pressure field
       const activeFrame = cur.frames[cur.activeFrameIndex];
       const compSample = sampleCompositeAt(
         lat,
@@ -433,6 +470,10 @@ export function RadarMap(props: RadarMapProps) {
         cur.windEnabled && windGridRef.current
           ? sampleWindAt(windGridRef.current, lat, lon, forecastHour)
           : null;
+      const pressureSample =
+        cur.isobarsEnabled && windGridRef.current
+          ? samplePressureAt(windGridRef.current, lat, lon, forecastHour)
+          : null;
       cur.onTelemetryChange({
         lat,
         lon,
@@ -441,6 +482,7 @@ export function RadarMap(props: RadarMapProps) {
         windSpeedKmh: windSample?.speedKmh ?? null,
         windDirectionDeg: windSample?.directionFromDeg ?? null,
         windAltitude: cur.windEnabled ? cur.windAltitude : undefined,
+        pressureHpa: pressureSample,
       });
     });
 
@@ -602,7 +644,44 @@ export function RadarMap(props: RadarMapProps) {
       });
     };
 
-    // Fetch / refresh global Open-Meteo 8×8 wind grid when wind layer is enabled & viewport changes
+    // Dispatch off-main-thread marching-squares contour & H/L pressure center computation
+    const dispatchIsobars = (grid: WindGrid | null, hourFloat: number, enabled: boolean) => {
+      if (!enabled || !grid) {
+        applyIsobarBundleToMap(map, null, false);
+        return;
+      }
+      const sig = `${grid.fetchedAtMs}|${grid.west},${grid.south},${grid.east},${grid.north}|${hourFloat.toFixed(2)}`;
+      if (sig === isobarSigRef.current && isobarBundleRef.current) {
+        applyIsobarBundleToMap(map, isobarBundleRef.current, true);
+        return;
+      }
+      isobarSigRef.current = sig;
+      const input = {
+        west: grid.west,
+        south: grid.south,
+        east: grid.east,
+        north: grid.north,
+        cols: grid.cols,
+        rows: grid.rows,
+        hours: grid.hours,
+        pressureHpa: grid.pressureHpa,
+        hourFloat,
+      };
+      if (isobarWorkerRef.current) {
+        const reqId = ++isobarReqIdRef.current;
+        isobarWorkerRef.current.postMessage({
+          requestId: reqId,
+          input,
+        } satisfies IsobarWorkerRequest);
+      } else {
+        const bundle = generateIsobarsFromGrid(input);
+        isobarBundleRef.current = bundle;
+        applyIsobarBundleToMap(map, bundle, true);
+      }
+    };
+
+    // Fetch / refresh shared global Open-Meteo 6×6 wind + sea-level pressure grid
+    // (1 single batch request powers BOTH Wind Streamlines AND Live Baric Isobars!)
     let windTimer: number | null = null;
     const refreshWind = () => {
       const cur = latestRef.current;
@@ -611,8 +690,9 @@ export function RadarMap(props: RadarMapProps) {
 
       const activeFrame = cur.frames[cur.activeFrameIndex];
       const forecastHour = Math.max(0, (activeFrame?.forecastMinutes ?? 0) / 60);
+      const needAtmosphere = cur.windEnabled || cur.isobarsEnabled;
 
-      if (!cur.windEnabled) {
+      if (!needAtmosphere) {
         windAbortRef.current?.abort();
         windAbortRef.current = null;
         windLayer.setConfig({
@@ -621,7 +701,17 @@ export function RadarMap(props: RadarMapProps) {
           grid: windGridRef.current,
           hourFloat: forecastHour,
         });
+        dispatchIsobars(null, forecastHour, false);
         return;
+      }
+
+      if (!cur.windEnabled) {
+        windLayer.setConfig({
+          enabled: false,
+          theme: cur.theme,
+          grid: windGridRef.current,
+          hourFloat: forecastHour,
+        });
       }
 
       const b = map.getBounds();
@@ -632,13 +722,21 @@ export function RadarMap(props: RadarMapProps) {
         north: b.getNorth(),
       };
 
-      if (windGridCoversViewport(windGridRef.current, vp, cur.windAltitude)) {
-        windLayer.setConfig({
-          enabled: true,
-          theme: cur.theme,
-          grid: windGridRef.current,
-          hourFloat: forecastHour,
-        });
+      // Sea-level pressure is altitude-independent, so reuse any valid cached grid when Wind is OFF
+      const requiredAlt = cur.windEnabled
+        ? cur.windAltitude
+        : (windGridRef.current?.altitude ?? cur.windAltitude);
+
+      if (windGridCoversViewport(windGridRef.current, vp, requiredAlt)) {
+        if (cur.windEnabled) {
+          windLayer.setConfig({
+            enabled: true,
+            theme: cur.theme,
+            grid: windGridRef.current,
+            hourFloat: forecastHour,
+          });
+        }
+        dispatchIsobars(windGridRef.current, forecastHour, cur.isobarsEnabled);
         return;
       }
 
@@ -646,18 +744,20 @@ export function RadarMap(props: RadarMapProps) {
       const ctrl = new AbortController();
       windAbortRef.current = ctrl;
 
-      fetchWindGrid(vp, cur.windAltitude, ctrl.signal)
+      fetchWindGrid(vp, requiredAlt, ctrl.signal)
         .then((grid) => {
           if (ctrl.signal.aborted) return;
           windGridRef.current = grid;
           const latest = latestRef.current;
           const af = latest.frames[latest.activeFrameIndex];
+          const hr = Math.max(0, (af?.forecastMinutes ?? 0) / 60);
           windLayer.setConfig({
             enabled: latest.windEnabled,
             theme: latest.theme,
             grid,
-            hourFloat: Math.max(0, (af?.forecastMinutes ?? 0) / 60),
+            hourFloat: hr,
           });
+          dispatchIsobars(grid, hr, latest.isobarsEnabled);
         })
         .catch(() => {
           // Ignore abort or transient network error
@@ -791,7 +891,7 @@ export function RadarMap(props: RadarMapProps) {
         zoom: map.getZoom(),
         userInitiated: Boolean((ev as { originalEvent?: unknown }).originalEvent),
       });
-      if (latestRef.current.windEnabled) {
+      if (latestRef.current.windEnabled || latestRef.current.isobarsEnabled) {
         if (windTimer) window.clearTimeout(windTimer);
         windTimer = window.setTimeout(refreshWind, 750);
       }
@@ -808,6 +908,8 @@ export function RadarMap(props: RadarMapProps) {
       if (zoomSettleTimer) window.clearTimeout(zoomSettleTimer);
       if (windTimer) window.clearTimeout(windTimer);
       windAbortRef.current?.abort();
+      isobarWorkerRef.current?.terminate();
+      isobarWorkerRef.current = null;
       styleReadyRef.current = false;
       map.remove();
       mapRef.current = null;
@@ -846,7 +948,11 @@ export function RadarMap(props: RadarMapProps) {
             polarLayerRef.current!,
             windLayerRef.current!,
             latestRef.current.theme,
+            latestRef.current.units,
           );
+          if (isobarBundleRef.current && latestRef.current.isobarsEnabled) {
+            applyIsobarBundleToMap(map, isobarBundleRef.current, true);
+          }
           syncAllDynamicLayers(map, anchor, latestRef.current, polarLayerRef.current!, {
             frameUrlsRef,
             caUrlsRef,
@@ -921,11 +1027,18 @@ export function RadarMap(props: RadarMapProps) {
     level2Volume,
   ]);
 
-  // 3b. Synchronize WebGL Wind Streamlines layer on toggle, altitude, theme, or forecast frame change
+  // 3b. Synchronize shared Open-Meteo Wind Streamlines & Live Baric Isobars on toggle, altitude, theme, or forecast frame change
   useEffect(() => {
     if (!styleReadyRef.current) return;
     refreshWindRef.current();
-  }, [windEnabled, windAltitude, theme, activeFrameIndex, frames]);
+  }, [windEnabled, windAltitude, isobarsEnabled, theme, activeFrameIndex, frames]);
+
+  // 3b2. Switch isobar contour & H/L center unit labels live between hPa (metric) and inHg (imperial)
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !styleReadyRef.current) return;
+    syncIsobarLabelUnits(map, units);
+  }, [units, theme]);
 
   // 3c. Single Unified 60 FPS Playhead Engine (zero timer drift, zero backwards playhead snaps,
   // strict 100%-complete contiguous frames, seamless Past -> Nowcast -> HRRR extension!)
@@ -1124,6 +1237,7 @@ function setupOverlayLayers(
   polarLayer: PolarRadarLayer,
   windLayer: WindParticleLayer,
   theme: ResolvedTheme,
+  units: UnitsSystem,
 ): void {
   const emptyFc: GeoJSON.FeatureCollection = { type: 'FeatureCollection', features: [] };
 
@@ -1140,6 +1254,108 @@ function setupOverlayLayers(
   // GPU Wind Streamlines Layer (glides cleanly above radar and beneath city labels/roads)
   if (!map.getLayer(windLayer.id)) {
     map.addLayer(windLayer, anchor);
+  }
+
+  // Live Baric Isobars (smooth 4 hPa / 2 hPa sea-level pressure contours + inline labels beneath city text)
+  if (!map.getSource(ISOBARS_SOURCE)) {
+    const isDark = theme === 'dark';
+    const haloColor = isDark ? 'rgba(6, 13, 26, 0.92)' : 'rgba(244, 247, 251, 0.94)';
+    map.addSource(ISOBARS_SOURCE, { type: 'geojson', data: emptyFc });
+    map.addLayer(
+      {
+        id: ISOBARS_LINE,
+        type: 'line',
+        source: ISOBARS_SOURCE,
+        layout: {
+          visibility: 'none',
+          'line-cap': 'round',
+          'line-join': 'round',
+        },
+        paint: {
+          'line-color': [
+            'match',
+            ['get', 'regime'],
+            'low',
+            isDark ? 'rgba(251, 113, 133, 0.72)' : 'rgba(190, 18, 60, 0.66)',
+            'high',
+            isDark ? 'rgba(125, 211, 252, 0.72)' : 'rgba(29, 78, 216, 0.64)',
+            isDark ? 'rgba(226, 232, 240, 0.56)' : 'rgba(30, 41, 59, 0.54)',
+          ],
+          'line-width': [
+            'case',
+            ['==', ['get', 'isMajor'], 1],
+            1.7,
+            1.05,
+          ],
+        },
+      },
+      anchor,
+    );
+    map.addLayer(
+      {
+        id: ISOBARS_LABEL,
+        type: 'symbol',
+        source: ISOBARS_SOURCE,
+        layout: {
+          visibility: 'none',
+          'symbol-placement': 'line',
+          'symbol-spacing': 300,
+          'text-field': ['get', units === 'imperial' ? 'labelImperial' : 'labelMetric'],
+          'text-font': ['Noto Sans Regular'],
+          'text-size': 11,
+          'text-letter-spacing': 0.04,
+          'text-padding': 6,
+          'text-max-angle': 30,
+        },
+        paint: {
+          'text-color': [
+            'match',
+            ['get', 'regime'],
+            'low',
+            isDark ? '#fda4af' : '#9f1239',
+            'high',
+            isDark ? '#bae6fd' : '#1e40af',
+            isDark ? '#e2e8f0' : '#1e293b',
+          ],
+          'text-halo-color': haloColor,
+          'text-halo-width': 2.2,
+        },
+      },
+      anchor,
+    );
+  }
+
+  // Synoptic High (H) & Low (L) Pressure Center Badges (single atomic formatted symbol so H/L never collides with its value)
+  if (!map.getSource(CENTERS_SOURCE)) {
+    const isDark = theme === 'dark';
+    const haloColor = isDark ? 'rgba(6, 13, 26, 0.94)' : 'rgba(244, 247, 251, 0.96)';
+    map.addSource(CENTERS_SOURCE, { type: 'geojson', data: emptyFc });
+    map.addLayer({
+      id: CENTERS_BADGE,
+      type: 'symbol',
+      source: CENTERS_SOURCE,
+      layout: {
+        visibility: 'none',
+        'text-field': buildCenterBadgeTextField(units),
+        'text-font': ['Noto Sans Bold'],
+        'text-size': 12,
+        'text-line-height': 1.05,
+        'text-allow-overlap': false,
+        'text-padding': 8,
+        'symbol-avoid-edges': true,
+      },
+      paint: {
+        'text-color': [
+          'match',
+          ['get', 'kind'],
+          'H',
+          isDark ? '#38bdf8' : '#1d4ed8',
+          isDark ? '#fb7185' : '#dc2626',
+        ],
+        'text-halo-color': haloColor,
+        'text-halo-width': 2.8,
+      },
+    });
   }
 
   // SPC Convective Outlook (beneath labels)
@@ -1912,5 +2128,47 @@ function syncOverlaysAndVectors(
           }
         : { type: 'FeatureCollection', features: [] },
     );
+  }
+}
+
+function buildCenterBadgeTextField(units: UnitsSystem): maplibregl.ExpressionSpecification {
+  return [
+    'format',
+    ['get', 'kind'],
+    { 'font-scale': 2.2 },
+    '\n',
+    {},
+    ['get', units === 'imperial' ? 'valueImperial' : 'valueMetric'],
+    { 'font-scale': 0.92 },
+  ];
+}
+
+function applyIsobarBundleToMap(
+  map: maplibregl.Map,
+  bundle: IsobarGeoJsonBundle | null,
+  visible: boolean,
+): void {
+  const vis = visible && bundle ? 'visible' : 'none';
+  const isoSrc = map.getSource(ISOBARS_SOURCE) as maplibregl.GeoJSONSource | undefined;
+  const ctrSrc = map.getSource(CENTERS_SOURCE) as maplibregl.GeoJSONSource | undefined;
+
+  if (bundle) {
+    isoSrc?.setData(bundle.contours);
+    ctrSrc?.setData(bundle.centers);
+  }
+  if (map.getLayer(ISOBARS_LINE)) map.setLayoutProperty(ISOBARS_LINE, 'visibility', vis);
+  if (map.getLayer(ISOBARS_LABEL)) map.setLayoutProperty(ISOBARS_LABEL, 'visibility', vis);
+  if (map.getLayer(CENTERS_BADGE)) map.setLayoutProperty(CENTERS_BADGE, 'visibility', vis);
+}
+
+function syncIsobarLabelUnits(map: maplibregl.Map, units: UnitsSystem): void {
+  if (map.getLayer(ISOBARS_LABEL)) {
+    map.setLayoutProperty(ISOBARS_LABEL, 'text-field', [
+      'get',
+      units === 'imperial' ? 'labelImperial' : 'labelMetric',
+    ]);
+  }
+  if (map.getLayer(CENTERS_BADGE)) {
+    map.setLayoutProperty(CENTERS_BADGE, 'text-field', buildCenterBadgeTextField(units));
   }
 }

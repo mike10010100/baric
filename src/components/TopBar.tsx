@@ -51,6 +51,8 @@ interface TopBarProps {
   windAltitude: WindAltitude;
   onToggleWind: () => void;
   onCycleWindAltitude: () => void;
+  isobarsEnabled: boolean;
+  onToggleIsobars: () => void;
   colorSchemePref: ColorSchemePreference;
   resolvedTheme: ResolvedTheme;
   onChangeColorScheme: (pref: ColorSchemePreference) => void;
@@ -94,6 +96,8 @@ export function TopBar(props: TopBarProps) {
     windAltitude,
     onToggleWind,
     onCycleWindAltitude,
+    isobarsEnabled,
+    onToggleIsobars,
     colorSchemePref,
     resolvedTheme,
     onChangeColorScheme,
@@ -423,6 +427,45 @@ export function TopBar(props: TopBarProps) {
           )}
         </div>
 
+        {/* Live Baric Isobars & H/L Pressure Centers toggle */}
+        <button
+          type="button"
+          className={`action-btn isobars-btn ${isobarsEnabled ? 'is-on' : ''}`}
+          onClick={onToggleIsobars}
+          aria-pressed={isobarsEnabled}
+          title="Toggle live Baric Isobars & High/Low pressure centers (I)"
+        >
+          <svg
+            width="15"
+            height="15"
+            viewBox="0 0 24 24"
+            fill="none"
+            aria-hidden="true"
+          >
+            <g transform="rotate(-24 12 12)">
+              <ellipse
+                cx="12"
+                cy="12"
+                rx="9.5"
+                ry="7.6"
+                stroke="currentColor"
+                strokeWidth="1.7"
+                strokeOpacity="0.58"
+              />
+              <ellipse
+                cx="13"
+                cy="11.6"
+                rx="5.4"
+                ry="4.2"
+                stroke="currentColor"
+                strokeWidth="1.8"
+              />
+              <circle cx="13.8" cy="11.4" r="1.5" fill="currentColor" />
+            </g>
+          </svg>
+          <span className="hide-sm">Isobars</span>
+        </button>
+
         {/* Live NWS Alerts toggle */}
         <button
           type="button"
@@ -545,7 +588,7 @@ export function TopBar(props: TopBarProps) {
               className={`seg-btn ${units === 'imperial' ? 'is-active' : ''}`}
               onClick={() => onChangeUnits('imperial')}
             >
-              °F · mph · ft
+              °F · mph · inHg
             </button>
             <button
               type="button"
@@ -554,7 +597,7 @@ export function TopBar(props: TopBarProps) {
               className={`seg-btn ${units === 'metric' ? 'is-active' : ''}`}
               onClick={() => onChangeUnits('metric')}
             >
-              °C · km/h · m
+              °C · km/h · hPa
             </button>
           </div>
         </div>
