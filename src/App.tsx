@@ -25,6 +25,13 @@ import {
 } from './providers/registry';
 import { clearBaricTileCache } from './providers/tileHarmonizer';
 import { fetchPointWeather } from './providers/weather';
+import {
+  copyTextToClipboard,
+  parseUrlHash,
+  serializeUrlHash,
+  type CameraView,
+  type ParsedUrlState,
+} from './utils/urlState';
 import type {
   ColorSchemePreference,
   CompositeMode,
@@ -99,29 +106,84 @@ export function App() {
   const resolvedTheme: ResolvedTheme =
     colorSchemePref === 'system' ? (systemDark ? 'dark' : 'light') : colorSchemePref;
 
-  // Core UI & Radar State
-  const [proMode, setProMode] = useState(false);
-  const [units, setUnits] = useState<UnitsSystem>('imperial');
-  const [compositeMode, setCompositeMode] = useState<CompositeMode>('unified');
-  const [palette, setPalette] = useState<PaletteId>('atmospheric');
-  const [radarOpacity, setRadarOpacity] = useState(0.84);
-  const [smoothRadar, setSmoothRadar] = useState(true);
-  const [activeRegionId, setActiveRegionId] = useState('north-america');
-  const [cameraCommand, setCameraCommand] = useState<CameraCommand | null>(null);
+  // Parse shareable deep-link URL hash once on initial boot
+  const [initialUrl] = useState<ParsedUrlState>(() => parseUrlHash(window.location.hash));
 
   // Browser-based location identification (restores last known position immediately & refreshes live)
   const [initialSavedLoc] = useState<{ lat: number; lon: number } | null>(readSavedLocation);
+
+  // Initial camera priority: URL #map -> URL #dome (if in fallback stations) -> URL #pin -> saved location -> N. America
+  const [initialCamera] = useState<CameraView>(() => {
+    if (initialUrl.map) return initialUrl.map;
+    if (initialUrl.domeId) {
+      const st = FALLBACK_STATIONS.find((s) => s.id === initialUrl.domeId);
+      if (st) {
+        return {
+          center: [st.lon, st.lat],
+          zoom: st.stationType === 'TDWR' ? 8.1 : 6.7,
+        };
+      }
+    }
+    if (initialUrl.pin) {
+      return { center: [initialUrl.pin.lon, initialUrl.pin.lat], zoom: 7.4 };
+    }
+    if (initialSavedLoc) {
+      return { center: [initialSavedLoc.lon, initialSavedLoc.lat], zoom: 6.2 };
+    }
+    return { center: [-96.5, 42.5], zoom: 3.7 };
+  });
+
+  // Core UI & Radar State
+  const [proMode, setProMode] = useState<boolean>(initialUrl.proMode ?? false);
+  const [units, setUnits] = useState<UnitsSystem>('imperial');
+  const [compositeMode, setCompositeMode] = useState<CompositeMode>(
+    initialUrl.compositeMode ?? 'unified',
+  );
+  const [palette, setPalette] = useState<PaletteId>(initialUrl.palette ?? 'atmospheric');
+  const [radarOpacity, setRadarOpacity] = useState(0.84);
+  const [smoothRadar, setSmoothRadar] = useState(true);
+  const [activeRegionId, setActiveRegionId] = useState<string>(
+    initialUrl.compositeMode === 'europe-beta' ? 'europe' : 'north-america',
+  );
+  const [cameraCommand, setCameraCommand] = useState<CameraCommand | null>(null);
+  const [cameraView, setCameraView] = useState<CameraView>(initialCamera);
+  const cameraViewRef = useRef<CameraView>(initialCamera);
+
   const [userLocation, setUserLocation] = useState<{ lat: number; lon: number } | null>(
     initialSavedLoc,
   );
   const [locating, setLocating] = useState(false);
-  const userInteractedCameraRef = useRef(false);
+  // Deep-linked URLs take camera precedence over automatic startup geolocation
+  const userInteractedCameraRef = useRef(initialUrl.hasCameraOverride);
+  const urlDirtyRef = useRef(initialUrl.hasAnyParam);
+  const pendingDeepLinkDomeRef = useRef<{
+    id: string;
+    moment: SingleSiteProduct;
+    tiltDeg: number | null;
+    tdwrProduct: TdwrProduct;
+    hasExplicitMap: boolean;
+  } | null>(
+    initialUrl.domeId
+      ? {
+          id: initialUrl.domeId,
+          moment: initialUrl.moment ?? 'REF',
+          tiltDeg: initialUrl.tiltDeg ?? null,
+          tdwrProduct: initialUrl.tdwrProduct ?? 'bref1',
+          hasExplicitMap: Boolean(initialUrl.map),
+        }
+      : null,
+  );
+  const pendingDeepLinkTiltRef = useRef<number | null>(
+    initialUrl.domeId && initialUrl.tiltDeg != null ? initialUrl.tiltDeg : null,
+  );
 
   // Timeline animation — initialized synchronously so live radar fetches at t=0ms!
   const [observedFrames, setObservedFrames] = useState<TimelineFrame[]>(() =>
     buildInitialTimeline(10),
   );
-  const [futureEnabled, setFutureEnabled] = useState(false);
+  const [futureEnabled, setFutureEnabled] = useState<boolean>(
+    initialUrl.futureEnabled ?? false,
+  );
   const [hrrrMeta, setHrrrMeta] = useState<HrrrRunMeta | null>(null);
   const frames = useMemo(
     () =>
@@ -134,7 +196,7 @@ export function App() {
 
   const [activeFrameIndex, setActiveFrameIndex] = useState(9);
   const [isPlaying, setIsPlaying] = useState(false);
-  const [loopPrimed, setLoopPrimed] = useState(false);
+  const [loopPrimed, setLoopPrimed] = useState<boolean>(initialUrl.futureEnabled ?? false);
   const [canadaLoopPrimed, setCanadaLoopPrimed] = useState(false);
   const [radarQuality, setRadarQuality] = useState<RadarQualityState>('loading');
   const [readyFrames, setReadyFrames] = useState<number[]>([]);
@@ -142,20 +204,22 @@ export function App() {
   const [timelineLoading, setTimelineLoading] = useState(false);
 
   // WebGL Wind Streamlines & Custom GPU Radar Shader FX
-  const [windEnabled, setWindEnabled] = useState(false);
-  const [windAltitude, setWindAltitude] = useState<WindAltitude>('10m');
-  const [liquidFlow, setLiquidFlow] = useState(true);
-  const [minDbz, setMinDbz] = useState(0);
-  const [stormBloom, setStormBloom] = useState(false);
+  const [windEnabled, setWindEnabled] = useState<boolean>(initialUrl.windEnabled ?? false);
+  const [windAltitude, setWindAltitude] = useState<WindAltitude>(
+    initialUrl.windAltitude ?? '10m',
+  );
+  const [liquidFlow, setLiquidFlow] = useState<boolean>(initialUrl.liquidFlow ?? true);
+  const [minDbz, setMinDbz] = useState<number>(initialUrl.minDbz ?? 0);
+  const [stormBloom, setStormBloom] = useState<boolean>(initialUrl.stormBloom ?? false);
 
   // Overlays
   const [overlays, setOverlays] = useState<OverlayState>({
-    satellite: 'off',
-    nwsAlerts: true,
-    spcOutlook: false,
-    stormReports: false,
-    radarDomes: true,
-    rangeRings: true,
+    satellite: initialUrl.satellite ?? 'off',
+    nwsAlerts: initialUrl.nwsAlerts ?? true,
+    spcOutlook: initialUrl.spcOutlook ?? false,
+    stormReports: initialUrl.stormReports ?? false,
+    radarDomes: initialUrl.radarDomes ?? true,
+    rangeRings: initialUrl.rangeRings ?? true,
   });
 
   // Live datasets
@@ -171,12 +235,20 @@ export function App() {
   const [level2Scans, setLevel2Scans] = useState<Level2ScanRef[]>([]);
   const [level2Status, setLevel2Status] = useState<string | null>(null);
   const [level2Error, setLevel2Error] = useState<string | null>(null);
-  const [selectedMoment, setSelectedMoment] = useState<SingleSiteProduct>('REF');
-  const [selectedElevationDeg, setSelectedElevationDeg] = useState<number>(0.5);
-  const [tdwrProduct, setTdwrProduct] = useState<TdwrProduct>('bref1');
+  const [selectedMoment, setSelectedMoment] = useState<SingleSiteProduct>(
+    initialUrl.moment ?? 'REF',
+  );
+  const [selectedElevationDeg, setSelectedElevationDeg] = useState<number>(
+    initialUrl.tiltDeg ?? 0.5,
+  );
+  const [tdwrProduct, setTdwrProduct] = useState<TdwrProduct>(
+    initialUrl.tdwrProduct ?? 'bref1',
+  );
 
   // Interactive Location Drawer, Alert Dialog, Cursor Telemetry
-  const [selectedPin, setSelectedPin] = useState<{ lat: number; lon: number } | null>(null);
+  const [selectedPin, setSelectedPin] = useState<{ lat: number; lon: number } | null>(
+    initialUrl.pin ?? null,
+  );
   const [pointWeather, setPointWeather] = useState<PointWeather | null>(null);
   const [weatherLoading, setWeatherLoading] = useState(false);
   const [weatherError, setWeatherError] = useState<string | null>(null);
@@ -375,7 +447,16 @@ export function App() {
         setLevel2Error(null);
         const elevs = getUniqueElevations(msg.volume);
         if (elevs.length > 0) {
-          setSelectedElevationDeg(elevs[0]);
+          const desiredTilt = pendingDeepLinkTiltRef.current;
+          pendingDeepLinkTiltRef.current = null;
+          if (desiredTilt !== null) {
+            const closest = elevs.reduce((best, cur) =>
+              Math.abs(cur - desiredTilt) < Math.abs(best - desiredTilt) ? cur : best,
+            );
+            setSelectedElevationDeg(closest);
+          } else {
+            setSelectedElevationDeg(elevs[0]);
+          }
         }
       } else if (msg.type === 'error') {
         setLevel2Status(null);
@@ -477,10 +558,20 @@ export function App() {
   }, [frames.length, handleToggleFuture]);
 
   const handleSelectStation = useCallback(
-    (station: RadarStation | null) => {
+    (
+      station: RadarStation | null,
+      options?: {
+        preserveCamera?: boolean;
+        moment?: SingleSiteProduct;
+        tiltDeg?: number | null;
+        tdwrProduct?: TdwrProduct;
+      },
+    ) => {
+      urlDirtyRef.current = true;
       setSelectedStation(station);
       if (!station) {
         requestIdRef.current++;
+        pendingDeepLinkTiltRef.current = null;
         setLevel2Volume(null);
         setLevel2Scans([]);
         setLevel2Status(null);
@@ -488,21 +579,27 @@ export function App() {
         return;
       }
 
+      userInteractedCameraRef.current = true;
       setProMode(true);
       setIsPlaying(false);
-      setCameraCommand({
-        center: [station.lon, station.lat],
-        zoom: station.stationType === 'TDWR' ? 8.1 : 6.7,
-        nonce: Date.now(),
-      });
+      if (!options?.preserveCamera) {
+        setCameraCommand({
+          center: [station.lon, station.lat],
+          zoom: station.stationType === 'TDWR' ? 8.1 : 6.7,
+          nonce: Date.now(),
+        });
+      }
 
       if (station.stationType === 'WSR-88D') {
         setLevel2Volume(null);
         setLevel2Scans([]);
-        setSelectedMoment('REF');
+        setSelectedMoment(options?.moment ?? 'REF');
+        pendingDeepLinkTiltRef.current = options?.tiltDeg ?? null;
         triggerLevel2Load(station.id);
       } else {
         requestIdRef.current++;
+        pendingDeepLinkTiltRef.current = null;
+        if (options?.tdwrProduct) setTdwrProduct(options.tdwrProduct);
         setLevel2Volume(null);
         setLevel2Scans([]);
         setLevel2Status(null);
@@ -514,6 +611,7 @@ export function App() {
 
   const inspectPoint = useCallback(
     (lat: number, lon: number, labelOverride?: string) => {
+      urlDirtyRef.current = true;
       setSelectedPin({ lat, lon });
       setWeatherLoading(true);
       setWeatherError(null);
@@ -530,8 +628,141 @@ export function App() {
     [stations],
   );
 
+  // Hydrate deep-linked Pro dome once its station metadata is available (immediately for
+  // fallback domes, or as soon as loadRadarStations() resolves for any of ~200 US domes)
+  useEffect(() => {
+    const pending = pendingDeepLinkDomeRef.current;
+    if (!pending) return;
+    const match = stations.find((s) => s.id === pending.id);
+    if (!match) return;
+    pendingDeepLinkDomeRef.current = null;
+    handleSelectStation(match, {
+      preserveCamera: pending.hasExplicitMap,
+      moment: pending.moment,
+      tiltDeg: pending.tiltDeg,
+      tdwrProduct: pending.tdwrProduct,
+    });
+  }, [stations, handleSelectStation]);
+
+  // Hydrate deep-linked forecast pin once on mount
+  const deepLinkPinHydratedRef = useRef(false);
+  useEffect(() => {
+    if (deepLinkPinHydratedRef.current || !initialUrl.pin) return;
+    deepLinkPinHydratedRef.current = true;
+    inspectPoint(initialUrl.pin.lat, initialUrl.pin.lon);
+  }, [initialUrl.pin, inspectPoint]);
+
+  const handleCameraChange = useCallback(
+    (view: { center: [number, number]; zoom: number; userInitiated: boolean }) => {
+      const next: CameraView = { center: view.center, zoom: view.zoom };
+      cameraViewRef.current = next;
+      if (view.userInitiated) {
+        userInteractedCameraRef.current = true;
+        urlDirtyRef.current = true;
+      }
+      setCameraView(next);
+    },
+    [],
+  );
+
+  const buildCurrentShareHash = useCallback(
+    () =>
+      serializeUrlHash({
+        camera: cameraViewRef.current,
+        proMode,
+        windEnabled,
+        windAltitude,
+        futureEnabled,
+        overlays,
+        compositeMode,
+        palette,
+        minDbz,
+        stormBloom,
+        liquidFlow,
+        selectedStationId: selectedStation?.id ?? null,
+        selectedStationType: selectedStation?.stationType ?? null,
+        selectedMoment,
+        selectedElevationDeg,
+        tdwrProduct,
+        selectedPin,
+      }),
+    [
+      proMode,
+      windEnabled,
+      windAltitude,
+      futureEnabled,
+      overlays,
+      compositeMode,
+      palette,
+      minDbz,
+      stormBloom,
+      liquidFlow,
+      selectedStation,
+      selectedMoment,
+      selectedElevationDeg,
+      tdwrProduct,
+      selectedPin,
+    ],
+  );
+
+  // Mark URL dirty whenever a user changes non-default shareable controls
+  const urlMountRef = useRef(true);
+  useEffect(() => {
+    if (urlMountRef.current) {
+      urlMountRef.current = false;
+      return;
+    }
+    urlDirtyRef.current = true;
+  }, [
+    proMode,
+    windEnabled,
+    windAltitude,
+    futureEnabled,
+    overlays,
+    compositeMode,
+    palette,
+    minDbz,
+    stormBloom,
+    liquidFlow,
+    selectedStation,
+    selectedMoment,
+    selectedElevationDeg,
+    tdwrProduct,
+    selectedPin,
+  ]);
+
+  // Debounced URL hash sync via history.replaceState (never spams browser history)
+  useEffect(() => {
+    if (!urlDirtyRef.current) return;
+    const timer = window.setTimeout(() => {
+      const nextHash = buildCurrentShareHash();
+      if (window.location.hash !== nextHash) {
+        try {
+          window.history.replaceState(null, '', nextHash);
+        } catch {
+          // Ignore restricted history API contexts
+        }
+      }
+    }, 180);
+    return () => window.clearTimeout(timer);
+  }, [cameraView, buildCurrentShareHash]);
+
+  // Flush exact latest URL hash synchronously and copy full shareable link
+  const handleShareView = useCallback(async (): Promise<boolean> => {
+    urlDirtyRef.current = true;
+    const nextHash = buildCurrentShareHash();
+    try {
+      window.history.replaceState(null, '', nextHash);
+    } catch {
+      // Ignore restricted history API contexts
+    }
+    const shareUrl = `${window.location.origin}${window.location.pathname}${window.location.search}${nextHash}`;
+    return copyTextToClipboard(shareUrl);
+  }, [buildCurrentShareHash]);
+
   const handleSelectRegion = useCallback((region: RegionPreset) => {
     userInteractedCameraRef.current = true;
+    urlDirtyRef.current = true;
     setActiveRegionId(region.id);
     if (region.suggestedComposite) {
       setCompositeMode(region.suggestedComposite);
@@ -569,6 +800,7 @@ export function App() {
 
   const handleLocateMe = useCallback(() => {
     userInteractedCameraRef.current = true;
+    urlDirtyRef.current = true;
     if (userLocation) {
       setCameraCommand({
         center: [userLocation.lon, userLocation.lat],
@@ -644,10 +876,8 @@ export function App() {
     <main className="baric-shell">
       <RadarMap
         theme={resolvedTheme}
-        initialCenter={
-          initialSavedLoc ? [initialSavedLoc.lon, initialSavedLoc.lat] : [-96.5, 42.5]
-        }
-        initialZoom={initialSavedLoc ? 6.2 : 3.7}
+        initialCenter={initialCamera.center}
+        initialZoom={initialCamera.zoom}
         compositeMode={compositeMode}
         palette={palette}
         radarOpacity={radarOpacity}
@@ -687,11 +917,13 @@ export function App() {
         onFrameReadinessChange={setReadyFrames}
         onPlaybackFrameChange={setActiveFrameIndex}
         onQualityChange={setRadarQuality}
+        onCameraChange={handleCameraChange}
       />
 
       <TopBar
         proMode={proMode}
         onTogglePro={() => setProMode((v) => !v)}
+        onShareView={handleShareView}
         statusLabel={statusLabel}
         isLoading={timelineLoading || Boolean(level2Status) || radarQuality === 'loading'}
         stations={stations}
