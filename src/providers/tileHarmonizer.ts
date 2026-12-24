@@ -9,9 +9,8 @@ import {
   PAD_RATIO,
   advectPaddedNowcastField,
   buildPaddedField,
+  encodeFlowToRgba,
   estimatePaddedOpticalFlow,
-  type OpticalFlowField,
-  type PaddedField,
 } from './opticalFlow';
 import { resolveUpstreamTasks, tileToMercatorBbox, type UpstreamTileTask } from './registry';
 import type { TileWorkerRequest, TileWorkerResponse } from './tileWorker';
@@ -64,11 +63,18 @@ class LruCache<K, V> {
   }
 }
 
+export interface CachedFlowRgba {
+  rgba: Uint8Array;
+  dim: number;
+  hasMotion: boolean;
+}
+
 // Palette-independent field cache (64 KB per 256px tile, 256 KB per 512px tile).
 // Enables zero-network instant palette switching, GPU shader compositing, and optical-flow nowcasts!
 const fieldCache = new LruCache<string, CachedField>(460);
 const telemetryByCoord = new LruCache<string, Uint8Array>(460);
-const flowCache = new LruCache<string, OpticalFlowField>(240);
+const flowRgbaCache = new LruCache<string, CachedFlowRgba>(300);
+const inflightFlows = new Set<string>();
 
 const fieldListeners = new Set<() => void>();
 let fieldCacheVersion = 0;
@@ -141,16 +147,46 @@ export function getNeighborTileFields(
   return out;
 }
 
-export function getOrComputePaddedOpticalFlow(
+export function getCachedFlowRgba(flowKey: string): CachedFlowRgba | undefined {
+  return flowRgbaCache.get(flowKey);
+}
+
+/**
+ * Schedules off-main-thread optical-flow estimation in the 4-worker pool (100% non-blocking!).
+ * Deduplicates concurrent requests and caps in-flight jobs so rapid zooming never queues bursts.
+ */
+export function requestFlowRgbaAsync(
   flowKey: string,
-  prevPadded: PaddedField,
-  currPadded: PaddedField,
-): OpticalFlowField {
-  const cached = flowCache.get(flowKey);
-  if (cached) return cached;
-  const computed = estimatePaddedOpticalFlow(prevPadded, currPadded);
-  flowCache.set(flowKey, computed);
-  return computed;
+  ringA: Array<Uint8Array | undefined>,
+  ringB: Array<Uint8Array | undefined>,
+  resPx: number,
+  onReady?: () => void,
+): void {
+  if (flowRgbaCache.get(flowKey) || inflightFlows.has(flowKey)) return;
+  if (inflightFlows.size >= 8) return; // Backpressure during rapid zoom/pan
+
+  const pool = getWorkerPool();
+  if (!pool) return;
+
+  inflightFlows.add(flowKey);
+  pool
+    .runFlow(ringA, ringB, resPx)
+    .then((res) => {
+      if (res.type === 'flow-done') {
+        flowRgbaCache.set(flowKey, {
+          rgba: res.flowRgba,
+          dim: res.dim,
+          hasMotion: res.hasMotion,
+        });
+        onReady?.();
+      }
+    })
+    .catch(() => {
+      // Ignore worker error
+    })
+    .finally(() => {
+      inflightFlows.delete(flowKey);
+    });
 }
 
 // 4-Worker parallel tile decoding & harmonizing pool (true multi-core off-main-thread!)
@@ -240,6 +276,83 @@ class TileWorkerPool {
         bbox,
         resPx,
         paletteId,
+      } satisfies TileWorkerRequest);
+    });
+  }
+
+  runNowcast(
+    currRing: Array<Uint8Array | undefined>,
+    prevRing: Array<Uint8Array | undefined>,
+    resPx: number,
+    scale: number,
+    decay: number,
+    paletteId: PaletteId,
+    signal: AbortSignal,
+  ): Promise<TileWorkerResponse> {
+    if (signal.aborted) {
+      return Promise.reject(new DOMException('Aborted', 'AbortError'));
+    }
+    const id = this.nextId++;
+    const workerIdx = this.rrIdx++ % this.workers.length;
+    const worker = this.workers[workerIdx];
+
+    return new Promise((resolve, reject) => {
+      const onAbort = () => {
+        const entry = this.pending.get(id);
+        if (entry) {
+          this.pending.delete(id);
+          reject(new DOMException('Aborted', 'AbortError'));
+        }
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+
+      this.pending.set(id, {
+        workerIdx,
+        job: {
+          resolve: (r) => {
+            signal.removeEventListener('abort', onAbort);
+            resolve(r);
+          },
+          reject: (e) => {
+            signal.removeEventListener('abort', onAbort);
+            reject(e);
+          },
+        },
+      });
+
+      worker.postMessage({
+        type: 'nowcast',
+        id,
+        currRing,
+        prevRing,
+        resPx,
+        scale,
+        decay,
+        paletteId,
+      } satisfies TileWorkerRequest);
+    });
+  }
+
+  runFlow(
+    ringA: Array<Uint8Array | undefined>,
+    ringB: Array<Uint8Array | undefined>,
+    resPx: number,
+  ): Promise<TileWorkerResponse> {
+    const id = this.nextId++;
+    const workerIdx = this.rrIdx++ % this.workers.length;
+    const worker = this.workers[workerIdx];
+
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, {
+        workerIdx,
+        job: { resolve, reject },
+      });
+      worker.postMessage({
+        type: 'flow',
+        id,
+        ringA,
+        ringB,
+        resPx,
       } satisfies TileWorkerRequest);
     });
   }
@@ -484,20 +597,54 @@ export function registerRadomeTileProtocol(): void {
         return { data: await createEmptyBitmap() };
       }
 
+      const decay = Math.max(0.82, 1 - scale * 0.04);
+      const pool = getWorkerPool();
+
+      if (pool) {
+        const resp = await pool.runNowcast(
+          currRing,
+          prevRing,
+          nowRes,
+          scale,
+          decay,
+          paletteId,
+          abortController.signal,
+        );
+        if (resp.type !== 'done' || resp.empty) {
+          fieldCache.set(fieldKey, { empty: true, resPx: nowRes });
+          notifyFieldListeners();
+          return { data: await createEmptyBitmap() };
+        }
+        if (resp.packedField) {
+          fieldCache.set(fieldKey, {
+            empty: false,
+            resPx: nowRes,
+            packedField: resp.packedField,
+            telemetry: resp.telemetry,
+          });
+          if (resp.telemetry) {
+            telemetryByCoord.set(`${timeIso}/${z}/${x}/${y}`, resp.telemetry);
+          }
+          notifyFieldListeners();
+        }
+        return { data: resp.bitmap };
+      }
+
+      // Main-thread fallback only when Workers/OffscreenCanvas are unavailable
       const currPadded = buildPaddedField(currRing, nowRes, padPx);
       let advected: Uint8Array;
-      const decay = Math.max(0.82, 1 - scale * 0.04);
-
       if (prevRing.some(Boolean)) {
         const prevPadded = buildPaddedField(prevRing, nowRes, padPx);
-        const fKey = `padflow:${mode}/${nowRes}/${prevIso || 'live'}->${baseIso || 'live'}/${z}/${x}/${y}`;
-        const flow = getOrComputePaddedOpticalFlow(fKey, prevPadded, currPadded);
+        const flow = estimatePaddedOpticalFlow(prevPadded, currPadded);
+        flowRgbaCache.set(
+          `padflow:${mode}/${nowRes}/${prevIso || 'live'}->${baseIso || 'live'}/${z}/${x}/${y}`,
+          { rgba: encodeFlowToRgba(flow), dim: flow.dim, hasMotion: flow.hasMotion },
+        );
         advected = advectPaddedNowcastField(currPadded, flow, scale, decay);
       } else {
         advected = currRing[4] ?? new Uint8Array(nowRes * nowRes);
       }
 
-      // Check whether advected center tile actually contains any echoes
       let anyEcho = false;
       for (let i = 0; i < advected.length; i++) {
         if (advected[i] !== 0) {
@@ -731,6 +878,6 @@ export function sampleCompositeAt(
 
 export function clearRadomeTileCache(): void {
   fieldCache.clear();
-  flowCache.clear();
+  flowRgbaCache.clear();
   notifyFieldListeners();
 }
