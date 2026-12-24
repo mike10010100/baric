@@ -3,7 +3,6 @@ import {
   AlertTriangle,
   Check,
   Crosshair,
-  Download,
   Globe2,
   Link2,
   MapPin,
@@ -66,9 +65,7 @@ interface TopBarProps {
   onToggleLiquidFlow: () => void;
   stormBloom: boolean;
   onToggleStormBloom: () => void;
-  canInstallPwa: boolean;
   isStandalonePwa: boolean;
-  onInstallPwa: () => void;
 }
 
 export function TopBar(props: TopBarProps) {
@@ -107,9 +104,7 @@ export function TopBar(props: TopBarProps) {
     onToggleLiquidFlow,
     stormBloom,
     onToggleStormBloom,
-    canInstallPwa,
     isStandalonePwa,
-    onInstallPwa,
   } = props;
 
   const [query, setQuery] = useState('');
@@ -635,23 +630,12 @@ export function TopBar(props: TopBarProps) {
           </div>
         </div>
 
-        {(canInstallPwa || isStandalonePwa) && (
+        {isStandalonePwa && (
           <div className="setting-group pwa-group">
-            {canInstallPwa ? (
-              <button
-                type="button"
-                className="pwa-install-btn"
-                onClick={onInstallPwa}
-              >
-                <Download size={14} aria-hidden="true" />
-                <span>Install Baric App</span>
-              </button>
-            ) : (
-              <span className="pwa-installed-note">
-                <Check size={13} aria-hidden="true" />
-                <span>Running as installed app</span>
-              </span>
-            )}
+            <span className="pwa-installed-note">
+              <Check size={13} aria-hidden="true" />
+              <span>Running as installed app</span>
+            </span>
           </div>
         )}
 
