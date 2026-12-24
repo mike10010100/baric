@@ -10,5 +10,21 @@ export default defineConfig({
   build: {
     target: 'es2022',
     sourcemap: false,
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          groups: [
+            {
+              name: 'maplibre',
+              test: /node_modules\/maplibre-gl/,
+            },
+            {
+              name: 'react-vendor',
+              test: /node_modules\/(react|react-dom|scheduler)/,
+            },
+          ],
+        },
+      },
+    },
   },
 });
