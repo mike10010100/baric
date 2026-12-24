@@ -88,6 +88,11 @@ interface RadarMapProps {
   onFrameReadinessChange: (readyIndices: number[]) => void;
   onPlaybackFrameChange: (index: number) => void;
   onQualityChange: (quality: RadarQualityState) => void;
+  onCameraChange?: (view: {
+    center: [number, number];
+    zoom: number;
+    userInitiated: boolean;
+  }) => void;
 }
 
 const COMP_PREFIX = 'baric-comp-frame-';
@@ -759,9 +764,15 @@ export function RadarMap(props: RadarMapProps) {
       }
     });
 
-    map.on('moveend', () => {
+    map.on('moveend', (ev) => {
       evaluateQuality();
       scheduleGpuSync();
+      const c = map.getCenter();
+      latestRef.current.onCameraChange?.({
+        center: [c.lng, c.lat],
+        zoom: map.getZoom(),
+        userInitiated: Boolean((ev as { originalEvent?: unknown }).originalEvent),
+      });
       if (latestRef.current.windEnabled) {
         if (windTimer) window.clearTimeout(windTimer);
         windTimer = window.setTimeout(refreshWind, 320);

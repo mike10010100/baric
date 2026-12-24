@@ -4,6 +4,7 @@ import {
   Check,
   Crosshair,
   Globe2,
+  Link2,
   MapPin,
   Radio,
   Search,
@@ -32,6 +33,7 @@ import type {
 interface TopBarProps {
   proMode: boolean;
   onTogglePro: () => void;
+  onShareView: () => Promise<boolean>;
   statusLabel: string;
   isLoading: boolean;
   stations: RadarStation[];
@@ -69,6 +71,7 @@ export function TopBar(props: TopBarProps) {
   const {
     proMode,
     onTogglePro,
+    onShareView,
     statusLabel,
     isLoading,
     stations,
@@ -106,10 +109,38 @@ export function TopBar(props: TopBarProps) {
   const [results, setResults] = useState<SearchResult[]>([]);
   const [searchOpen, setSearchOpen] = useState(false);
   const [regionOpen, setRegionOpen] = useState(false);
+  const [shareState, setShareState] = useState<'idle' | 'copied' | 'failed'>('idle');
+  const [shareMessage, setShareMessage] = useState('');
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const searchWrapRef = useRef<HTMLDivElement | null>(null);
   const regionWrapRef = useRef<HTMLDivElement | null>(null);
   const opacityRef = useRef<HTMLInputElement | null>(null);
+  const shareTimerRef = useRef<number | null>(null);
+  const lastShareMsgRef = useRef('');
+
+  useEffect(() => {
+    return () => {
+      if (shareTimerRef.current !== null) window.clearTimeout(shareTimerRef.current);
+    };
+  }, []);
+
+  // Copy-button feedback following modern-web-guidance/copy-button:
+  // never disables the button, uses sibling role="status" bubble shown via opacity,
+  // and appends NBSP on repeat messages so VoiceOver announces repeat clicks.
+  const handleCopyLinkClick = async () => {
+    const ok = await onShareView();
+    if (shareTimerRef.current !== null) window.clearTimeout(shareTimerRef.current);
+    let msg = ok ? 'Link copied' : 'Copy failed';
+    if (msg === lastShareMsgRef.current) msg += '\u00A0';
+    lastShareMsgRef.current = msg;
+    setShareState(ok ? 'copied' : 'failed');
+    setShareMessage(msg);
+    shareTimerRef.current = window.setTimeout(() => {
+      setShareState('idle');
+      setShareMessage('');
+      shareTimerRef.current = null;
+    }, 2000);
+  };
 
   // Sync slider CSS vars per modern-web-guidance/slider
   useEffect(() => {
@@ -407,6 +438,33 @@ export function TopBar(props: TopBarProps) {
           )}
           <span>Pro</span>
         </button>
+
+        {/* Shareable Link Copy Button (per modern-web-guidance/copy-button) */}
+        <span className="share-copy-wrap">
+          <button
+            type="button"
+            className="icon-btn share-btn"
+            data-copied={shareState === 'copied' ? '' : undefined}
+            data-failed={shareState === 'failed' ? '' : undefined}
+            aria-label="Copy shareable link to this radar view"
+            title="Copy shareable link to this view"
+            onClick={handleCopyLinkClick}
+          >
+            {shareState === 'copied' ? (
+              <Check size={15} aria-hidden="true" />
+            ) : shareState === 'failed' ? (
+              <AlertTriangle size={15} aria-hidden="true" />
+            ) : (
+              <Link2 size={15} aria-hidden="true" />
+            )}
+          </button>
+          <span
+            className={`copy-tip ${shareState !== 'idle' ? 'is-visible' : ''} ${shareState === 'failed' ? 'is-failed' : ''}`}
+            role="status"
+          >
+            {shareMessage}
+          </span>
+        </span>
 
         {/* Settings Popover (Native HTML Popover API per modern-web-guidance) */}
         <button
