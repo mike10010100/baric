@@ -15,6 +15,7 @@ export interface UpstreamTileTask {
   decoder: AgencyDecoderKind;
   isSnow?: boolean;
   passthrough?: boolean;
+  clipToCanada?: boolean;
 }
 
 export interface RadarProviderInfo {
@@ -29,21 +30,21 @@ export interface RadarProviderInfo {
 
 export const RADAR_PROVIDERS: RadarProviderInfo[] = [
   {
-    id: 'eccc-na-1km',
-    name: 'North America 1 km Rain & Snow',
-    agency: 'ECCC MSC GeoMet',
-    region: 'Canada + US + N. Mexico',
-    bounds: { west: -170.32, south: 16.93, east: -50.0, north: 67.19 },
-    resolution: '1 km · 6 min',
-    status: 'live',
-  },
-  {
     id: 'noaa-opengeo-conus',
-    name: 'US MRMS QC Reflectivity & Precip Type',
+    name: 'US MRMS QC Reflectivity & Precip Type (2-min)',
     agency: 'NOAA / NWS OpenGeo',
     region: 'CONUS · AK · HI · PR',
     bounds: { west: -179.0, south: 15.0, east: -62.0, north: 72.0 },
-    resolution: '1 km · 2 min',
+    resolution: '1 km · 2 min (HTTP/2)',
+    status: 'live',
+  },
+  {
+    id: 'eccc-na-1km',
+    name: 'Canada 1 km Radar Composite',
+    agency: 'ECCC MSC GeoMet',
+    region: 'Canada (Non-blocking Companion)',
+    bounds: { west: -142.0, south: 41.6, east: -50.0, north: 67.2 },
+    resolution: '1 km · 6 min',
     status: 'live',
   },
   {
@@ -144,6 +145,7 @@ function buildWmsUrl(
 
 const BOUNDS = {
   ecccNA: { west: -170.32, south: 16.93, east: -50.0, north: 67.19 },
+  canadaOnly: { west: -142.0, south: 41.6, east: -50.0, north: 67.19 },
   usConus: { west: -129.0, south: 21.5, east: -64.5, north: 51.5 },
   alaska: { west: -178.0, south: 51.0, east: -128.0, north: 72.0 },
   hawaii: { west: -162.5, south: 17.5, east: -153.5, north: 24.0 },
@@ -154,6 +156,12 @@ const BOUNDS = {
 
 /**
  * Resolves which public agency upstream tile(s) cover a given Web Mercator tile (z, x, y).
+ *
+ * Notice the progressive speed architecture in `unified` mode:
+ * - Primary layer (`unified`) routes US CONUS, Alaska, Hawaii, Caribbean -> ultra-fast HTTP/2
+ *   NOAA OpenGeo (~200-450ms, 60 historical 2-min frames!), plus Europe DWD + FMI.
+ * - Companion layer (`canada-eccc`) runs non-blockingly in parallel for Canada clipped to the
+ *   northern side of the US-Canada border so ECCC GeoMet's slower WMS never stalls US paint or loops.
  */
 export function resolveUpstreamTasks(
   mode: CompositeMode,
@@ -162,63 +170,89 @@ export function resolveUpstreamTasks(
   y: number,
   timeIso: string,
   iemOffset: string,
+  resPx = 512,
 ): UpstreamTileTask[] {
   const geo = tileToGeoBounds(z, x, y);
   const bbox = tileToMercatorBbox(z, x, y);
   const tasks: UpstreamTileTask[] = [];
+  const timeParams: Record<string, string> = timeIso ? { TIME: timeIso } : {};
 
-  if (mode === 'unified' || mode === 'na-eccc') {
-    if (intersects(geo, BOUNDS.ecccNA)) {
-      const rainParams: Record<string, string> = { STYLES: 'Radar-Rain_14colors' };
-      if (timeIso) {
-        rainParams.TIME = timeIso;
-      }
+  if (mode === 'unified' || mode === 'us-noaa') {
+    // Use exact timestamp for CONUS (matched directly to GetCapabilities) and a +/-2 min
+    // ISO interval window for Alaska/Hawaii/PR whose scan seconds differ slightly from CONUS.
+    const regionalTimeParams: Record<string, string> = timeIso
+      ? { TIME: buildIsoWindow(timeIso, 150 * 1000) }
+      : {};
+    if (intersects(geo, BOUNDS.usConus)) {
       tasks.push({
-        id: 'eccc-rain',
-        agency: 'ECCC',
+        id: 'noaa-conus',
+        agency: 'NOAA',
         url: buildWmsUrl(
-          'https://geo.weather.gc.ca/geomet',
-          'RADAR_1KM_RRAI',
+          'https://opengeo.ncep.noaa.gov/geoserver/conus/conus_bref_qcd/ows',
+          'conus_bref_qcd',
           bbox,
-          rainParams,
-          512,
+          timeParams,
+          resPx,
         ),
-        decoder: 'eccc-rain',
+        decoder: 'opengeo-bref',
+      });
+    }
+    if (intersects(geo, BOUNDS.alaska)) {
+      tasks.push({
+        id: 'noaa-ak',
+        agency: 'NOAA',
+        url: buildWmsUrl(
+          'https://opengeo.ncep.noaa.gov/geoserver/alaska/alaska_bref_qcd/ows',
+          'alaska_bref_qcd',
+          bbox,
+          regionalTimeParams,
+          resPx,
+        ),
+        decoder: 'opengeo-bref',
+      });
+    }
+    if (intersects(geo, BOUNDS.hawaii)) {
+      tasks.push({
+        id: 'noaa-hi',
+        agency: 'NOAA',
+        url: buildWmsUrl(
+          'https://opengeo.ncep.noaa.gov/geoserver/hawaii/hawaii_bref_qcd/ows',
+          'hawaii_bref_qcd',
+          bbox,
+          regionalTimeParams,
+          resPx,
+        ),
+        decoder: 'opengeo-bref',
+      });
+    }
+    if (intersects(geo, BOUNDS.carib)) {
+      tasks.push({
+        id: 'noaa-pr',
+        agency: 'NOAA',
+        url: buildWmsUrl(
+          'https://opengeo.ncep.noaa.gov/geoserver/carib/carib_bref_qcd/ows',
+          'carib_bref_qcd',
+          bbox,
+          regionalTimeParams,
+          resPx,
+        ),
+        decoder: 'opengeo-bref',
       });
     }
 
     if (mode === 'unified') {
-      // Supplement Hawaii & Caribbean via NOAA OpenGeo (outside ECCC coverage)
-      if (intersects(geo, BOUNDS.hawaii)) {
-        tasks.push({
-          id: 'noaa-hi',
-          agency: 'NOAA',
-          url: buildWmsUrl(
-            'https://opengeo.ncep.noaa.gov/geoserver/hawaii/hawaii_bref_qcd/ows',
-            'hawaii_bref_qcd',
-            bbox,
-          ),
-          decoder: 'nws-bref',
-        });
-      }
-      if (intersects(geo, BOUNDS.carib)) {
-        tasks.push({
-          id: 'noaa-pr',
-          agency: 'NOAA',
-          url: buildWmsUrl(
-            'https://opengeo.ncep.noaa.gov/geoserver/carib/carib_bref_qcd/ows',
-            'carib_bref_qcd',
-            bbox,
-          ),
-          decoder: 'nws-bref',
-        });
-      }
       // Global Beta: Europe DWD Germany + FMI Finland
       if (intersects(geo, BOUNDS.dwd)) {
         tasks.push({
           id: 'dwd-wn',
           agency: 'DWD',
-          url: buildWmsUrl('https://maps.dwd.de/geoserver/dwd/wms', 'dwd:WN-Produkt', bbox),
+          url: buildWmsUrl(
+            'https://maps.dwd.de/geoserver/dwd/wms',
+            'dwd:WN-Produkt',
+            bbox,
+            {},
+            resPx,
+          ),
           decoder: 'europe',
         });
       }
@@ -230,6 +264,8 @@ export function resolveUpstreamTasks(
             'https://openwms.fmi.fi/geoserver/Radar/wms',
             'Radar:suomi_rr_eureffin',
             bbox,
+            {},
+            resPx,
           ),
           decoder: 'europe',
         });
@@ -238,59 +274,57 @@ export function resolveUpstreamTasks(
     return tasks;
   }
 
-  if (mode === 'us-noaa') {
-    if (intersects(geo, BOUNDS.usConus)) {
+  // Non-blocking Canada companion layer (clipped cleanly to Canada's side of the border)
+  if (mode === 'canada-eccc') {
+    if (intersects(geo, BOUNDS.canadaOnly)) {
+      const rainParams: Record<string, string> = { STYLES: 'Radar-Rain_14colors' };
+      if (timeIso) {
+        // Snap ECCC TIME to 6-minute multiples so GeoMet always finds a valid scan
+        rainParams.TIME = snapIsoToStepMinutes(timeIso, 6);
+      }
       tasks.push({
-        id: 'noaa-conus',
-        agency: 'NOAA',
+        id: 'eccc-canada',
+        agency: 'ECCC',
         url: buildWmsUrl(
-          'https://opengeo.ncep.noaa.gov/geoserver/conus/conus_bref_qcd/ows',
-          'conus_bref_qcd',
+          'https://geo.weather.gc.ca/geomet',
+          'RADAR_1KM_RRAI',
           bbox,
+          rainParams,
+          Math.min(resPx, 384),
         ),
-        decoder: 'nws-bref',
+        decoder: 'eccc-rain',
+        clipToCanada: true,
       });
     }
-    if (intersects(geo, BOUNDS.alaska)) {
+    return tasks;
+  }
+
+  if (mode === 'na-eccc') {
+    if (intersects(geo, BOUNDS.ecccNA)) {
+      const rainParams: Record<string, string> = { STYLES: 'Radar-Rain_14colors' };
+      if (timeIso) {
+        rainParams.TIME = snapIsoToStepMinutes(timeIso, 6);
+      }
       tasks.push({
-        id: 'noaa-ak',
-        agency: 'NOAA',
+        id: 'eccc-rain',
+        agency: 'ECCC',
         url: buildWmsUrl(
-          'https://opengeo.ncep.noaa.gov/geoserver/alaska/alaska_bref_qcd/ows',
-          'alaska_bref_qcd',
+          'https://geo.weather.gc.ca/geomet',
+          'RADAR_1KM_RRAI',
           bbox,
+          rainParams,
+          Math.min(resPx, 384),
         ),
-        decoder: 'nws-bref',
-      });
-    }
-    if (intersects(geo, BOUNDS.hawaii)) {
-      tasks.push({
-        id: 'noaa-hi',
-        agency: 'NOAA',
-        url: buildWmsUrl(
-          'https://opengeo.ncep.noaa.gov/geoserver/hawaii/hawaii_bref_qcd/ows',
-          'hawaii_bref_qcd',
-          bbox,
-        ),
-        decoder: 'nws-bref',
-      });
-    }
-    if (intersects(geo, BOUNDS.carib)) {
-      tasks.push({
-        id: 'noaa-pr',
-        agency: 'NOAA',
-        url: buildWmsUrl(
-          'https://opengeo.ncep.noaa.gov/geoserver/carib/carib_bref_qcd/ows',
-          'carib_bref_qcd',
-          bbox,
-        ),
-        decoder: 'nws-bref',
+        decoder: 'eccc-rain',
       });
     }
     return tasks;
   }
 
   if (mode === 'us-ptype') {
+    const ptypeTimeParams: Record<string, string> = timeIso
+      ? { TIME: buildIsoWindow(timeIso, 150 * 1000) }
+      : {};
     if (intersects(geo, BOUNDS.usConus)) {
       tasks.push({
         id: 'noaa-ptype',
@@ -299,8 +333,10 @@ export function resolveUpstreamTasks(
           'https://opengeo.ncep.noaa.gov/geoserver/conus/conus_pcpn_typ/ows',
           'conus_pcpn_typ',
           bbox,
+          ptypeTimeParams,
+          resPx,
         ),
-        decoder: 'nws-bref',
+        decoder: 'opengeo-bref',
         passthrough: true,
       });
     }
@@ -312,8 +348,10 @@ export function resolveUpstreamTasks(
           'https://opengeo.ncep.noaa.gov/geoserver/alaska/alaska_pcpn_typ/ows',
           'alaska_pcpn_typ',
           bbox,
+          ptypeTimeParams,
+          resPx,
         ),
-        decoder: 'nws-bref',
+        decoder: 'opengeo-bref',
         passthrough: true,
       });
     }
@@ -338,7 +376,13 @@ export function resolveUpstreamTasks(
       tasks.push({
         id: 'dwd-wn',
         agency: 'DWD',
-        url: buildWmsUrl('https://maps.dwd.de/geoserver/dwd/wms', 'dwd:WN-Produkt', bbox),
+        url: buildWmsUrl(
+          'https://maps.dwd.de/geoserver/dwd/wms',
+          'dwd:WN-Produkt',
+          bbox,
+          {},
+          resPx,
+        ),
         decoder: 'europe',
       });
     }
@@ -350,6 +394,8 @@ export function resolveUpstreamTasks(
           'https://openwms.fmi.fi/geoserver/Radar/wms',
           'Radar:suomi_rr_eureffin',
           bbox,
+          {},
+          resPx,
         ),
         decoder: 'europe',
       });
@@ -360,13 +406,29 @@ export function resolveUpstreamTasks(
   return tasks;
 }
 
+function buildIsoWindow(iso: string, halfWindowMs: number): string {
+  const ms = Date.parse(iso);
+  if (Number.isNaN(ms)) return iso;
+  const start = new Date(ms - halfWindowMs).toISOString().replace(/\.\d{3}Z$/, 'Z');
+  const end = new Date(ms + halfWindowMs).toISOString().replace(/\.\d{3}Z$/, 'Z');
+  return `${start}/${end}`;
+}
+
+function snapIsoToStepMinutes(iso: string, stepMins: number): string {
+  const ms = Date.parse(iso);
+  if (Number.isNaN(ms)) return iso;
+  const stepMs = stepMins * 60 * 1000;
+  const snapped = Math.floor(ms / stepMs) * stepMs;
+  return new Date(snapped).toISOString().replace(/\.\d{3}Z$/, 'Z');
+}
+
 /**
  * Synchronously builds optimistic 6-minute North America timeline frames so the live
- * radar layer starts fetching at t=0ms with zero GetCapabilities blocking waterfall.
+ * radar layer starts fetching at t=0ms with zero blocking waterfall.
  */
-export function buildInitialTimeline(frameCount = 11): TimelineFrame[] {
+export function buildInitialTimeline(frameCount = 10): TimelineFrame[] {
   const stepMs = 6 * 60 * 1000;
-  const now = Date.now() - 6 * 60 * 1000;
+  const now = Date.now() - 4 * 60 * 1000;
   const latestMs = Math.floor(now / stepMs) * stepMs;
   return buildFramesFromLatest(latestMs, stepMs, frameCount);
 }
@@ -380,15 +442,13 @@ function buildFramesFromLatest(
   for (let i = frameCount - 1; i >= 0; i--) {
     const ts = latestMs - i * stepMs;
     const isLive = i === 0;
-    // Omit TIME= on the live frame (stored as '' for URL) so ECCC serves its exact latest
-    // live scan immediately without waiting on GetCapabilities.
     const iso = new Date(ts).toISOString().replace(/\.\d{3}Z$/, 'Z');
     const minsAgo = i * 5;
     const iemOffset = isLive ? '' : `-m${String(Math.min(50, minsAgo)).padStart(2, '0')}m`;
     frames.push({
       id: isLive ? 'live' : iso,
       timestampMs: ts,
-      isoTime: isLive ? '' : iso,
+      isoTime: isLive ? '' : buildIsoWindow(iso, 150 * 1000),
       iemOffset,
       label: formatFrameTime(ts),
       isLive,
@@ -398,18 +458,16 @@ function buildFramesFromLatest(
 }
 
 /**
- * Fetches exact 6-minute North American radar timestamps from ECCC GeoMet GetCapabilities
- * in the background to refine historical frame timestamps and exact live scan timestamp.
+ * Queries NOAA OpenGeo GetCapabilities (~145ms over HTTP/2!) and picks exact real
+ * 2-minute scan timestamps spaced ~6 minutes apart so every historical frame matches
+ * an actual radar volume with 100% hit rate.
  */
-export async function fetchRadarTimeline(frameCount = 11): Promise<TimelineFrame[]> {
-  let latestMs: number | null = null;
-  let stepMs = 6 * 60 * 1000;
-
+export async function fetchRadarTimeline(frameCount = 10): Promise<TimelineFrame[]> {
   try {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 5000);
+    const timer = setTimeout(() => controller.abort(), 4000);
     const res = await fetch(
-      'https://geo.weather.gc.ca/geomet?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetCapabilities&LAYER=RADAR_1KM_RRAI',
+      'https://opengeo.ncep.noaa.gov/geoserver/conus/conus_bref_qcd/ows?service=WMS&version=1.3.0&request=GetCapabilities',
       { signal: controller.signal },
     );
     clearTimeout(timer);
@@ -419,16 +477,34 @@ export async function fetchRadarTimeline(frameCount = 11): Promise<TimelineFrame
         /<Dimension[^>]*name="time"[^>]*>([^<]+)<\/Dimension>/i,
       );
       if (match?.[1]) {
-        const parts = match[1].trim().split('/');
-        if (parts.length >= 2) {
-          const endParsed = Date.parse(parts[1]);
-          if (!Number.isNaN(endParsed)) {
-            latestMs = endParsed;
+        const list = match[1]
+          .split(',')
+          .map((s) => s.trim())
+          .filter((s) => s.length > 0 && !Number.isNaN(Date.parse(s)));
+
+        if (list.length >= 2) {
+          // Pick exact timestamps every 3 scans (~6 min steps) ending at the latest scan
+          const step = Math.max(1, Math.min(3, Math.floor((list.length - 1) / (frameCount - 1))));
+          const frames: TimelineFrame[] = [];
+          for (let i = frameCount - 1; i >= 0; i--) {
+            const idx = Math.max(0, list.length - 1 - i * step);
+            const exactIso = list[idx];
+            const ts = Date.parse(exactIso);
+            const isLive = i === 0;
+            const minsAgo = i * 5;
+            const iemOffset = isLive
+              ? ''
+              : `-m${String(Math.min(50, minsAgo)).padStart(2, '0')}m`;
+            frames.push({
+              id: isLive ? 'live' : exactIso,
+              timestampMs: ts,
+              isoTime: isLive ? '' : exactIso,
+              iemOffset,
+              label: formatFrameTime(ts),
+              isLive,
+            });
           }
-        }
-        if (parts[2]) {
-          const mins = parts[2].match(/PT(\d+)M/i);
-          if (mins?.[1]) stepMs = parseInt(mins[1], 10) * 60 * 1000;
+          return frames;
         }
       }
     }
@@ -436,12 +512,7 @@ export async function fetchRadarTimeline(frameCount = 11): Promise<TimelineFrame
     // Graceful fallback below
   }
 
-  if (latestMs === null) {
-    const now = Date.now() - 6 * 60 * 1000;
-    latestMs = Math.floor(now / stepMs) * stepMs;
-  }
-
-  return buildFramesFromLatest(latestMs, stepMs, frameCount);
+  return buildInitialTimeline(frameCount);
 }
 
 export function formatFrameTime(ts: number): string {

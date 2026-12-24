@@ -39,6 +39,26 @@ import type {
 } from './types/radar';
 
 const SCHEME_KEY = 'radome:color-scheme';
+const LOCATION_KEY = 'radome:user-location';
+
+function readSavedLocation(): { lat: number; lon: number } | null {
+  try {
+    const raw = localStorage.getItem(LOCATION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { lat?: number; lon?: number };
+    if (
+      typeof parsed.lat === 'number' &&
+      typeof parsed.lon === 'number' &&
+      Math.abs(parsed.lat) <= 85 &&
+      Math.abs(parsed.lon) <= 180
+    ) {
+      return { lat: parsed.lat, lon: parsed.lon };
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return null;
+}
 
 function readInitialColorScheme(): ColorSchemePreference {
   try {
@@ -73,10 +93,20 @@ export function App() {
   const [activeRegionId, setActiveRegionId] = useState('north-america');
   const [cameraCommand, setCameraCommand] = useState<CameraCommand | null>(null);
 
+  // Browser-based location identification (restores last known position immediately & refreshes live)
+  const [initialSavedLoc] = useState<{ lat: number; lon: number } | null>(readSavedLocation);
+  const [userLocation, setUserLocation] = useState<{ lat: number; lon: number } | null>(
+    initialSavedLoc,
+  );
+  const [locating, setLocating] = useState(false);
+  const userInteractedCameraRef = useRef(false);
+
   // Timeline animation — initialized synchronously so live radar fetches at t=0ms!
-  const [frames, setFrames] = useState<TimelineFrame[]>(() => buildInitialTimeline(11));
-  const [activeFrameIndex, setActiveFrameIndex] = useState(10);
+  const [frames, setFrames] = useState<TimelineFrame[]>(() => buildInitialTimeline(10));
+  const [activeFrameIndex, setActiveFrameIndex] = useState(9);
   const [isPlaying, setIsPlaying] = useState(false);
+  const [loopPrimed, setLoopPrimed] = useState(false);
+  const [readyFrames, setReadyFrames] = useState<number[]>([]);
   const [speed, setSpeed] = useState<number>(1);
   const [timelineLoading, setTimelineLoading] = useState(false);
 
@@ -170,7 +200,7 @@ export function App() {
       clearRadomeTileCache();
     }
     try {
-      const nextFrames = await fetchRadarTimeline(11);
+      const nextFrames = await fetchRadarTimeline(10);
       setFrames(nextFrames);
       setActiveFrameIndex((prev) =>
         clearCache ? nextFrames.length - 1 : Math.min(prev, nextFrames.length - 1),
@@ -198,23 +228,46 @@ export function App() {
       })
       .catch(() => {});
 
-    // Defer ECCC GetCapabilities XML by 2.6s so it doesn't compete on geo.weather.gc.ca's
-    // HTTP/1.1 6-connection pool while initial live radar tiles are streaming in!
-    const initSyncTimer = window.setTimeout(() => {
-      if (pageVisibleRef.current) {
-        fetchRadarTimeline(11)
-          .then((nextFrames) => {
-            setFrames(nextFrames);
-          })
-          .catch(() => {});
-      }
-    }, 2600);
+    // Sync exact NOAA OpenGeo timestamps (~145ms over HTTP/2!)
+    fetchRadarTimeline(10)
+      .then((nextFrames) => {
+        setFrames(nextFrames);
+      })
+      .catch(() => {});
+
+    // Automatic browser-based location identification on startup
+    if (navigator.geolocation) {
+      setLocating(true);
+      navigator.geolocation.getCurrentPosition(
+        (pos) => {
+          setLocating(false);
+          const loc = { lat: pos.coords.latitude, lon: pos.coords.longitude };
+          setUserLocation(loc);
+          try {
+            localStorage.setItem(LOCATION_KEY, JSON.stringify(loc));
+          } catch {
+            // Ignore storage errors
+          }
+          // Fly smoothly to user's metro area if they haven't already navigated elsewhere
+          if (!userInteractedCameraRef.current) {
+            setCameraCommand({
+              center: [loc.lon, loc.lat],
+              zoom: 6.4,
+              nonce: Date.now(),
+            });
+          }
+        },
+        () => {
+          setLocating(false);
+        },
+        { enableHighAccuracy: false, maximumAge: 300000, timeout: 8000 },
+      );
+    }
 
     const interval = setInterval(() => {
       if (pageVisibleRef.current) refreshLiveFeeds(false);
     }, 5 * 60 * 1000);
     return () => {
-      clearTimeout(initSyncTimer);
       clearInterval(interval);
     };
   }, [refreshLiveFeeds]);
@@ -281,13 +334,25 @@ export function App() {
     workerRef.current.postMessage(req);
   }, []);
 
-  // Playback timer
+  const readySetRef = useRef<Set<number>>(new Set());
+  readySetRef.current = new Set(readyFrames);
+
+  // Buffered playback timer — NEVER steps onto a blank unloaded frame!
   useEffect(() => {
     if (!isPlaying || frames.length <= 1) return;
-    const baseMs = 620 / speed;
+    setLoopPrimed(true);
+    const baseMs = 520 / speed;
     const id = window.setInterval(() => {
       if (!pageVisibleRef.current) return;
-      setActiveFrameIndex((prev) => (prev >= frames.length - 1 ? 0 : prev + 1));
+      setActiveFrameIndex((prev) => {
+        const ready = readySetRef.current;
+        // Wait until at least 3 frames are ready before looping so playback is smooth & non-blank
+        if (ready.size < Math.min(3, frames.length)) return prev;
+        const candidate = prev >= frames.length - 1 ? 0 : prev + 1;
+        if (ready.has(candidate)) return candidate;
+        // If candidate is still buffering, hold current frame until it finishes
+        return prev;
+      });
     }, baseMs);
     return () => clearInterval(id);
   }, [isPlaying, frames.length, speed]);
@@ -300,14 +365,17 @@ export function App() {
 
       if (e.code === 'Space') {
         e.preventDefault();
+        setLoopPrimed(true);
         setIsPlaying((p) => !p);
       } else if (e.key === 'ArrowLeft') {
         e.preventDefault();
         setIsPlaying(false);
+        setLoopPrimed(true);
         setActiveFrameIndex((idx) => (idx <= 0 ? Math.max(0, frames.length - 1) : idx - 1));
       } else if (e.key === 'ArrowRight') {
         e.preventDefault();
         setIsPlaying(false);
+        setLoopPrimed(true);
         setActiveFrameIndex((idx) => (idx >= frames.length - 1 ? 0 : idx + 1));
       } else if (e.key.toLowerCase() === 'p' && !e.metaKey && !e.ctrlKey) {
         setProMode((v) => !v);
@@ -376,6 +444,7 @@ export function App() {
   );
 
   const handleSelectRegion = useCallback((region: RegionPreset) => {
+    userInteractedCameraRef.current = true;
     setActiveRegionId(region.id);
     if (region.suggestedComposite) {
       setCompositeMode(region.suggestedComposite);
@@ -389,6 +458,7 @@ export function App() {
 
   const handleSelectSearchResult = useCallback(
     (result: SearchResult) => {
+      userInteractedCameraRef.current = true;
       if (result.kind === 'station' && result.station) {
         handleSelectStation(result.station);
         return;
@@ -408,23 +478,40 @@ export function App() {
   );
 
   const handleLocateMe = useCallback(() => {
+    userInteractedCameraRef.current = true;
+    if (userLocation) {
+      setCameraCommand({
+        center: [userLocation.lon, userLocation.lat],
+        zoom: 7.4,
+        nonce: Date.now(),
+      });
+      inspectPoint(userLocation.lat, userLocation.lon);
+    }
     if (!navigator.geolocation) return;
+    setLocating(true);
     navigator.geolocation.getCurrentPosition(
       (pos) => {
-        const { latitude, longitude } = pos.coords;
+        setLocating(false);
+        const loc = { lat: pos.coords.latitude, lon: pos.coords.longitude };
+        setUserLocation(loc);
+        try {
+          localStorage.setItem(LOCATION_KEY, JSON.stringify(loc));
+        } catch {
+          // Ignore storage errors
+        }
         setCameraCommand({
-          center: [longitude, latitude],
-          zoom: 7.6,
+          center: [loc.lon, loc.lat],
+          zoom: 7.4,
           nonce: Date.now(),
         });
-        inspectPoint(latitude, longitude);
+        inspectPoint(loc.lat, loc.lon);
       },
       () => {
-        // Permission denied or unavailable
+        setLocating(false);
       },
-      { enableHighAccuracy: false, timeout: 6000 },
+      { enableHighAccuracy: false, maximumAge: 60000, timeout: 8000 },
     );
-  }, [inspectPoint]);
+  }, [inspectPoint, userLocation]);
 
   const pointAlerts = useMemo(() => {
     if (!selectedPin || alertsList.length === 0) return [];
@@ -444,6 +531,7 @@ export function App() {
     }
     const labels: Record<CompositeMode, string> = {
       unified: 'N. America + EU · 1 km Live',
+      'canada-eccc': 'Canada · ECCC 1 km',
       'na-eccc': 'ECCC N. America · 1 km',
       'us-noaa': 'NOAA OpenGeo · US QC',
       'us-ptype': 'NOAA · Precip Type',
@@ -466,6 +554,10 @@ export function App() {
     <main className="radome-shell">
       <RadarMap
         theme={resolvedTheme}
+        initialCenter={
+          initialSavedLoc ? [initialSavedLoc.lon, initialSavedLoc.lat] : [-96.5, 42.5]
+        }
+        initialZoom={initialSavedLoc ? 6.2 : 3.7}
         compositeMode={compositeMode}
         palette={palette}
         radarOpacity={radarOpacity}
@@ -473,6 +565,7 @@ export function App() {
         frames={frames}
         activeFrameIndex={activeFrameIndex}
         isPlaying={isPlaying}
+        loopPrimed={loopPrimed}
         proMode={proMode}
         overlays={overlays}
         stations={stations}
@@ -486,11 +579,13 @@ export function App() {
         spcGeoJson={spcGeoJson}
         lsrGeoJson={lsrGeoJson}
         selectedPin={selectedPin}
+        userLocation={userLocation}
         cameraCommand={cameraCommand}
         onMapClick={(lat, lon) => inspectPoint(lat, lon)}
         onSelectStation={handleSelectStation}
         onSelectAlert={setActiveAlert}
         onTelemetryChange={setTelemetry}
+        onFrameReadinessChange={setReadyFrames}
       />
 
       <TopBar
@@ -503,6 +598,8 @@ export function App() {
         onSelectRegion={handleSelectRegion}
         onSelectSearchResult={handleSelectSearchResult}
         onLocateMe={handleLocateMe}
+        hasUserLocation={Boolean(userLocation)}
+        locating={locating}
         alertsCount={alertsList.length}
         alertsEnabled={overlays.nwsAlerts}
         onToggleAlerts={() =>
@@ -575,10 +672,15 @@ export function App() {
         frames={frames}
         activeIndex={activeFrameIndex}
         isPlaying={isPlaying}
+        readyCount={readyFrames.length}
         speed={speed}
-        onTogglePlay={() => setIsPlaying((p) => !p)}
+        onTogglePlay={() => {
+          setLoopPrimed(true);
+          setIsPlaying((p) => !p);
+        }}
         onChangeIndex={(idx) => {
           setIsPlaying(false);
+          setLoopPrimed(true);
           setActiveFrameIndex(idx);
         }}
         onCycleSpeed={() =>

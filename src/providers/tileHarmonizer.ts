@@ -5,10 +5,69 @@ import {
   getAgencyDecoderLut,
 } from '../data/palettes';
 import type { CompositeMode, PaletteId } from '../types/radar';
-import { resolveUpstreamTasks } from './registry';
+import { resolveUpstreamTasks, tileToMercatorBbox } from './registry';
 
-const TILE_SIZE = 512;
 const SAMPLE_GRID = 32; // Downsampled 32x32 telemetry grid per cached tile
+const ORIGIN_SHIFT = 20037508.342789244;
+
+/**
+ * Simplified Canada clip polygon (lon, lat) along the US-Canada border so the
+ * non-blocking ECCC Canada companion layer paints cleanly over Canada without
+ * double-darkening US states already rendered by fast HTTP/2 NOAA OpenGeo.
+ */
+const CANADA_CLIP_POLYGON: Array<[number, number]> = [
+  [-141.0, 70.0],
+  [-141.0, 60.0],
+  [-130.0, 54.6],
+  [-123.3, 48.35],
+  [-122.75, 49.0],
+  [-95.15, 49.0],
+  [-89.5, 48.0],
+  [-84.8, 46.5],
+  [-82.4, 43.0],
+  [-83.05, 41.9],
+  [-79.05, 42.85],
+  [-76.2, 44.2],
+  [-74.7, 45.0],
+  [-71.5, 45.0],
+  [-69.2, 47.4],
+  [-67.8, 47.1],
+  [-67.0, 44.9],
+  [-65.0, 43.0],
+  [-50.0, 43.0],
+  [-50.0, 70.0],
+];
+
+function lonLatToMercator(lon: number, lat: number): [number, number] {
+  const x = (lon * ORIGIN_SHIFT) / 180;
+  const rad = (Math.max(-85, Math.min(85, lat)) * Math.PI) / 180;
+  const y = (Math.log(Math.tan(Math.PI / 4 + rad / 2)) * ORIGIN_SHIFT) / Math.PI;
+  return [x, y];
+}
+
+const CANADA_CLIP_MERCATOR: Array<[number, number]> = CANADA_CLIP_POLYGON.map(
+  ([lon, lat]) => lonLatToMercator(lon, lat),
+);
+
+function applyCanadaClip(
+  ctx: OffscreenCanvasRenderingContext2D | CanvasRenderingContext2D,
+  bbox: [number, number, number, number],
+  size: number,
+): void {
+  const [minX, minY, maxX, maxY] = bbox;
+  const spanX = maxX - minX || 1;
+  const spanY = maxY - minY || 1;
+  ctx.beginPath();
+  for (let i = 0; i < CANADA_CLIP_MERCATOR.length; i++) {
+    const [mx, my] = CANADA_CLIP_MERCATOR[i];
+    const px = ((mx - minX) / spanX) * size;
+    const py = ((maxY - my) / spanY) * size;
+    if (i === 0) ctx.moveTo(px, py);
+    else ctx.lineTo(px, py);
+  }
+  ctx.closePath();
+  ctx.clip();
+}
 
 // Lazily generated 100% valid 1x1 transparent PNG via browser encoder (zero CRC/decode issues)
 let emptyPngPromise: Promise<ArrayBuffer> | null = null;
@@ -38,7 +97,6 @@ function getEmptyPngBuffer(): Promise<ArrayBuffer> {
 
 interface CachedTile {
   png: ArrayBuffer;
-  /** 32x32 encoded intensity byte: bits 0..6 = intensity 0..127, bit 7 = snow flag */
   telemetry: Uint8Array | null;
 }
 
@@ -73,10 +131,9 @@ class LruCache<K, V> {
   }
 }
 
-const tileCache = new LruCache<string, CachedTile>(550);
-const telemetryByCoord = new LruCache<string, Uint8Array>(320);
+const tileCache = new LruCache<string, CachedTile>(700);
+const telemetryByCoord = new LruCache<string, Uint8Array>(360);
 
-// Precompute LUTs per palette
 const rainLutCache = new Map<PaletteId, Uint8Array>();
 const snowLutCache = new Map<PaletteId, Uint8Array>();
 
@@ -93,18 +150,18 @@ function getLuts(paletteId: PaletteId): { rainLut: Uint8Array; snowLut: Uint8Arr
   return { rainLut, snowLut };
 }
 
-function createWorkCanvas(): {
+function createWorkCanvas(size: number): {
   canvas: OffscreenCanvas | HTMLCanvasElement;
   ctx: OffscreenCanvasRenderingContext2D | CanvasRenderingContext2D;
 } {
   if (typeof OffscreenCanvas !== 'undefined') {
-    const canvas = new OffscreenCanvas(TILE_SIZE, TILE_SIZE);
+    const canvas = new OffscreenCanvas(size, size);
     const ctx = canvas.getContext('2d', { willReadFrequently: true });
     if (ctx) return { canvas, ctx };
   }
   const canvas = document.createElement('canvas');
-  canvas.width = TILE_SIZE;
-  canvas.height = TILE_SIZE;
+  canvas.width = size;
+  canvas.height = size;
   const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
   return { canvas, ctx };
 }
@@ -126,6 +183,9 @@ async function encodeCanvasPng(
 
 async function fetchImagePixels(
   url: string,
+  size: number,
+  clipToCanada: boolean,
+  bbox: [number, number, number, number],
   signal: AbortSignal,
 ): Promise<Uint8ClampedArray | null> {
   try {
@@ -134,10 +194,17 @@ async function fetchImagePixels(
     const blob = await res.blob();
     if (blob.size < 80) return null;
     const bitmap = await createImageBitmap(blob);
-    const { ctx } = createWorkCanvas();
-    ctx.drawImage(bitmap, 0, 0, TILE_SIZE, TILE_SIZE);
+    const { ctx } = createWorkCanvas(size);
+    if (clipToCanada) {
+      ctx.save();
+      applyCanadaClip(ctx, bbox, size);
+      ctx.drawImage(bitmap, 0, 0, size, size);
+      ctx.restore();
+    } else {
+      ctx.drawImage(bitmap, 0, 0, size, size);
+    }
     bitmap.close();
-    return ctx.getImageData(0, 0, TILE_SIZE, TILE_SIZE).data;
+    return ctx.getImageData(0, 0, size, size).data;
   } catch {
     return null;
   }
@@ -146,10 +213,9 @@ async function fetchImagePixels(
 let protocolRegistered = false;
 
 /**
- * Registers the `radome-tile://` custom MapLibre protocol that fetches one or more
- * public weather agency tiles in-browser, normalizes their RGB color tables into
- * physical precipitation intensity + rain/snow flags, composites overlapping feeds,
- * and re-renders every pixel into Radome's unified perceptual palette.
+ * Registers the `radome-tile://` custom MapLibre protocol supporting progressive resolution
+ * (`res=256` fast preview/loop tiles & `res=512` crisp static tiles), Canada border clipping,
+ * O(1) 3D-LUT color harmonization, and LRU tile caching.
  */
 export function registerRadomeTileProtocol(): void {
   if (protocolRegistered) return;
@@ -162,22 +228,23 @@ export function registerRadomeTileProtocol(): void {
       return { data: cached.png.slice(0) };
     }
 
-    // Parse: radome-tile://{mode}/{palette}/{timeEnc}/{iemOffsetEnc}/{z}/{x}/{y}
+    // Parse: radome-tile://{mode}/{palette}/{res}/{timeEnc}/{iemOffsetEnc}/{z}/{x}/{y}
     const stripped = url.replace(/^radome-tile:\/\//, '');
     const parts = stripped.split('/');
-    if (parts.length < 7) {
+    if (parts.length < 8) {
       return { data: (await getEmptyPngBuffer()).slice(0) };
     }
 
     const mode = parts[0] as CompositeMode;
     const paletteId = (parts[1] as PaletteId) || 'atmospheric';
-    const timeIso = decodeURIComponent(parts[2] === 'live' ? '' : parts[2]);
-    const iemOffset = decodeURIComponent(parts[3] === 'now' ? '' : parts[3]);
-    const z = parseInt(parts[4], 10);
-    const x = parseInt(parts[5], 10);
-    const y = parseInt(parts[6], 10);
+    const resPx = Math.min(512, Math.max(128, parseInt(parts[2], 10) || 512));
+    const timeIso = decodeURIComponent(parts[3] === 'live' ? '' : parts[3]);
+    const iemOffset = decodeURIComponent(parts[4] === 'now' ? '' : parts[4]);
+    const z = parseInt(parts[5], 10);
+    const x = parseInt(parts[6], 10);
+    const y = parseInt(parts[7], 10);
 
-    const tasks = resolveUpstreamTasks(mode, z, x, y, timeIso, iemOffset);
+    const tasks = resolveUpstreamTasks(mode, z, x, y, timeIso, iemOffset, resPx);
     if (tasks.length === 0) {
       const emptyCopy = (await getEmptyPngBuffer()).slice(0);
       tileCache.set(url, { png: emptyCopy, telemetry: null });
@@ -200,15 +267,18 @@ export function registerRadomeTileProtocol(): void {
       }
     }
 
+    const bbox = tileToMercatorBbox(z, x, y);
     const pixelBuffers = await Promise.all(
-      tasks.map((t) => fetchImagePixels(t.url, abortController.signal)),
+      tasks.map((t) =>
+        fetchImagePixels(t.url, resPx, Boolean(t.clipToCanada), bbox, abortController.signal),
+      ),
     );
 
     if (abortController.signal.aborted) {
       throw new DOMException('Aborted', 'AbortError');
     }
 
-    const pixelCount = TILE_SIZE * TILE_SIZE;
+    const pixelCount = resPx * resPx;
     const rainIntensity = new Float32Array(pixelCount);
     const snowIntensity = new Float32Array(pixelCount);
     let anyData = false;
@@ -244,8 +314,8 @@ export function registerRadomeTileProtocol(): void {
     }
 
     const { rainLut, snowLut } = getLuts(paletteId);
-    const { canvas, ctx } = createWorkCanvas();
-    const out = ctx.createImageData(TILE_SIZE, TILE_SIZE);
+    const { canvas, ctx } = createWorkCanvas(resPx);
+    const out = ctx.createImageData(resPx, resPx);
     const outData = out.data;
 
     for (let p = 0; p < pixelCount; p++) {
@@ -272,14 +342,13 @@ export function registerRadomeTileProtocol(): void {
     ctx.putImageData(out, 0, 0);
     const png = await encodeCanvasPng(canvas);
 
-    // Build compact 32x32 telemetry lookup for live cursor hover in composite mode
     const telemetry = new Uint8Array(SAMPLE_GRID * SAMPLE_GRID);
-    const step = TILE_SIZE / SAMPLE_GRID;
+    const step = resPx / SAMPLE_GRID;
     for (let gy = 0; gy < SAMPLE_GRID; gy++) {
       for (let gx = 0; gx < SAMPLE_GRID; gx++) {
-        const px = Math.min(TILE_SIZE - 1, Math.floor(gx * step + step / 2));
-        const py = Math.min(TILE_SIZE - 1, Math.floor(gy * step + step / 2));
-        const idx = py * TILE_SIZE + px;
+        const px = Math.min(resPx - 1, Math.floor(gx * step + step / 2));
+        const py = Math.min(resPx - 1, Math.floor(gy * step + step / 2));
+        const idx = py * resPx + px;
         const rVal = rainIntensity[idx];
         const sVal = snowIntensity[idx];
         if (sVal > rVal * 0.92 && sVal > 0.02) {
@@ -301,15 +370,13 @@ export function buildRadomeTileUrl(
   palette: PaletteId,
   timeIso: string,
   iemOffset: string,
+  resPx: 256 | 512 = 512,
 ): string {
   const t = timeIso ? encodeURIComponent(timeIso) : 'live';
   const iem = iemOffset ? encodeURIComponent(iemOffset) : 'now';
-  return `radome-tile://${mode}/${palette}/${t}/${iem}/{z}/{x}/{y}`;
+  return `radome-tile://${mode}/${palette}/${resPx}/${t}/${iem}/{z}/{x}/{y}`;
 }
 
-/**
- * Samples the cached composite intensity grid at (lat, lon) for live cursor hover telemetry.
- */
 export function sampleCompositeAt(
   lat: number,
   lon: number,

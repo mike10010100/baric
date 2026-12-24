@@ -5,6 +5,7 @@ export type PaletteId = 'atmospheric' | 'nws' | 'radarscope' | 'colorblind';
 
 export type CompositeMode =
   | 'unified'
+  | 'canada-eccc'
   | 'na-eccc'
   | 'us-noaa'
   | 'us-ptype'
