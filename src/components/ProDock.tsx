@@ -397,7 +397,7 @@ export function ProDock(props: ProDockProps) {
           ref={dbzSliderRef}
           id="pro-dbz-filter"
           type="range"
-          className="oktas-range"
+          className="baric-range"
           min={0}
           max={50}
           step={5}

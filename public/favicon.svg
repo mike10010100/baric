@@ -1,39 +1,37 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
   <defs>
-    <radialGradient id="oktasCore" cx="38%" cy="34%" r="68%">
+    <radialGradient id="baricCore" cx="38%" cy="34%" r="68%">
       <stop offset="0%" stop-color="#e0f2fe" />
       <stop offset="55%" stop-color="#38bdf8" />
       <stop offset="100%" stop-color="#0284c7" />
     </radialGradient>
-    <linearGradient id="oktaSlice1" x1="32" y1="10" x2="48" y2="17" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#a855f7" stop-opacity="0.34" />
-      <stop offset="100%" stop-color="#6366f1" stop-opacity="0.46" />
+    <radialGradient id="baricGlow" cx="58%" cy="46%" r="54%">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.24" />
+      <stop offset="55%" stop-color="#6366f1" stop-opacity="0.09" />
+      <stop offset="100%" stop-color="#070e1c" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="baricOuter" x1="8" y1="48" x2="56" y2="16" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#a855f7" stop-opacity="0.48" />
+      <stop offset="55%" stop-color="#6366f1" stop-opacity="0.62" />
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0.76" />
     </linearGradient>
-    <linearGradient id="oktaSlice2" x1="47" y1="16" x2="54" y2="32" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#6366f1" stop-opacity="0.54" />
-      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0.7" />
+    <linearGradient id="baricMid" x1="16" y1="44" x2="52" y2="18" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6366f1" stop-opacity="0.72" />
+      <stop offset="52%" stop-color="#38bdf8" stop-opacity="0.92" />
+      <stop offset="100%" stop-color="#22d3ee" stop-opacity="0.96" />
     </linearGradient>
-    <linearGradient id="oktaSlice3" x1="32" y1="32" x2="54" y2="48" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.92" />
-      <stop offset="100%" stop-color="#22d3ee" stop-opacity="0.72" />
+    <linearGradient id="baricInner" x1="24" y1="38" x2="48" y2="22" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38bdf8" />
+      <stop offset="100%" stop-color="#67e8f9" />
     </linearGradient>
   </defs>
   <rect width="64" height="64" rx="16" fill="#070e1c" />
-  <!-- Outer sky-dome ring divided into 8 oktas -->
-  <circle cx="32" cy="32" r="22" stroke="#38bdf8" stroke-opacity="0.34" stroke-width="1.6" />
-  <circle cx="32" cy="32" r="13" stroke="#7dd3fc" stroke-opacity="0.18" stroke-width="1.1" />
-  <!-- 3/8 okta luminous radar sweep wedges -->
-  <path d="M32 32 L32 10 A22 22 0 0 1 47.56 16.44 Z" fill="url(#oktaSlice1)" />
-  <path d="M32 32 L47.56 16.44 A22 22 0 0 1 54 32 Z" fill="url(#oktaSlice2)" />
-  <path d="M32 32 L54 32 A22 22 0 0 1 47.56 47.56 Z" fill="url(#oktaSlice3)" />
-  <!-- 8-okta radial division ticks -->
-  <g stroke="#bae6fd" stroke-opacity="0.24" stroke-width="1.05" stroke-linecap="round">
-    <line x1="32" y1="10" x2="32" y2="54" />
-    <line x1="10" y1="32" x2="54" y2="32" />
-    <line x1="16.44" y1="16.44" x2="47.56" y2="47.56" />
-    <line x1="47.56" y1="16.44" x2="16.44" y2="47.56" />
+  <rect width="64" height="64" rx="16" fill="url(#baricGlow)" />
+  <!-- Eccentric atmospheric isobar contours around a baric pressure core -->
+  <g transform="rotate(-24 32 32)">
+    <ellipse cx="32" cy="32" rx="24" ry="20" stroke="url(#baricOuter)" stroke-width="2.1" />
+    <ellipse cx="34.6" cy="31" rx="16.6" ry="13.4" stroke="url(#baricMid)" stroke-width="2.3" />
+    <ellipse cx="36.8" cy="30.2" rx="9.4" ry="7.4" stroke="url(#baricInner)" stroke-width="2.4" />
+    <circle cx="38.4" cy="29.7" r="3.2" fill="url(#baricCore)" />
   </g>
-  <!-- Leading luminous sweep ray -->
-  <line x1="32" y1="32" x2="47.56" y2="47.56" stroke="#67e8f9" stroke-width="1.8" stroke-linecap="round" />
-  <circle cx="32" cy="32" r="4.4" fill="url(#oktasCore)" />
 </svg>

@@ -8,6 +8,7 @@ import './styles/app.css';
 const initialTheme = (() => {
   try {
     const saved =
+      localStorage.getItem('baric:color-scheme') ??
       localStorage.getItem('oktas:color-scheme') ??
       localStorage.getItem('radome:color-scheme');
     if (saved === 'light' || saved === 'dark') return saved;

@@ -23,7 +23,7 @@ import {
   fetchRadarTimeline,
   type HrrrRunMeta,
 } from './providers/registry';
-import { clearOktasTileCache } from './providers/tileHarmonizer';
+import { clearBaricTileCache } from './providers/tileHarmonizer';
 import { fetchPointWeather } from './providers/weather';
 import type {
   ColorSchemePreference,
@@ -46,15 +46,17 @@ import type {
   WindAltitude,
 } from './types/radar';
 
-const SCHEME_KEY = 'oktas:color-scheme';
-const LEGACY_SCHEME_KEY = 'radome:color-scheme';
-const LOCATION_KEY = 'oktas:user-location';
-const LEGACY_LOCATION_KEY = 'radome:user-location';
+const SCHEME_KEY = 'baric:color-scheme';
+const LEGACY_SCHEME_KEYS = ['oktas:color-scheme', 'radome:color-scheme'] as const;
+const LOCATION_KEY = 'baric:user-location';
+const LEGACY_LOCATION_KEYS = ['oktas:user-location', 'radome:user-location'] as const;
 
 function readSavedLocation(): { lat: number; lon: number } | null {
   try {
     const raw =
-      localStorage.getItem(LOCATION_KEY) ?? localStorage.getItem(LEGACY_LOCATION_KEY);
+      localStorage.getItem(LOCATION_KEY) ??
+      localStorage.getItem(LEGACY_LOCATION_KEYS[0]) ??
+      localStorage.getItem(LEGACY_LOCATION_KEYS[1]);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as { lat?: number; lon?: number };
     if (
@@ -74,7 +76,9 @@ function readSavedLocation(): { lat: number; lon: number } | null {
 function readInitialColorScheme(): ColorSchemePreference {
   try {
     const saved =
-      localStorage.getItem(SCHEME_KEY) ?? localStorage.getItem(LEGACY_SCHEME_KEY);
+      localStorage.getItem(SCHEME_KEY) ??
+      localStorage.getItem(LEGACY_SCHEME_KEYS[0]) ??
+      localStorage.getItem(LEGACY_SCHEME_KEYS[1]);
     if (saved === 'dark' || saved === 'light') return saved;
   } catch {
     // Ignore restricted storage
@@ -233,7 +237,7 @@ export function App() {
   const refreshLiveFeeds = useCallback(async (clearCache = false) => {
     if (clearCache) {
       setTimelineLoading(true);
-      clearOktasTileCache();
+      clearBaricTileCache();
     }
     try {
       const nextFrames = await fetchRadarTimeline(10);
@@ -637,7 +641,7 @@ export function App() {
   ]);
 
   return (
-    <main className="oktas-shell">
+    <main className="baric-shell">
       <RadarMap
         theme={resolvedTheme}
         initialCenter={
