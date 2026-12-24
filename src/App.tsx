@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertDialog } from './components/AlertDialog';
+import { InstallBanner } from './components/InstallBanner';
 import { LocationDrawer } from './components/LocationDrawer';
 import { ProDock } from './components/ProDock';
 import { TelemetryBar } from './components/TelemetryBar';
@@ -1004,6 +1005,16 @@ export function App() {
         onToggleStormBloom={() => setStormBloom((v) => !v)}
         canInstallPwa={!isStandalonePwa && installPromptEvent !== null}
         isStandalonePwa={isStandalonePwa}
+        onInstallPwa={handleInstallPwa}
+      />
+
+      <InstallBanner
+        canInstallPwa={!isStandalonePwa && installPromptEvent !== null}
+        isStandalonePwa={isStandalonePwa}
+        suppressed={
+          Boolean(pointWeather || weatherLoading || weatherError || activeAlert)
+        }
+        proMode={proMode}
         onInstallPwa={handleInstallPwa}
       />
 
