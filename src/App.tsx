@@ -1010,11 +1010,13 @@ export function App() {
       />
 
       <InstallBanner
+        canInstallPwa={!isStandalonePwa && installPromptEvent !== null}
         isStandalonePwa={isStandalonePwa}
         suppressed={
           Boolean(pointWeather || weatherLoading || weatherError || activeAlert)
         }
         proMode={proMode}
+        onInstallPwa={handleInstallPwa}
       />
 
       {proMode && (
