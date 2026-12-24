@@ -1,0 +1,232 @@
+import {
+  AlertTriangle,
+  Droplets,
+  Loader2,
+  Radio,
+  Wind,
+  X,
+} from 'lucide-react';
+import { compassFromDeg, describeWmoCode } from '../providers/weather';
+import type {
+  PointWeather,
+  RadarStation,
+  UnitsSystem,
+  WeatherAlertFeature,
+} from '../types/radar';
+
+interface LocationDrawerProps {
+  weather: PointWeather | null;
+  loading: boolean;
+  error: string | null;
+  pointAlerts: WeatherAlertFeature[];
+  units: UnitsSystem;
+  onClose: () => void;
+  onInspectStation: (station: RadarStation) => void;
+  onOpenAlert: (alert: WeatherAlertFeature) => void;
+}
+
+function fmtTemp(c: number, units: UnitsSystem): string {
+  return units === 'imperial'
+    ? `${Math.round((c * 9) / 5 + 32)}°`
+    : `${Math.round(c)}°`;
+}
+
+function fmtWind(kmh: number, units: UnitsSystem): string {
+  return units === 'imperial'
+    ? `${Math.round(kmh * 0.621371)} mph`
+    : `${Math.round(kmh)} km/h`;
+}
+
+function fmtDist(km: number, units: UnitsSystem): string {
+  return units === 'imperial'
+    ? `${Math.round(km * 0.621371)} mi`
+    : `${Math.round(km)} km`;
+}
+
+export function LocationDrawer(props: LocationDrawerProps) {
+  const {
+    weather,
+    loading,
+    error,
+    pointAlerts,
+    units,
+    onClose,
+    onInspectStation,
+    onOpenAlert,
+  } = props;
+
+  if (!weather && !loading && !error) return null;
+
+  return (
+    <aside
+      className="location-drawer glass-surface"
+      aria-label="Local weather details"
+    >
+      <div className="drawer-header">
+        <div>
+          <h2 className="drawer-title">
+            {loading ? 'Loading local conditions…' : weather?.placeName ?? 'Location'}
+          </h2>
+          {weather && (
+            <div className="drawer-coords">
+              {Math.abs(weather.lat).toFixed(3)}°{weather.lat >= 0 ? 'N' : 'S'},{' '}
+              {Math.abs(weather.lon).toFixed(3)}°{weather.lon >= 0 ? 'E' : 'W'}
+            </div>
+          )}
+        </div>
+        <button
+          type="button"
+          className="icon-mini-btn"
+          onClick={onClose}
+          aria-label="Close weather details"
+        >
+          <X size={16} />
+        </button>
+      </div>
+
+      {loading && (
+        <div className="drawer-loading">
+          <Loader2 size={18} className="spin" />
+          <span>Fetching live observations &amp; hourly forecast…</span>
+        </div>
+      )}
+
+      {error && !loading && (
+        <div className="decode-error" role="alert">
+          <AlertTriangle size={15} />
+          <span>{error}</span>
+        </div>
+      )}
+
+      {weather && !loading && (
+        <div className="drawer-body">
+          {/* Active NWS alerts at clicked point */}
+          {pointAlerts.length > 0 && (
+            <div className="drawer-alerts">
+              {pointAlerts.map((alert) => (
+                <button
+                  key={alert.id}
+                  type="button"
+                  className="point-alert-banner"
+                  style={{ borderColor: alert.categoryColor }}
+                  onClick={() => onOpenAlert(alert)}
+                >
+                  <AlertTriangle
+                    size={15}
+                    style={{ color: alert.categoryColor, flexShrink: 0 }}
+                  />
+                  <span>
+                    <strong>{alert.event}</strong>
+                    <small>Tap to read official NWS bulletin</small>
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
+
+          {/* Hero Temp + Conditions */}
+          <div className="weather-hero">
+            <div className="hero-temp">{fmtTemp(weather.temperatureC, units)}</div>
+            <div className="hero-meta">
+              <div className="hero-cond">{describeWmoCode(weather.weatherCode)}</div>
+              <div className="hero-feels">
+                Feels like {fmtTemp(weather.apparentTempC, units)}
+              </div>
+            </div>
+          </div>
+
+          {/* Metrics Row */}
+          <div className="metrics-grid">
+            <div className="metric-card">
+              <Wind size={14} className="metric-icon" />
+              <span className="metric-label">Wind</span>
+              <span className="metric-val">
+                {fmtWind(weather.windSpeedKmh, units)}{' '}
+                {compassFromDeg(weather.windDirectionDeg)}
+              </span>
+              {weather.windGustKmh > weather.windSpeedKmh + 5 && (
+                <span className="metric-sub">
+                  Gusts {fmtWind(weather.windGustKmh, units)}
+                </span>
+              )}
+            </div>
+            <div className="metric-card">
+              <Droplets size={14} className="metric-icon" />
+              <span className="metric-label">Humidity</span>
+              <span className="metric-val">{weather.humidityPct}%</span>
+              <span className="metric-sub">
+                {weather.precipMm > 0
+                  ? `${weather.precipMm.toFixed(1)} mm/h now`
+                  : 'Dry right now'}
+              </span>
+            </div>
+          </div>
+
+          {/* 12-Hour Precipitation & Temp Bar Chart */}
+          {weather.hourly.length > 0 && (
+            <div className="hourly-block">
+              <div className="pro-sublabel">Next 12 Hours · Precip Chance &amp; Temp</div>
+              <div className="hourly-bars">
+                {weather.hourly.slice(0, 10).map((h) => {
+                  const hr = new Date(h.time).getHours();
+                  const lbl =
+                    hr === 0 ? '12a' : hr < 12 ? `${hr}a` : hr === 12 ? '12p' : `${hr - 12}p`;
+                  return (
+                    <div key={h.time} className="hour-col">
+                      <span className="hour-temp">{fmtTemp(h.tempC, units)}</span>
+                      <div className="hour-bar-track">
+                        <div
+                          className="hour-bar-fill"
+                          style={{ height: `${Math.max(4, h.precipProb)}%` }}
+                          title={`${h.precipProb}% precip chance`}
+                        />
+                      </div>
+                      <span className="hour-prob">
+                        {h.precipProb > 0 ? `${h.precipProb}%` : '·'}
+                      </span>
+                      <span className="hour-lbl">{lbl}</span>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* Official NWS Text Forecast (when in US) */}
+          {weather.nwsSummary && (
+            <div className="nws-summary">
+              <div className="pro-sublabel">NWS · {weather.nwsSummary.periodName}</div>
+              <p>{weather.nwsSummary.detailedForecast}</p>
+            </div>
+          )}
+
+          {/* Nearest Radar Dome 1-click Pro Inspection */}
+          {weather.nearestStation && weather.nearestStation.distanceKm < 450 && (
+            <div className="nearest-dome-card">
+              <div className="nearest-dome-info">
+                <Radio size={15} className="accent" />
+                <div>
+                  <div className="nearest-dome-title">
+                    {weather.nearestStation.station.id} ·{' '}
+                    {weather.nearestStation.station.name}
+                  </div>
+                  <div className="nearest-dome-sub">
+                    {weather.nearestStation.station.stationType} ·{' '}
+                    {fmtDist(weather.nearestStation.distanceKm, units)} away
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                className="inspect-dome-btn"
+                onClick={() => onInspectStation(weather.nearestStation!.station)}
+              >
+                Inspect Raw Sweep →
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+    </aside>
+  );
+}

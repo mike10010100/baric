@@ -1,0 +1,999 @@
+import { useEffect, useRef } from 'react';
+import * as maplibregl from 'maplibre-gl';
+import maplibreWorkerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url';
+import 'maplibre-gl/dist/maplibre-gl.css';
+
+maplibregl.setWorkerUrl(maplibreWorkerUrl);
+import { PolarRadarLayer } from '../nexrad/PolarRadarLayer';
+import { selectSweepForMoment } from '../nexrad/level2Parser';
+import { buildRangeRingsGeoJson, samplePolarTilt } from '../nexrad/polarMath';
+import { SATELLITE_LAYERS } from '../providers/satellite';
+import {
+  buildRadomeTileUrl,
+  registerRadomeTileProtocol,
+  sampleCompositeAt,
+} from '../providers/tileHarmonizer';
+import type {
+  CompositeMode,
+  CursorTelemetry,
+  Level2Volume,
+  OverlayState,
+  PaletteId,
+  RadarStation,
+  ResolvedTheme,
+  SingleSiteProduct,
+  TdwrProduct,
+  TimelineFrame,
+  WeatherAlertFeature,
+} from '../types/radar';
+import { findRadarAnchorLayer, loadBasemapStyle } from './basemap';
+
+export interface CameraCommand {
+  center: [number, number];
+  zoom: number;
+  nonce: number;
+}
+
+interface RadarMapProps {
+  theme: ResolvedTheme;
+  compositeMode: CompositeMode;
+  palette: PaletteId;
+  radarOpacity: number;
+  smoothRadar: boolean;
+  frames: TimelineFrame[];
+  activeFrameIndex: number;
+  isPlaying: boolean;
+  proMode: boolean;
+  overlays: OverlayState;
+  stations: RadarStation[];
+  selectedStation: RadarStation | null;
+  level2Volume: Level2Volume | null;
+  selectedMoment: SingleSiteProduct;
+  selectedElevationDeg: number;
+  tdwrProduct: TdwrProduct;
+  alertsGeoJson: GeoJSON.FeatureCollection | null;
+  alertsList: WeatherAlertFeature[];
+  spcGeoJson: GeoJSON.FeatureCollection | null;
+  lsrGeoJson: GeoJSON.FeatureCollection | null;
+  selectedPin: { lat: number; lon: number } | null;
+  cameraCommand: CameraCommand | null;
+  onMapClick: (lat: number, lon: number) => void;
+  onSelectStation: (station: RadarStation) => void;
+  onSelectAlert: (alert: WeatherAlertFeature) => void;
+  onTelemetryChange: (telemetry: CursorTelemetry | null) => void;
+}
+
+const COMP_PREFIX = 'radome-comp-frame-';
+const SAT_SOURCE = 'radome-satellite-src';
+const SAT_LAYER = 'radome-satellite-layer';
+const TDWR_SOURCE = 'radome-tdwr-src';
+const TDWR_LAYER = 'radome-tdwr-layer';
+const SPC_SOURCE = 'radome-spc-src';
+const SPC_FILL = 'radome-spc-fill';
+const SPC_LINE = 'radome-spc-line';
+const ALERTS_SOURCE = 'radome-alerts-src';
+const ALERTS_FILL = 'radome-alerts-fill';
+const ALERTS_LINE = 'radome-alerts-line';
+const RINGS_SOURCE = 'radome-rings-src';
+const RINGS_LINE = 'radome-rings-line';
+const LSR_SOURCE = 'radome-lsr-src';
+const LSR_LAYER = 'radome-lsr-layer';
+const STATIONS_SOURCE = 'radome-stations-src';
+const STATIONS_GLOW = 'radome-stations-glow';
+const STATIONS_DOT = 'radome-stations-dot';
+const STATIONS_LABEL = 'radome-stations-label';
+const PIN_SOURCE = 'radome-pin-src';
+const PIN_RING = 'radome-pin-ring';
+const PIN_DOT = 'radome-pin-dot';
+
+function buildStationsGeoJson(
+  stations: RadarStation[],
+  selectedId: string | null,
+): GeoJSON.FeatureCollection {
+  return {
+    type: 'FeatureCollection',
+    features: stations.map((s) => ({
+      type: 'Feature',
+      geometry: { type: 'Point', coordinates: [s.lon, s.lat] },
+      properties: {
+        id: s.id,
+        name: s.name,
+        stationType: s.stationType,
+        selected: s.id === selectedId ? 1 : 0,
+      },
+    })),
+  };
+}
+
+export function RadarMap(props: RadarMapProps) {
+  const {
+    theme,
+    compositeMode,
+    palette,
+    radarOpacity,
+    smoothRadar,
+    frames,
+    activeFrameIndex,
+    isPlaying,
+    proMode,
+    overlays,
+    stations,
+    selectedStation,
+    level2Volume,
+    selectedMoment,
+    selectedElevationDeg,
+    tdwrProduct,
+    alertsGeoJson,
+    spcGeoJson,
+    lsrGeoJson,
+    selectedPin,
+    cameraCommand,
+  } = props;
+
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const mapRef = useRef<maplibregl.Map | null>(null);
+  const styleReadyRef = useRef(false);
+  const anchorLayerRef = useRef<string | undefined>(undefined);
+  const polarLayerRef = useRef<PolarRadarLayer | null>(null);
+  const mountedFrameCountRef = useRef(0);
+  const loadedFrameSigRef = useRef('');
+
+  // Keep latest callbacks/data accessible in map event handlers without rebinding
+  const latestRef = useRef(props);
+  latestRef.current = props;
+
+  // 1. Initialize MapLibre once
+  useEffect(() => {
+    registerRadomeTileProtocol();
+    if (!containerRef.current) return;
+
+    const map = new maplibregl.Map({
+      container: containerRef.current,
+      style: {
+        version: 8,
+        sources: {},
+        layers: [
+          {
+            id: 'background',
+            type: 'background',
+            paint: { 'background-color': theme === 'dark' ? '#080d17' : '#f2f5f9' },
+          },
+        ],
+      },
+      center: [-96.5, 42.5],
+      zoom: 3.7,
+      minZoom: 2,
+      maxZoom: 14,
+      pitchWithRotate: false,
+      attributionControl: false,
+    });
+
+    map.addControl(
+      new maplibregl.AttributionControl({
+        compact: true,
+        customAttribution: 'NOAA NEXRAD · ECCC GeoMet · NWS · OpenFreeMap',
+      }),
+      'bottom-right',
+    );
+
+    polarLayerRef.current = new PolarRadarLayer();
+    mapRef.current = map;
+
+    // Interactive click handler (stations > alerts > point weather)
+    map.on('click', (e) => {
+      const cur = latestRef.current;
+      // 1. Check radar station pins first
+      if (map.getLayer(STATIONS_DOT)) {
+        const hits = map.queryRenderedFeatures(e.point, {
+          layers: [STATIONS_DOT, STATIONS_GLOW],
+        });
+        const hitId = hits[0]?.properties?.id as string | undefined;
+        if (hitId) {
+          const st = cur.stations.find((s) => s.id === hitId);
+          if (st) {
+            cur.onSelectStation(st);
+            return;
+          }
+        }
+      }
+
+      // 2. Check NWS alert polygons
+      if (cur.overlays.nwsAlerts && map.getLayer(ALERTS_FILL)) {
+        const alertHits = map.queryRenderedFeatures(e.point, {
+          layers: [ALERTS_FILL],
+        });
+        const alertId = alertHits[0]?.properties?.id as string | undefined;
+        if (alertId) {
+          const found = cur.alertsList.find((a) => a.id === alertId);
+          if (found) {
+            cur.onSelectAlert(found);
+            return;
+          }
+        }
+      }
+
+      // 3. Otherwise inspect local weather at clicked point
+      cur.onMapClick(e.lngLat.lat, e.lngLat.lng);
+    });
+
+    // Cursor hover pointer + live Pro telemetry readout
+    let lastMoveTs = 0;
+    map.on('mousemove', (e) => {
+      const cur = latestRef.current;
+      // Pointer styling on interactive features
+      const interactiveLayers: string[] = [];
+      if (map.getLayer(STATIONS_DOT)) interactiveLayers.push(STATIONS_DOT);
+      if (cur.overlays.nwsAlerts && map.getLayer(ALERTS_FILL)) {
+        interactiveLayers.push(ALERTS_FILL);
+      }
+      if (interactiveLayers.length > 0) {
+        const hovered = map.queryRenderedFeatures(e.point, { layers: interactiveLayers });
+        map.getCanvas().style.cursor = hovered.length > 0 ? 'pointer' : '';
+      }
+
+      const now = performance.now();
+      if (now - lastMoveTs < 40) return;
+      lastMoveTs = now;
+
+      const lat = e.lngLat.lat;
+      const lon = e.lngLat.lng;
+
+      // In Pro Single-Site WSR-88D mode, compute exact polar gate & 4/3 beam height AGL!
+      if (
+        cur.proMode &&
+        cur.selectedStation &&
+        cur.selectedStation.stationType === 'WSR-88D' &&
+        cur.level2Volume
+      ) {
+        const tilt = selectSweepForMoment(
+          cur.level2Volume,
+          cur.selectedElevationDeg,
+          cur.selectedMoment,
+        );
+        const slice = tilt?.moments[cur.selectedMoment];
+        if (tilt && slice) {
+          const sample = samplePolarTilt(
+            cur.selectedStation.lat,
+            cur.selectedStation.lon,
+            cur.selectedStation.elevationM,
+            tilt,
+            slice,
+            lat,
+            lon,
+          );
+          if (sample) {
+            const displayVal =
+              sample.value === null
+                ? null
+                : cur.selectedMoment === 'VEL'
+                  ? sample.value * 1.94384 // m/s -> kt
+                  : sample.value;
+            const unit =
+              cur.selectedMoment === 'REF'
+                ? 'dBZ'
+                : cur.selectedMoment === 'VEL'
+                  ? 'kt'
+                  : cur.selectedMoment === 'RHO'
+                    ? 'CC'
+                    : cur.selectedMoment === 'ZDR'
+                      ? 'dB'
+                      : cur.selectedMoment === 'SW'
+                        ? 'm/s'
+                        : '°';
+            cur.onTelemetryChange({
+              lat,
+              lon,
+              stationId: cur.selectedStation.id,
+              rangeKm: sample.rangeKm,
+              azimuthDeg: sample.azimuthDeg,
+              beamHeightFt: sample.beamHeightFt,
+              beamHeightM: sample.beamHeightM,
+              value: displayVal,
+              unit,
+              moment: cur.selectedMoment,
+              elevationDeg: tilt.elevationDeg,
+            });
+            return;
+          }
+        }
+      }
+
+      // Otherwise sample cached composite intensity grid
+      const activeFrame = cur.frames[cur.activeFrameIndex];
+      const compSample = sampleCompositeAt(
+        lat,
+        lon,
+        map.getZoom(),
+        activeFrame?.isoTime ?? '',
+      );
+      cur.onTelemetryChange({
+        lat,
+        lon,
+        compositeDbz: compSample?.dbz ?? null,
+        compositePrecipType: compSample?.precipType ?? null,
+      });
+    });
+
+    map.on('mouseout', () => {
+      latestRef.current.onTelemetryChange(null);
+    });
+
+    return () => {
+      styleReadyRef.current = false;
+      map.remove();
+      mapRef.current = null;
+    };
+  }, []);
+
+  // 2. Load & apply OpenFreeMap vector basemap whenever theme changes
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+    let cancelled = false;
+    styleReadyRef.current = false;
+    loadedFrameSigRef.current = '';
+    mountedFrameCountRef.current = 0;
+
+    loadBasemapStyle(theme)
+      .then((style) => {
+        if (cancelled || !mapRef.current) return;
+        const anchor = findRadarAnchorLayer(style);
+        anchorLayerRef.current = anchor;
+
+        let mounted = false;
+        const onStyleReady = () => {
+          if (mounted || cancelled || !mapRef.current) return;
+          mounted = true;
+          styleReadyRef.current = true;
+          setupOverlayLayers(map, anchor, polarLayerRef.current!);
+          syncAllDynamicLayers(map, anchor, latestRef.current, polarLayerRef.current!, {
+            mountedFrameCountRef,
+            loadedFrameSigRef,
+          });
+        };
+
+        map.once('style.load', onStyleReady);
+        map.setStyle(style);
+        if (map.isStyleLoaded()) {
+          onStyleReady();
+        }
+      })
+      .catch((err) => {
+        console.error('Failed loading OpenFreeMap style:', err);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [theme]);
+
+  // 3. Synchronize composite frames, palette, opacity, smoothing
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !styleReadyRef.current) return;
+    syncCompositeLayers(
+      map,
+      anchorLayerRef.current,
+      latestRef.current,
+      mountedFrameCountRef,
+      loadedFrameSigRef,
+    );
+  }, [
+    compositeMode,
+    palette,
+    radarOpacity,
+    smoothRadar,
+    frames,
+    activeFrameIndex,
+    isPlaying,
+    proMode,
+    selectedStation,
+    level2Volume,
+  ]);
+
+  // 4. Synchronize single-site WebGL polar radar + FAA TDWR WMS + Range Rings
+  useEffect(() => {
+    const map = mapRef.current;
+    const polar = polarLayerRef.current;
+    if (!map || !polar || !styleReadyRef.current) return;
+    syncSingleSiteLayers(map, anchorLayerRef.current, latestRef.current, polar);
+  }, [
+    proMode,
+    selectedStation,
+    level2Volume,
+    selectedMoment,
+    selectedElevationDeg,
+    tdwrProduct,
+    palette,
+    radarOpacity,
+    smoothRadar,
+    overlays.rangeRings,
+  ]);
+
+  // 5. Synchronize GOES satellite, NWS alerts, SPC outlooks, LSRs, Radar domes, Selected pin
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !styleReadyRef.current) return;
+    syncOverlaysAndVectors(map, anchorLayerRef.current, latestRef.current);
+  }, [
+    proMode,
+    overlays,
+    stations,
+    selectedStation,
+    alertsGeoJson,
+    spcGeoJson,
+    lsrGeoJson,
+    selectedPin,
+  ]);
+
+  // 6. Camera jump commands (region switch, search result, geolocate)
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !cameraCommand) return;
+    map.flyTo({
+      center: cameraCommand.center,
+      zoom: cameraCommand.zoom,
+      duration: 950,
+      essential: true,
+    });
+  }, [cameraCommand]);
+
+  return (
+    <div
+      ref={containerRef}
+      className="radome-map-canvas"
+      role="application"
+      aria-label="Interactive North America and global weather radar map"
+    />
+  );
+}
+
+function setupOverlayLayers(
+  map: maplibregl.Map,
+  anchor: string | undefined,
+  polarLayer: PolarRadarLayer,
+): void {
+  const emptyFc: GeoJSON.FeatureCollection = { type: 'FeatureCollection', features: [] };
+
+  // Polar Level II WebGL layer (inserted beneath labels & highways)
+  if (!map.getLayer(polarLayer.id)) {
+    map.addLayer(polarLayer, anchor);
+  }
+
+  // SPC Convective Outlook (beneath labels)
+  if (!map.getSource(SPC_SOURCE)) {
+    map.addSource(SPC_SOURCE, { type: 'geojson', data: emptyFc });
+    map.addLayer(
+      {
+        id: SPC_FILL,
+        type: 'fill',
+        source: SPC_SOURCE,
+        layout: { visibility: 'none' },
+        paint: {
+          'fill-color': ['coalesce', ['get', 'fill'], '#f59e0b'],
+          'fill-opacity': 0.16,
+        },
+      },
+      anchor,
+    );
+    map.addLayer(
+      {
+        id: SPC_LINE,
+        type: 'line',
+        source: SPC_SOURCE,
+        layout: { visibility: 'none' },
+        paint: {
+          'line-color': ['coalesce', ['get', 'stroke'], '#fbbf24'],
+          'line-width': 2,
+          'line-dasharray': [3, 2],
+        },
+      },
+      anchor,
+    );
+  }
+
+  // NWS Active Warnings & Watches (above labels so severe warnings never hide!)
+  if (!map.getSource(ALERTS_SOURCE)) {
+    map.addSource(ALERTS_SOURCE, { type: 'geojson', data: emptyFc });
+    map.addLayer({
+      id: ALERTS_FILL,
+      type: 'fill',
+      source: ALERTS_SOURCE,
+      layout: { visibility: 'none' },
+      paint: {
+        'fill-color': ['coalesce', ['get', 'color'], '#f59e0b'],
+        'fill-opacity': 0.16,
+      },
+    });
+    map.addLayer({
+      id: ALERTS_LINE,
+      type: 'line',
+      source: ALERTS_SOURCE,
+      layout: { visibility: 'none' },
+      paint: {
+        'line-color': ['coalesce', ['get', 'color'], '#f59e0b'],
+        'line-width': [
+          'match',
+          ['get', 'severity'],
+          'Extreme',
+          3,
+          'Severe',
+          2.2,
+          1.4,
+        ],
+        'line-opacity': 0.92,
+      },
+    });
+  }
+
+  // Radar Range Rings
+  if (!map.getSource(RINGS_SOURCE)) {
+    map.addSource(RINGS_SOURCE, { type: 'geojson', data: emptyFc });
+    map.addLayer({
+      id: RINGS_LINE,
+      type: 'line',
+      source: RINGS_SOURCE,
+      layout: { visibility: 'none' },
+      paint: {
+        'line-color': 'rgba(125, 211, 252, 0.34)',
+        'line-width': 1,
+        'line-dasharray': [4, 4],
+      },
+    });
+  }
+
+  // Local Storm Reports
+  if (!map.getSource(LSR_SOURCE)) {
+    map.addSource(LSR_SOURCE, { type: 'geojson', data: emptyFc });
+    map.addLayer({
+      id: LSR_LAYER,
+      type: 'circle',
+      source: LSR_SOURCE,
+      layout: { visibility: 'none' },
+      paint: {
+        'circle-radius': ['interpolate', ['linear'], ['zoom'], 3, 3.5, 8, 6.5],
+        'circle-color': ['coalesce', ['get', '_color'], '#38bdf8'],
+        'circle-stroke-color': '#09101c',
+        'circle-stroke-width': 1.5,
+      },
+    });
+  }
+
+  // US NEXRAD + FAA TDWR Radar Domes
+  if (!map.getSource(STATIONS_SOURCE)) {
+    map.addSource(STATIONS_SOURCE, { type: 'geojson', data: emptyFc });
+    map.addLayer({
+      id: STATIONS_GLOW,
+      type: 'circle',
+      source: STATIONS_SOURCE,
+      layout: { visibility: 'none' },
+      paint: {
+        'circle-radius': [
+          'case',
+          ['==', ['get', 'selected'], 1],
+          14,
+          ['==', ['get', 'stationType'], 'TDWR'],
+          7,
+          9,
+        ],
+        'circle-color': [
+          'case',
+          ['==', ['get', 'selected'], 1],
+          '#38bdf8',
+          ['==', ['get', 'stationType'], 'TDWR'],
+          '#c084fc',
+          '#38bdf8',
+        ],
+        'circle-opacity': ['case', ['==', ['get', 'selected'], 1], 0.32, 0.16],
+      },
+    });
+    map.addLayer({
+      id: STATIONS_DOT,
+      type: 'circle',
+      source: STATIONS_SOURCE,
+      layout: { visibility: 'none' },
+      paint: {
+        'circle-radius': [
+          'case',
+          ['==', ['get', 'selected'], 1],
+          6,
+          ['==', ['get', 'stationType'], 'TDWR'],
+          3.4,
+          4.2,
+        ],
+        'circle-color': [
+          'case',
+          ['==', ['get', 'selected'], 1],
+          '#e0f2fe',
+          ['==', ['get', 'stationType'], 'TDWR'],
+          '#c084fc',
+          '#38bdf8',
+        ],
+        'circle-stroke-color': '#060a12',
+        'circle-stroke-width': 1.5,
+      },
+    });
+    map.addLayer({
+      id: STATIONS_LABEL,
+      type: 'symbol',
+      source: STATIONS_SOURCE,
+      minzoom: 5.2,
+      layout: {
+        visibility: 'none',
+        'text-field': ['get', 'id'],
+        'text-size': 10.5,
+        'text-offset': [0, 1.35],
+        'text-font': ['Noto Sans Regular'],
+        'text-allow-overlap': false,
+      },
+      paint: {
+        'text-color': '#e2e8f0',
+        'text-halo-color': 'rgba(6, 10, 18, 0.9)',
+        'text-halo-width': 1.5,
+      },
+    });
+  }
+
+  // Clicked Location Pin
+  if (!map.getSource(PIN_SOURCE)) {
+    map.addSource(PIN_SOURCE, { type: 'geojson', data: emptyFc });
+    map.addLayer({
+      id: PIN_RING,
+      type: 'circle',
+      source: PIN_SOURCE,
+      paint: {
+        'circle-radius': 11,
+        'circle-color': '#38bdf8',
+        'circle-opacity': 0.25,
+      },
+    });
+    map.addLayer({
+      id: PIN_DOT,
+      type: 'circle',
+      source: PIN_SOURCE,
+      paint: {
+        'circle-radius': 5,
+        'circle-color': '#f8fafc',
+        'circle-stroke-color': '#0284c7',
+        'circle-stroke-width': 2.5,
+      },
+    });
+  }
+}
+
+function syncAllDynamicLayers(
+  map: maplibregl.Map,
+  anchor: string | undefined,
+  props: RadarMapProps,
+  polar: PolarRadarLayer,
+  refs: {
+    mountedFrameCountRef: React.MutableRefObject<number>;
+    loadedFrameSigRef: React.MutableRefObject<string>;
+  },
+): void {
+  syncCompositeLayers(
+    map,
+    anchor,
+    props,
+    refs.mountedFrameCountRef,
+    refs.loadedFrameSigRef,
+  );
+  syncSingleSiteLayers(map, anchor, props, polar);
+  syncOverlaysAndVectors(map, anchor, props);
+}
+
+function syncCompositeLayers(
+  map: maplibregl.Map,
+  anchor: string | undefined,
+  props: RadarMapProps,
+  mountedFrameCountRef: React.MutableRefObject<number>,
+  loadedFrameSigRef: React.MutableRefObject<string>,
+): void {
+  const {
+    compositeMode,
+    palette,
+    radarOpacity,
+    smoothRadar,
+    frames,
+    activeFrameIndex,
+    isPlaying,
+    proMode,
+    selectedStation,
+    level2Volume,
+  } = props;
+
+  if (frames.length === 0) return;
+
+  // Signature determines when raster sources must be rebuilt (mode, palette, or frame timestamps)
+  const sig = `${compositeMode}|${palette}|${frames.map((f) => f.isoTime).join(',')}`;
+  const resampling = smoothRadar ? 'linear' : 'nearest';
+  const beforeLayer = map.getLayer('radome-polar-l2') ? 'radome-polar-l2' : anchor;
+
+  if (loadedFrameSigRef.current !== sig) {
+    // Cleanly tear down previous frame pool
+    for (let i = 0; i < mountedFrameCountRef.current; i++) {
+      const id = `${COMP_PREFIX}${i}`;
+      if (map.getLayer(id)) map.removeLayer(id);
+      if (map.getSource(id)) map.removeSource(id);
+    }
+
+    for (let i = 0; i < frames.length; i++) {
+      const frame = frames[i];
+      const id = `${COMP_PREFIX}${i}`;
+      const tileUrl = buildRadomeTileUrl(
+        compositeMode,
+        palette,
+        frame.isoTime,
+        frame.iemOffset,
+      );
+      map.addSource(id, {
+        type: 'raster',
+        tiles: [tileUrl],
+        tileSize: 256,
+        maxzoom: 8,
+      });
+      map.addLayer(
+        {
+          id,
+          type: 'raster',
+          source: id,
+          layout: {
+            visibility: i === activeFrameIndex ? 'visible' : 'none',
+          },
+          paint: {
+            'raster-opacity': 0,
+            'raster-opacity-transition': { duration: 120, delay: 0 },
+            'raster-fade-duration': 0,
+            'raster-resampling': resampling,
+          },
+        },
+        beforeLayer,
+      );
+    }
+
+    mountedFrameCountRef.current = frames.length;
+    loadedFrameSigRef.current = sig;
+  }
+
+  // Dim composite slightly when a single-site radar is actively overlaid in Pro mode
+  const singleSiteActive =
+    proMode &&
+    selectedStation !== null &&
+    (selectedStation.stationType === 'TDWR' || level2Volume !== null);
+  const effectiveOpacity = singleSiteActive ? radarOpacity * 0.22 : radarOpacity;
+
+  const total = mountedFrameCountRef.current;
+  const nextIdx = total > 0 ? (activeFrameIndex + 1) % total : 0;
+  const next2Idx = total > 0 ? (activeFrameIndex + 2) % total : 0;
+
+  for (let i = 0; i < total; i++) {
+    const id = `${COMP_PREFIX}${i}`;
+    if (!map.getLayer(id)) continue;
+    const shouldBeVisible =
+      i === activeFrameIndex || (isPlaying && (i === nextIdx || i === next2Idx));
+    map.setLayoutProperty(id, 'visibility', shouldBeVisible ? 'visible' : 'none');
+    map.setPaintProperty(id, 'raster-opacity', i === activeFrameIndex ? effectiveOpacity : 0);
+    map.setPaintProperty(id, 'raster-resampling', resampling);
+  }
+}
+
+function syncSingleSiteLayers(
+  map: maplibregl.Map,
+  anchor: string | undefined,
+  props: RadarMapProps,
+  polar: PolarRadarLayer,
+): void {
+  const {
+    proMode,
+    selectedStation,
+    level2Volume,
+    selectedMoment,
+    selectedElevationDeg,
+    tdwrProduct,
+    palette,
+    radarOpacity,
+    smoothRadar,
+    overlays,
+  } = props;
+
+  // Tear down previous TDWR layer if no longer active
+  const wantTdwr =
+    proMode && selectedStation !== null && selectedStation.stationType === 'TDWR';
+
+  if (wantTdwr && selectedStation) {
+    polar.setSweep(null);
+    const code = selectedStation.id.toLowerCase();
+    const wmsUrl =
+      `https://opengeo.ncep.noaa.gov/geoserver/${code}/${code}_${tdwrProduct}/ows` +
+      `?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&LAYERS=${code}_${tdwrProduct}` +
+      `&STYLES=&FORMAT=image/png&TRANSPARENT=true&WIDTH=256&HEIGHT=256&CRS=EPSG:3857&BBOX={bbox-epsg-3857}`;
+
+    const existingSrc = map.getSource(TDWR_SOURCE) as maplibregl.RasterTileSource | undefined;
+    const prevUrl = (existingSrc as unknown as { tiles?: string[] } | undefined)?.tiles?.[0];
+    if (prevUrl !== wmsUrl) {
+      if (map.getLayer(TDWR_LAYER)) map.removeLayer(TDWR_LAYER);
+      if (map.getSource(TDWR_SOURCE)) map.removeSource(TDWR_SOURCE);
+      map.addSource(TDWR_SOURCE, {
+        type: 'raster',
+        tiles: [wmsUrl],
+        tileSize: 256,
+        maxzoom: 12,
+      });
+      map.addLayer(
+        {
+          id: TDWR_LAYER,
+          type: 'raster',
+          source: TDWR_SOURCE,
+          paint: {
+            'raster-opacity': radarOpacity,
+            'raster-resampling': smoothRadar ? 'linear' : 'nearest',
+          },
+        },
+        anchor,
+      );
+    } else if (map.getLayer(TDWR_LAYER)) {
+      map.setPaintProperty(TDWR_LAYER, 'raster-opacity', radarOpacity);
+      map.setPaintProperty(
+        TDWR_LAYER,
+        'raster-resampling',
+        smoothRadar ? 'linear' : 'nearest',
+      );
+    }
+  } else {
+    if (map.getLayer(TDWR_LAYER)) map.removeLayer(TDWR_LAYER);
+    if (map.getSource(TDWR_SOURCE)) map.removeSource(TDWR_SOURCE);
+
+    // WSR-88D native browser-decoded Level II WebGL Polar Renderer
+    if (
+      proMode &&
+      selectedStation &&
+      selectedStation.stationType === 'WSR-88D' &&
+      level2Volume
+    ) {
+      const tilt = selectSweepForMoment(
+        level2Volume,
+        selectedElevationDeg,
+        selectedMoment,
+      );
+      const slice = tilt?.moments[selectedMoment];
+      if (tilt && slice) {
+        polar.setSweep({
+          stationLat: selectedStation.lat,
+          stationLon: selectedStation.lon,
+          tilt,
+          moment: selectedMoment,
+          slice,
+          palette,
+          opacity: radarOpacity,
+          smooth: smoothRadar,
+        });
+      } else {
+        polar.setSweep(null);
+      }
+    } else {
+      polar.setSweep(null);
+    }
+  }
+
+  // Range rings around selected single-site radar dome
+  const ringsSrc = map.getSource(RINGS_SOURCE) as maplibregl.GeoJSONSource | undefined;
+  if (ringsSrc && map.getLayer(RINGS_LINE)) {
+    if (proMode && selectedStation && overlays.rangeRings) {
+      const radii =
+        selectedStation.stationType === 'TDWR' ? [25, 50, 89] : [50, 100, 150, 230];
+      ringsSrc.setData(
+        buildRangeRingsGeoJson(selectedStation.lat, selectedStation.lon, radii),
+      );
+      map.setLayoutProperty(RINGS_LINE, 'visibility', 'visible');
+    } else {
+      map.setLayoutProperty(RINGS_LINE, 'visibility', 'none');
+    }
+  }
+}
+
+function syncOverlaysAndVectors(
+  map: maplibregl.Map,
+  anchor: string | undefined,
+  props: RadarMapProps,
+): void {
+  const {
+    proMode,
+    overlays,
+    stations,
+    selectedStation,
+    alertsGeoJson,
+    spcGeoJson,
+    lsrGeoJson,
+    selectedPin,
+  } = props;
+
+  // Satellite (beneath composite radar frames)
+  const firstCompLayer = map.getLayer(`${COMP_PREFIX}0`) ? `${COMP_PREFIX}0` : anchor;
+  if (overlays.satellite === 'off') {
+    if (map.getLayer(SAT_LAYER)) map.removeLayer(SAT_LAYER);
+    if (map.getSource(SAT_SOURCE)) map.removeSource(SAT_SOURCE);
+  } else {
+    const spec = SATELLITE_LAYERS[overlays.satellite];
+    const existing = map.getSource(SAT_SOURCE) as unknown as { tiles?: string[] } | undefined;
+    if (existing?.tiles?.[0] !== spec.tileUrl) {
+      if (map.getLayer(SAT_LAYER)) map.removeLayer(SAT_LAYER);
+      if (map.getSource(SAT_SOURCE)) map.removeSource(SAT_SOURCE);
+      map.addSource(SAT_SOURCE, {
+        type: 'raster',
+        tiles: [spec.tileUrl],
+        tileSize: 256,
+        maxzoom: 8,
+      });
+      map.addLayer(
+        {
+          id: SAT_LAYER,
+          type: 'raster',
+          source: SAT_SOURCE,
+          paint: {
+            'raster-opacity': spec.opacity,
+            'raster-resampling': 'linear',
+          },
+        },
+        firstCompLayer,
+      );
+    }
+  }
+
+  // NWS Active Alerts
+  const alertsSrc = map.getSource(ALERTS_SOURCE) as maplibregl.GeoJSONSource | undefined;
+  if (alertsSrc && map.getLayer(ALERTS_FILL)) {
+    if (alertsGeoJson) alertsSrc.setData(alertsGeoJson);
+    const vis = overlays.nwsAlerts ? 'visible' : 'none';
+    map.setLayoutProperty(ALERTS_FILL, 'visibility', vis);
+    map.setLayoutProperty(ALERTS_LINE, 'visibility', vis);
+  }
+
+  // SPC Convective Outlook
+  const spcSrc = map.getSource(SPC_SOURCE) as maplibregl.GeoJSONSource | undefined;
+  if (spcSrc && map.getLayer(SPC_FILL)) {
+    if (spcGeoJson) spcSrc.setData(spcGeoJson);
+    const vis = proMode && overlays.spcOutlook ? 'visible' : 'none';
+    map.setLayoutProperty(SPC_FILL, 'visibility', vis);
+    map.setLayoutProperty(SPC_LINE, 'visibility', vis);
+  }
+
+  // Local Storm Reports
+  const lsrSrc = map.getSource(LSR_SOURCE) as maplibregl.GeoJSONSource | undefined;
+  if (lsrSrc && map.getLayer(LSR_LAYER)) {
+    if (lsrGeoJson) lsrSrc.setData(lsrGeoJson);
+    const vis = proMode && overlays.stormReports ? 'visible' : 'none';
+    map.setLayoutProperty(LSR_LAYER, 'visibility', vis);
+  }
+
+  // Radar Domes (shown in Pro mode when toggle is enabled)
+  const stSrc = map.getSource(STATIONS_SOURCE) as maplibregl.GeoJSONSource | undefined;
+  if (stSrc && map.getLayer(STATIONS_DOT)) {
+    stSrc.setData(buildStationsGeoJson(stations, selectedStation?.id ?? null));
+    const vis = proMode && overlays.radarDomes ? 'visible' : 'none';
+    map.setLayoutProperty(STATIONS_GLOW, 'visibility', vis);
+    map.setLayoutProperty(STATIONS_DOT, 'visibility', vis);
+    map.setLayoutProperty(STATIONS_LABEL, 'visibility', vis);
+  }
+
+  // Clicked Location Pin
+  const pinSrc = map.getSource(PIN_SOURCE) as maplibregl.GeoJSONSource | undefined;
+  if (pinSrc) {
+    pinSrc.setData(
+      selectedPin
+        ? {
+            type: 'FeatureCollection',
+            features: [
+              {
+                type: 'Feature',
+                geometry: {
+                  type: 'Point',
+                  coordinates: [selectedPin.lon, selectedPin.lat],
+                },
+                properties: {},
+              },
+            ],
+          }
+        : { type: 'FeatureCollection', features: [] },
+    );
+  }
+}

@@ -1,0 +1,392 @@
+import {
+  AlertTriangle,
+  Cloud,
+  Layers,
+  Loader2,
+  Radio,
+  Radar,
+  Target,
+  X,
+  Zap,
+} from 'lucide-react';
+import { RADAR_PALETTES, buildGradientCss, getMomentColorSpec } from '../data/palettes';
+import { getUniqueElevations } from '../nexrad/level2Parser';
+import type { Level2ScanRef } from '../nexrad/s3Client';
+import type {
+  CompositeMode,
+  Level2Volume,
+  OverlayState,
+  PaletteId,
+  RadarStation,
+  SatelliteMode,
+  SingleSiteProduct,
+  TdwrProduct,
+} from '../types/radar';
+
+interface ProDockProps {
+  compositeMode: CompositeMode;
+  onChangeCompositeMode: (m: CompositeMode) => void;
+  palette: PaletteId;
+  onChangePalette: (p: PaletteId) => void;
+  overlays: OverlayState;
+  onUpdateOverlays: (patch: Partial<OverlayState>) => void;
+  stations: RadarStation[];
+  selectedStation: RadarStation | null;
+  onSelectStation: (station: RadarStation | null) => void;
+  level2Volume: Level2Volume | null;
+  level2Scans: Level2ScanRef[];
+  level2Status: string | null;
+  level2Error: string | null;
+  onSelectScanKey: (key: string) => void;
+  selectedMoment: SingleSiteProduct;
+  onSelectMoment: (m: SingleSiteProduct) => void;
+  selectedElevationDeg: number;
+  onSelectElevationDeg: (deg: number) => void;
+  tdwrProduct: TdwrProduct;
+  onSelectTdwrProduct: (p: TdwrProduct) => void;
+}
+
+const COMPOSITE_OPTIONS: Array<{ id: CompositeMode; label: string; sub: string }> = [
+  { id: 'unified', label: 'Unified Multi-Agency', sub: 'ECCC 1km + NOAA + EU' },
+  { id: 'us-noaa', label: 'NOAA QC Base Refl', sub: 'CONUS · AK · HI · PR' },
+  { id: 'us-ptype', label: 'NOAA Precip Type', sub: 'Rain / Snow / Ice / Mix' },
+  { id: 'us-iem', label: 'IEM NEXRAD N0Q', sub: '5-min US loop' },
+  { id: 'europe-beta', label: 'Europe (Beta)', sub: 'DWD Germany + FMI' },
+];
+
+const QUICK_DOMES = ['KLOT', 'KTLX', 'KOKX', 'KBOX', 'KHGX', 'TORD'];
+
+const ALL_MOMENTS: SingleSiteProduct[] = ['REF', 'VEL', 'RHO', 'ZDR', 'SW', 'PHI'];
+
+export function ProDock(props: ProDockProps) {
+  const {
+    compositeMode,
+    onChangeCompositeMode,
+    palette,
+    onChangePalette,
+    overlays,
+    onUpdateOverlays,
+    stations,
+    selectedStation,
+    onSelectStation,
+    level2Volume,
+    level2Scans,
+    level2Status,
+    level2Error,
+    onSelectScanKey,
+    selectedMoment,
+    onSelectMoment,
+    selectedElevationDeg,
+    onSelectElevationDeg,
+    tdwrProduct,
+    onSelectTdwrProduct,
+  } = props;
+
+  const uniqueElevs = level2Volume ? getUniqueElevations(level2Volume).slice(0, 8) : [];
+  const volumeMoments = new Set<SingleSiteProduct>();
+  if (level2Volume) {
+    for (const t of level2Volume.tilts) {
+      for (const m of t.availableMoments) volumeMoments.add(m);
+    }
+  }
+
+  return (
+    <aside className="pro-dock glass-surface" aria-label="Pro meteorology controls">
+      <div className="pro-section">
+        <div className="pro-section-head">
+          <span className="pro-section-title">
+            <Radio size={14} aria-hidden="true" />
+            Single-Site Raw Radar
+          </span>
+          {selectedStation && (
+            <button
+              type="button"
+              className="text-action-btn"
+              onClick={() => onSelectStation(null)}
+            >
+              <X size={13} /> Exit Dome
+            </button>
+          )}
+        </div>
+
+        {!selectedStation ? (
+          <div className="dome-empty">
+            <p className="pro-hint">
+              Click any dome on the map (cyan = WSR-88D Level II, violet = FAA TDWR) or
+              inspect a live site:
+            </p>
+            <div className="chip-row">
+              {QUICK_DOMES.map((code) => {
+                const st = stations.find((s) => s.id === code);
+                if (!st) return null;
+                return (
+                  <button
+                    key={code}
+                    type="button"
+                    className={`dome-chip ${st.stationType === 'TDWR' ? 'is-tdwr' : ''}`}
+                    onClick={() => onSelectStation(st)}
+                    title={`${st.name}, ${st.state} (${st.stationType})`}
+                  >
+                    {code}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        ) : (
+          <div className="station-active-box">
+            <div className="station-title-row">
+              <div>
+                <div className="station-code-line">
+                  <strong>{selectedStation.id}</strong>
+                  <span
+                    className={`micro-badge ${selectedStation.stationType === 'TDWR' ? 'is-purple' : ''}`}
+                  >
+                    {selectedStation.stationType}
+                  </span>
+                  {level2Volume?.vcp && (
+                    <span className="micro-badge">VCP {level2Volume.vcp}</span>
+                  )}
+                </div>
+                <div className="station-sub">
+                  {selectedStation.name}
+                  {selectedStation.state ? `, ${selectedStation.state}` : ''} ·{' '}
+                  {selectedStation.elevationM}m
+                </div>
+              </div>
+            </div>
+
+            {selectedStation.stationType === 'WSR-88D' ? (
+              <>
+                {level2Status && (
+                  <div className="decode-status">
+                    <Loader2 size={14} className="spin" />
+                    <span>{level2Status}</span>
+                  </div>
+                )}
+
+                {level2Error && (
+                  <div className="decode-error" role="alert">
+                    <AlertTriangle size={14} />
+                    <span>{level2Error}</span>
+                  </div>
+                )}
+
+                {/* Moment product tabs */}
+                <div className="pro-sublabel">Radar Moment (Browser-Decoded L2)</div>
+                <div className="moment-grid">
+                  {ALL_MOMENTS.map((m) => {
+                    const spec = getMomentColorSpec(m, palette);
+                    const available = !level2Volume || volumeMoments.has(m);
+                    return (
+                      <button
+                        key={m}
+                        type="button"
+                        disabled={!available}
+                        className={`moment-btn ${selectedMoment === m ? 'is-active' : ''}`}
+                        onClick={() => onSelectMoment(m)}
+                        title={spec.description}
+                      >
+                        <span className="moment-code">{spec.shortLabel}</span>
+                        <span className="moment-unit">{spec.unit}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {/* Elevation Tilt Pills */}
+                {uniqueElevs.length > 0 && (
+                  <>
+                    <div className="pro-sublabel">Elevation Tilt Angle</div>
+                    <div className="chip-row">
+                      {uniqueElevs.map((deg) => (
+                        <button
+                          key={deg}
+                          type="button"
+                          className={`tilt-chip ${Math.abs(selectedElevationDeg - deg) < 0.18 ? 'is-active' : ''}`}
+                          onClick={() => onSelectElevationDeg(deg)}
+                        >
+                          {deg.toFixed(1)}°
+                        </button>
+                      ))}
+                    </div>
+                  </>
+                )}
+
+                {/* Recent S3 Volume Scans */}
+                {level2Scans.length > 1 && (
+                  <>
+                    <div className="pro-sublabel">NOAA S3 Volume Scan</div>
+                    <select
+                      className="scan-select"
+                      aria-label="Select NEXRAD Level II scan time"
+                      value={level2Volume?.scanKey ?? level2Scans[level2Scans.length - 1]?.key}
+                      onChange={(e) => onSelectScanKey(e.target.value)}
+                    >
+                      {[...level2Scans].reverse().map((sc, i) => (
+                        <option key={sc.key} value={sc.key}>
+                          {sc.label} {i === 0 ? '(Latest)' : ''} ·{' '}
+                          {(sc.size / 1048576).toFixed(1)} MB
+                        </option>
+                      ))}
+                    </select>
+                  </>
+                )}
+              </>
+            ) : (
+              <>
+                <div className="pro-sublabel">FAA Airport C-Band Product</div>
+                <div className="segmented-2">
+                  <button
+                    type="button"
+                    className={`seg-btn ${tdwrProduct === 'bref1' ? 'is-active' : ''}`}
+                    onClick={() => onSelectTdwrProduct('bref1')}
+                  >
+                    Reflectivity
+                  </button>
+                  <button
+                    type="button"
+                    className={`seg-btn ${tdwrProduct === 'bvel' ? 'is-active' : ''}`}
+                    onClick={() => onSelectTdwrProduct('bvel')}
+                  >
+                    Base Velocity
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Composite Feed Selector */}
+      <div className="pro-section">
+        <div className="pro-section-head">
+          <span className="pro-section-title">
+            <Radar size={14} aria-hidden="true" />
+            Composite Network
+          </span>
+        </div>
+        <div className="composite-list">
+          {COMPOSITE_OPTIONS.map((opt) => (
+            <button
+              key={opt.id}
+              type="button"
+              className={`composite-item ${compositeMode === opt.id ? 'is-active' : ''}`}
+              onClick={() => onChangeCompositeMode(opt.id)}
+            >
+              <span className="composite-label">{opt.label}</span>
+              <span className="composite-sub">{opt.sub}</span>
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* GOES Satellite */}
+      <div className="pro-section">
+        <div className="pro-section-head">
+          <span className="pro-section-title">
+            <Cloud size={14} aria-hidden="true" />
+            GOES-19 Satellite
+          </span>
+        </div>
+        <div className="segmented-4">
+          {(
+            [
+              ['off', 'Off'],
+              ['ir', 'IR'],
+              ['vis', 'Vis'],
+              ['wv', 'WV'],
+            ] as Array<[SatelliteMode, string]>
+          ).map(([val, lbl]) => (
+            <button
+              key={val}
+              type="button"
+              className={`seg-btn ${overlays.satellite === val ? 'is-active' : ''}`}
+              onClick={() => onUpdateOverlays({ satellite: val })}
+            >
+              {lbl}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* Severe & Station Overlays */}
+      <div className="pro-section">
+        <div className="pro-section-head">
+          <span className="pro-section-title">
+            <Layers size={14} aria-hidden="true" />
+            Overlays
+          </span>
+        </div>
+        <div className="overlay-toggles">
+          <button
+            type="button"
+            className={`overlay-chip ${overlays.nwsAlerts ? 'is-on' : ''}`}
+            onClick={() => onUpdateOverlays({ nwsAlerts: !overlays.nwsAlerts })}
+            aria-pressed={overlays.nwsAlerts}
+          >
+            <AlertTriangle size={13} /> NWS Warnings
+          </button>
+          <button
+            type="button"
+            className={`overlay-chip ${overlays.spcOutlook ? 'is-on' : ''}`}
+            onClick={() => onUpdateOverlays({ spcOutlook: !overlays.spcOutlook })}
+            aria-pressed={overlays.spcOutlook}
+          >
+            <Zap size={13} /> SPC Day 1
+          </button>
+          <button
+            type="button"
+            className={`overlay-chip ${overlays.stormReports ? 'is-on' : ''}`}
+            onClick={() => onUpdateOverlays({ stormReports: !overlays.stormReports })}
+            aria-pressed={overlays.stormReports}
+          >
+            <Target size={13} /> Storm Reports
+          </button>
+          <button
+            type="button"
+            className={`overlay-chip ${overlays.radarDomes ? 'is-on' : ''}`}
+            onClick={() => onUpdateOverlays({ radarDomes: !overlays.radarDomes })}
+            aria-pressed={overlays.radarDomes}
+          >
+            <Radio size={13} /> Radar Domes
+          </button>
+          <button
+            type="button"
+            className={`overlay-chip ${overlays.rangeRings ? 'is-on' : ''}`}
+            onClick={() => onUpdateOverlays({ rangeRings: !overlays.rangeRings })}
+            aria-pressed={overlays.rangeRings}
+          >
+            <Radar size={13} /> Range Rings
+          </button>
+        </div>
+      </div>
+
+      {/* Color Table */}
+      <div className="pro-section">
+        <div className="pro-section-head">
+          <span className="pro-section-title">Color Table</span>
+        </div>
+        <div className="palette-grid">
+          {(Object.keys(RADAR_PALETTES) as PaletteId[]).map((pid) => {
+            const p = RADAR_PALETTES[pid];
+            return (
+              <button
+                key={pid}
+                type="button"
+                className={`palette-card ${palette === pid ? 'is-active' : ''}`}
+                onClick={() => onChangePalette(pid)}
+              >
+                <span
+                  className="palette-swatch"
+                  style={{ background: buildGradientCss(p.rainStops, 0, 75) }}
+                />
+                <span className="palette-name">{p.name}</span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+    </aside>
+  );
+}

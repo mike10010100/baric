@@ -1,0 +1,61 @@
+import type { RegionPreset } from '../types/radar';
+
+export const REGION_PRESETS: RegionPreset[] = [
+  {
+    id: 'north-america',
+    label: 'North America',
+    shortLabel: 'N. America',
+    center: [-96.5, 43.2],
+    zoom: 3.7,
+    suggestedComposite: 'unified',
+  },
+  {
+    id: 'us-conus',
+    label: 'United States',
+    shortLabel: 'US',
+    center: [-96.2, 38.6],
+    zoom: 4.35,
+    suggestedComposite: 'unified',
+  },
+  {
+    id: 'canada',
+    label: 'Canada',
+    shortLabel: 'Canada',
+    center: [-96.0, 53.8],
+    zoom: 3.85,
+    suggestedComposite: 'unified',
+  },
+  {
+    id: 'alaska',
+    label: 'Alaska',
+    shortLabel: 'Alaska',
+    center: [-150.5, 62.6],
+    zoom: 4.6,
+    suggestedComposite: 'unified',
+  },
+  {
+    id: 'hawaii',
+    label: 'Hawaii',
+    shortLabel: 'Hawaii',
+    center: [-157.5, 20.8],
+    zoom: 6.5,
+    suggestedComposite: 'unified',
+  },
+  {
+    id: 'caribbean',
+    label: 'Caribbean & PR',
+    shortLabel: 'Caribbean',
+    center: [-66.5, 18.2],
+    zoom: 6.8,
+    suggestedComposite: 'unified',
+  },
+  {
+    id: 'europe',
+    label: 'Europe (DWD + FMI)',
+    shortLabel: 'Europe',
+    center: [14.5, 55.2],
+    zoom: 4.45,
+    badge: 'Beta',
+    suggestedComposite: 'unified',
+  },
+];
