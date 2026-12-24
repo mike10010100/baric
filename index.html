@@ -6,17 +6,26 @@
     <meta name="color-scheme" content="light dark" />
     <script>
       try {
-        var saved = localStorage.getItem('radome:color-scheme');
+        var saved =
+          localStorage.getItem('oktas:color-scheme') ||
+          localStorage.getItem('radome:color-scheme');
         if (saved === 'light' || saved === 'dark') {
           document.querySelector('meta[name="color-scheme"]').content = saved;
         }
       } catch (e) {}
     </script>
-    <title>Radome — Open Multi-Agency Weather Radar</title>
+    <title>Oktas — Open Multi-Agency Weather Radar</title>
     <meta
       name="description"
-      content="Free, zero-backend North America & global weather radar combining NOAA NEXRAD Level II, FAA TDWR, ECCC Canada, GOES Satellite, and NWS Alerts in your browser."
+      content="Oktas (oktas.app): Free, zero-backend North America & global weather radar combining NOAA NEXRAD Level II, FAA TDWR, ECCC Canada, NOAA HRRR +6h Forecast, animated wind streamlines, GOES Satellite, and NWS Alerts in your browser."
     />
+    <meta property="og:title" content="Oktas — Open Multi-Agency Weather Radar" />
+    <meta
+      property="og:description"
+      content="Free, open, zero-backend weather radar combining NOAA, ECCC Canada, DWD, FMI, 60 FPS optical-flow nowcasts, HRRR +6h forecasts, wind streamlines, and live NEXRAD Level II sweeps."
+    />
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content="https://oktas.app" />
     <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
     <link rel="preconnect" href="https://tiles.openfreemap.org" crossorigin />
     <link rel="preconnect" href="https://geo.weather.gc.ca" crossorigin />

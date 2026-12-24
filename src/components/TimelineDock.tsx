@@ -179,7 +179,7 @@ export function TimelineDock(props: TimelineDockProps) {
           <input
             ref={sliderRef}
             type="range"
-            className="radome-range timeline-range"
+            className="oktas-range timeline-range"
             min={0}
             max={maxIdx}
             step={1}
@@ -215,56 +215,58 @@ export function TimelineDock(props: TimelineDockProps) {
             </span>
             <span className="time-utc">{formatUtcTime(displayTs)}</span>
           </div>
-          {isBuffering ? (
-            <span className="buffer-pill" title="Buffering historical radar frames">
-              <Loader2 size={10} className="spin" />
-              {readyCount}/{frames.length}
-            </span>
-          ) : isForecastFrame && activeFrame?.kind === 'nowcast' ? (
-            <span
-              className="forecast-pill is-nowcast"
-              title="Browser Optical-Flow Nowcast extrapolated directly from live radar scans"
-            >
-              FLOW {forecastDeltaLabel}
-            </span>
-          ) : isForecastFrame && activeFrame?.kind === 'hrrr' ? (
-            <span
-              className="forecast-pill is-hrrr"
-              title={`NOAA HRRR 3 km Physics-Model Forecast${hrrrRunShort ? ` (${hrrrRunShort} run)` : ''}`}
-            >
-              HRRR {forecastDeltaLabel}
-            </span>
-          ) : activeFrame?.isLive && !isSingleWsr ? (
-            <span className="live-pill">LIVE</span>
-          ) : (
-            <span className="delta-pill">-{minsDelta}m</span>
-          )}
-          {!isSingleWsr && !isBuffering && !isForecastFrame && (
-            <span
-              className={`quality-pill is-${radarQuality}`}
-              aria-live="polite"
-              title={
-                radarQuality === 'hd'
-                  ? 'Full-resolution 512px HD radar loaded'
+          <div className="timeline-status-slot">
+            {isBuffering ? (
+              <span className="buffer-pill" title="Buffering historical radar frames">
+                <Loader2 size={10} className="spin" />
+                {readyCount}/{frames.length}
+              </span>
+            ) : isForecastFrame && activeFrame?.kind === 'nowcast' ? (
+              <span
+                className="forecast-pill is-nowcast"
+                title="Browser Optical-Flow Nowcast extrapolated directly from live radar scans"
+              >
+                FLOW {forecastDeltaLabel}
+              </span>
+            ) : isForecastFrame && activeFrame?.kind === 'hrrr' ? (
+              <span
+                className="forecast-pill is-hrrr"
+                title={`NOAA HRRR 3 km Physics-Model Forecast${hrrrRunShort ? ` (${hrrrRunShort} run)` : ''}`}
+              >
+                HRRR {forecastDeltaLabel}
+              </span>
+            ) : activeFrame?.isLive && !isSingleWsr ? (
+              <span className="live-pill">LIVE</span>
+            ) : (
+              <span className="delta-pill">-{minsDelta}m</span>
+            )}
+            {!isSingleWsr && !isBuffering && !isForecastFrame && (
+              <span
+                className={`quality-pill is-${radarQuality}`}
+                aria-live="polite"
+                title={
+                  radarQuality === 'hd'
+                    ? 'Full-resolution 512px HD radar loaded'
+                    : radarQuality === 'sharpening'
+                      ? 'Fast preview visible — streaming crisp 512px HD tiles'
+                      : radarQuality === 'preview'
+                        ? 'Playing smooth 60 FPS radar loop (pauses sharpen to 512px HD)'
+                        : 'Loading live radar tiles'
+                }
+              >
+                {(radarQuality === 'loading' || radarQuality === 'sharpening') && (
+                  <Loader2 size={10} className="spin" aria-hidden="true" />
+                )}
+                {radarQuality === 'hd'
+                  ? 'HD'
                   : radarQuality === 'sharpening'
-                    ? 'Fast preview visible — streaming crisp 512px HD tiles'
+                    ? 'SD→HD'
                     : radarQuality === 'preview'
-                      ? 'Playing smooth 60 FPS radar loop (pauses sharpen to 512px HD)'
-                      : 'Loading live radar tiles'
-              }
-            >
-              {(radarQuality === 'loading' || radarQuality === 'sharpening') && (
-                <Loader2 size={10} className="spin" aria-hidden="true" />
-              )}
-              {radarQuality === 'hd'
-                ? 'HD'
-                : radarQuality === 'sharpening'
-                  ? 'SD→HD'
-                  : radarQuality === 'preview'
-                    ? 'LOOP'
-                    : 'SYNC'}
-            </span>
-          )}
+                      ? 'LOOP'
+                      : 'SYNC'}
+              </span>
+            )}
+          </div>
           {!isSingleWsr && (
             <button
               type="button"

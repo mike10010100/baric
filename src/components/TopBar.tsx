@@ -181,41 +181,62 @@ export function TopBar(props: TopBarProps) {
     REGION_PRESETS.find((r) => r.id === activeRegionId) ?? REGION_PRESETS[0];
 
   return (
-    <header className="radome-topbar" aria-label="Primary controls">
+    <header className="oktas-topbar" aria-label="Primary controls">
       {/* Brand + Search Cluster */}
       <div className="glass-pill brand-search-cluster">
-        <div className="brand-mark" title="Radome — Open Multi-Agency Weather Radar">
+        <div className="brand-mark" title="Oktas — Open Multi-Agency Weather Radar (oktas.app)">
           <svg
             className="brand-svg"
             viewBox="0 0 32 32"
             fill="none"
             aria-hidden="true"
           >
+            {/* Outer sky-dome ring divided into 8 oktas */}
             <circle
               cx="16"
               cy="16"
-              r="12"
+              r="12.2"
               stroke="currentColor"
-              strokeOpacity="0.32"
-              strokeWidth="1.5"
+              strokeOpacity="0.34"
+              strokeWidth="1.4"
             />
-            <circle
-              cx="16"
-              cy="16"
-              r="7.5"
-              stroke="currentColor"
-              strokeOpacity="0.45"
-              strokeWidth="1.2"
+            {/* 3/8 okta clockwise sweep wedges */}
+            <path
+              d="M16 16 L16 3.8 A12.2 12.2 0 0 1 24.63 7.37 Z"
+              fill="currentColor"
+              fillOpacity="0.2"
             />
             <path
-              d="M16 16 L24.5 7.5 A12 12 0 0 1 28 16 Z"
+              d="M16 16 L24.63 7.37 A12.2 12.2 0 0 1 28.2 16 Z"
               fill="currentColor"
-              fillOpacity="0.48"
+              fillOpacity="0.4"
             />
-            <circle cx="16" cy="16" r="2.6" fill="currentColor" />
+            <path
+              d="M16 16 L28.2 16 A12.2 12.2 0 0 1 24.63 24.63 Z"
+              fill="currentColor"
+              fillOpacity="0.68"
+            />
+            {/* 8-okta radial tick axes */}
+            <g stroke="currentColor" strokeOpacity="0.24" strokeWidth="0.9">
+              <line x1="16" y1="3.8" x2="16" y2="28.2" />
+              <line x1="3.8" y1="16" x2="28.2" y2="16" />
+              <line x1="7.37" y1="7.37" x2="24.63" y2="24.63" />
+              <line x1="24.63" y1="7.37" x2="7.37" y2="24.63" />
+            </g>
+            {/* Leading sweep beam & core */}
+            <line
+              x1="16"
+              y1="16"
+              x2="24.63"
+              y2="24.63"
+              stroke="currentColor"
+              strokeWidth="1.5"
+              strokeLinecap="round"
+            />
+            <circle cx="16" cy="16" r="2.5" fill="currentColor" />
           </svg>
           <div className="brand-text">
-            <span className="brand-name">Radome</span>
+            <span className="brand-name">Oktas</span>
             <span className="brand-status">
               <span
                 className={`status-dot ${isLoading ? 'is-loading' : 'is-live'}`}
@@ -403,7 +424,7 @@ export function TopBar(props: TopBarProps) {
         <button
           type="button"
           className="icon-btn"
-          popoverTarget="radome-settings-popover"
+          popoverTarget="oktas-settings-popover"
           aria-label="Appearance and radar settings"
           title="Appearance, units & data sources"
         >
@@ -413,7 +434,7 @@ export function TopBar(props: TopBarProps) {
 
       {/* Native top-layer Settings Popover */}
       <div
-        id="radome-settings-popover"
+        id="oktas-settings-popover"
         popover="auto"
         className="settings-popover glass-surface"
         aria-label="Settings and open data sources"
@@ -423,7 +444,7 @@ export function TopBar(props: TopBarProps) {
           <button
             type="button"
             className="icon-mini-btn"
-            popoverTarget="radome-settings-popover"
+            popoverTarget="oktas-settings-popover"
             popoverTargetAction="hide"
             aria-label="Close settings"
           >
@@ -481,16 +502,16 @@ export function TopBar(props: TopBarProps) {
 
         <div className="setting-group">
           <div className="setting-label-row">
-            <label htmlFor="radome-opacity-slider" className="setting-label">
+            <label htmlFor="oktas-opacity-slider" className="setting-label">
               Radar Opacity
             </label>
             <span className="mono-val">{Math.round(radarOpacity * 100)}%</span>
           </div>
           <input
             ref={opacityRef}
-            id="radome-opacity-slider"
+            id="oktas-opacity-slider"
             type="range"
-            className="radome-range"
+            className="oktas-range"
             min={20}
             max={100}
             step={5}

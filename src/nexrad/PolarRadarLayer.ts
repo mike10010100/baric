@@ -120,7 +120,7 @@ export interface PolarSweepInput {
  * instant palette swaps, and 60 FPS pan/zoom.
  */
 export class PolarRadarLayer implements maplibregl.CustomLayerInterface {
-  readonly id = 'radome-polar-l2';
+  readonly id = 'oktas-polar-l2';
   readonly type = 'custom' as const;
   readonly renderingMode = '2d' as const;
 

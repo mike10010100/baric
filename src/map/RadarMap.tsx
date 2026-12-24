@@ -9,9 +9,9 @@ import { selectSweepForMoment } from '../nexrad/level2Parser';
 import { buildRangeRingsGeoJson, samplePolarTilt } from '../nexrad/polarMath';
 import { SATELLITE_LAYERS } from '../providers/satellite';
 import {
-  buildRadomeTileUrl,
+  buildOktasTileUrl,
   onTileFieldCached,
-  registerRadomeTileProtocol,
+  registerOktasTileProtocol,
   sampleCompositeAt,
 } from '../providers/tileHarmonizer';
 import {
@@ -90,33 +90,33 @@ interface RadarMapProps {
   onQualityChange: (quality: RadarQualityState) => void;
 }
 
-const COMP_PREFIX = 'radome-comp-frame-';
-const CA_PREFIX = 'radome-ca-frame-';
-const HIRES_ACTIVE = 'radome-comp-hires';
-const SAT_SOURCE = 'radome-satellite-src';
-const SAT_LAYER = 'radome-satellite-layer';
-const TDWR_SOURCE = 'radome-tdwr-src';
-const TDWR_LAYER = 'radome-tdwr-layer';
-const SPC_SOURCE = 'radome-spc-src';
-const SPC_FILL = 'radome-spc-fill';
-const SPC_LINE = 'radome-spc-line';
-const ALERTS_SOURCE = 'radome-alerts-src';
-const ALERTS_FILL = 'radome-alerts-fill';
-const ALERTS_LINE = 'radome-alerts-line';
-const RINGS_SOURCE = 'radome-rings-src';
-const RINGS_LINE = 'radome-rings-line';
-const LSR_SOURCE = 'radome-lsr-src';
-const LSR_LAYER = 'radome-lsr-layer';
-const STATIONS_SOURCE = 'radome-stations-src';
-const STATIONS_GLOW = 'radome-stations-glow';
-const STATIONS_DOT = 'radome-stations-dot';
-const STATIONS_LABEL = 'radome-stations-label';
-const USER_LOC_SOURCE = 'radome-user-loc-src';
-const USER_LOC_PULSE = 'radome-user-loc-pulse';
-const USER_LOC_DOT = 'radome-user-loc-dot';
-const PIN_SOURCE = 'radome-pin-src';
-const PIN_RING = 'radome-pin-ring';
-const PIN_DOT = 'radome-pin-dot';
+const COMP_PREFIX = 'oktas-comp-frame-';
+const CA_PREFIX = 'oktas-ca-frame-';
+const HIRES_ACTIVE = 'oktas-comp-hires';
+const SAT_SOURCE = 'oktas-satellite-src';
+const SAT_LAYER = 'oktas-satellite-layer';
+const TDWR_SOURCE = 'oktas-tdwr-src';
+const TDWR_LAYER = 'oktas-tdwr-layer';
+const SPC_SOURCE = 'oktas-spc-src';
+const SPC_FILL = 'oktas-spc-fill';
+const SPC_LINE = 'oktas-spc-line';
+const ALERTS_SOURCE = 'oktas-alerts-src';
+const ALERTS_FILL = 'oktas-alerts-fill';
+const ALERTS_LINE = 'oktas-alerts-line';
+const RINGS_SOURCE = 'oktas-rings-src';
+const RINGS_LINE = 'oktas-rings-line';
+const LSR_SOURCE = 'oktas-lsr-src';
+const LSR_LAYER = 'oktas-lsr-layer';
+const STATIONS_SOURCE = 'oktas-stations-src';
+const STATIONS_GLOW = 'oktas-stations-glow';
+const STATIONS_DOT = 'oktas-stations-dot';
+const STATIONS_LABEL = 'oktas-stations-label';
+const USER_LOC_SOURCE = 'oktas-user-loc-src';
+const USER_LOC_PULSE = 'oktas-user-loc-pulse';
+const USER_LOC_DOT = 'oktas-user-loc-dot';
+const PIN_SOURCE = 'oktas-pin-src';
+const PIN_RING = 'oktas-pin-ring';
+const PIN_DOT = 'oktas-pin-dot';
 
 function computeContiguousLoopRange(
   ready: Set<number>,
@@ -248,7 +248,7 @@ export function RadarMap(props: RadarMapProps) {
 
   // 1. Initialize MapLibre once
   useEffect(() => {
-    registerRadomeTileProtocol();
+    registerOktasTileProtocol();
     if (!containerRef.current) return;
 
     const map = new maplibregl.Map({
@@ -1040,7 +1040,7 @@ export function RadarMap(props: RadarMapProps) {
   return (
     <div
       ref={containerRef}
-      className="radome-map-canvas"
+      className="oktas-map-canvas"
       role="application"
       aria-label="Interactive North America and global weather radar map"
     />
@@ -1353,10 +1353,10 @@ function syncCompositeLayers(
   if (frames.length === 0) return;
 
   const resampling = smoothRadar ? 'linear' : 'nearest';
-  const beforeLayer = map.getLayer('radome-gpu-composite')
-    ? 'radome-gpu-composite'
-    : map.getLayer('radome-polar-l2')
-      ? 'radome-polar-l2'
+  const beforeLayer = map.getLayer('oktas-gpu-composite')
+    ? 'oktas-gpu-composite'
+    : map.getLayer('oktas-polar-l2')
+      ? 'oktas-polar-l2'
       : anchor;
 
   // Dim composite slightly when a single-site radar is actively overlaid in Pro mode
@@ -1380,7 +1380,7 @@ function syncCompositeLayers(
     const id = `${COMP_PREFIX}${i}`;
     // Progressive resolution: use fast 256px for loop frames (buffers ~2x faster!),
     // while the paused/active frame upgrades seamlessly via HIRES_ACTIVE at 512px below!
-    const tileUrl = buildRadomeTileUrl(
+    const tileUrl = buildOktasTileUrl(
       compositeMode,
       palette,
       frame.isoTime,
@@ -1454,7 +1454,7 @@ function syncCompositeLayers(
   const activeFrame = frames[activeFrameIndex];
   const wantHires = !isPlaying && activeFrame != null && activeFrame.kind === 'observed';
   if (wantHires && activeFrame) {
-    const hiUrl = buildRadomeTileUrl(
+    const hiUrl = buildOktasTileUrl(
       compositeMode,
       palette,
       activeFrame.isoTime,
@@ -1527,7 +1527,7 @@ function syncCompositeLayers(
     for (let i = 0; i < frames.length; i++) {
       const frame = frames[i];
       const id = `${CA_PREFIX}${i}`;
-      const caUrl = buildRadomeTileUrl(
+      const caUrl = buildOktasTileUrl(
         'canada-eccc',
         palette,
         frame.isoTime,

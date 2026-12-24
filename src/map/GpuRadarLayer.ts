@@ -194,7 +194,7 @@ const GPU_PAD_PX = 16;
  *   reset or jerk the 60 FPS Liquid Flow playhead backwards!
  */
 export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
-  readonly id = 'radome-gpu-composite';
+  readonly id = 'oktas-gpu-composite';
   readonly type = 'custom' as const;
   readonly renderingMode = '2d' as const;
 

@@ -23,7 +23,7 @@ import {
   fetchRadarTimeline,
   type HrrrRunMeta,
 } from './providers/registry';
-import { clearRadomeTileCache } from './providers/tileHarmonizer';
+import { clearOktasTileCache } from './providers/tileHarmonizer';
 import { fetchPointWeather } from './providers/weather';
 import type {
   ColorSchemePreference,
@@ -46,12 +46,15 @@ import type {
   WindAltitude,
 } from './types/radar';
 
-const SCHEME_KEY = 'radome:color-scheme';
-const LOCATION_KEY = 'radome:user-location';
+const SCHEME_KEY = 'oktas:color-scheme';
+const LEGACY_SCHEME_KEY = 'radome:color-scheme';
+const LOCATION_KEY = 'oktas:user-location';
+const LEGACY_LOCATION_KEY = 'radome:user-location';
 
 function readSavedLocation(): { lat: number; lon: number } | null {
   try {
-    const raw = localStorage.getItem(LOCATION_KEY);
+    const raw =
+      localStorage.getItem(LOCATION_KEY) ?? localStorage.getItem(LEGACY_LOCATION_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as { lat?: number; lon?: number };
     if (
@@ -70,7 +73,8 @@ function readSavedLocation(): { lat: number; lon: number } | null {
 
 function readInitialColorScheme(): ColorSchemePreference {
   try {
-    const saved = localStorage.getItem(SCHEME_KEY);
+    const saved =
+      localStorage.getItem(SCHEME_KEY) ?? localStorage.getItem(LEGACY_SCHEME_KEY);
     if (saved === 'dark' || saved === 'light') return saved;
   } catch {
     // Ignore restricted storage
@@ -229,7 +233,7 @@ export function App() {
   const refreshLiveFeeds = useCallback(async (clearCache = false) => {
     if (clearCache) {
       setTimelineLoading(true);
-      clearRadomeTileCache();
+      clearOktasTileCache();
     }
     try {
       const nextFrames = await fetchRadarTimeline(10);
@@ -633,7 +637,7 @@ export function App() {
   ]);
 
   return (
-    <main className="radome-shell">
+    <main className="oktas-shell">
       <RadarMap
         theme={resolvedTheme}
         initialCenter={
