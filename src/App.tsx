@@ -27,6 +27,7 @@ import type {
   OverlayState,
   PaletteId,
   PointWeather,
+  RadarQualityState,
   RadarStation,
   RegionPreset,
   ResolvedTheme,
@@ -106,6 +107,8 @@ export function App() {
   const [activeFrameIndex, setActiveFrameIndex] = useState(9);
   const [isPlaying, setIsPlaying] = useState(false);
   const [loopPrimed, setLoopPrimed] = useState(false);
+  const [canadaLoopPrimed, setCanadaLoopPrimed] = useState(false);
+  const [radarQuality, setRadarQuality] = useState<RadarQualityState>('loading');
   const [readyFrames, setReadyFrames] = useState<number[]>([]);
   const [speed, setSpeed] = useState<number>(1);
   const [timelineLoading, setTimelineLoading] = useState(false);
@@ -337,10 +340,37 @@ export function App() {
   const readySetRef = useRef<Set<number>>(new Set());
   readySetRef.current = new Set(readyFrames);
 
+  // Gentle, API-respectful background loop pre-warming for fast HTTP/2 NOAA OpenGeo feeds only.
+  // Waits until live 512px HD radar & initial geolocation settle, and keeps HTTP/1.1 ECCC Canada
+  // strictly on active-frame-only until the user explicitly clicks Play or scrubs!
+  useEffect(() => {
+    const isFastHttp2Mode =
+      compositeMode === 'unified' ||
+      compositeMode === 'us-noaa' ||
+      compositeMode === 'us-ptype';
+    if (
+      !isFastHttp2Mode ||
+      loopPrimed ||
+      isPlaying ||
+      locating ||
+      radarQuality !== 'hd' ||
+      frames.length <= 1
+    ) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      if (pageVisibleRef.current) {
+        setLoopPrimed(true);
+      }
+    }, 1500);
+    return () => clearTimeout(timer);
+  }, [compositeMode, loopPrimed, isPlaying, locating, radarQuality, frames.length]);
+
   // Buffered playback timer — NEVER steps onto a blank unloaded frame!
   useEffect(() => {
     if (!isPlaying || frames.length <= 1) return;
     setLoopPrimed(true);
+    setCanadaLoopPrimed(true);
     const baseMs = 520 / speed;
     const id = window.setInterval(() => {
       if (!pageVisibleRef.current) return;
@@ -366,16 +396,19 @@ export function App() {
       if (e.code === 'Space') {
         e.preventDefault();
         setLoopPrimed(true);
+        setCanadaLoopPrimed(true);
         setIsPlaying((p) => !p);
       } else if (e.key === 'ArrowLeft') {
         e.preventDefault();
         setIsPlaying(false);
         setLoopPrimed(true);
+        setCanadaLoopPrimed(true);
         setActiveFrameIndex((idx) => (idx <= 0 ? Math.max(0, frames.length - 1) : idx - 1));
       } else if (e.key === 'ArrowRight') {
         e.preventDefault();
         setIsPlaying(false);
         setLoopPrimed(true);
+        setCanadaLoopPrimed(true);
         setActiveFrameIndex((idx) => (idx >= frames.length - 1 ? 0 : idx + 1));
       } else if (e.key.toLowerCase() === 'p' && !e.metaKey && !e.ctrlKey) {
         setProMode((v) => !v);
@@ -448,6 +481,9 @@ export function App() {
     setActiveRegionId(region.id);
     if (region.suggestedComposite) {
       setCompositeMode(region.suggestedComposite);
+      setIsPlaying(false);
+      setLoopPrimed(false);
+      setCanadaLoopPrimed(false);
     }
     setCameraCommand({
       center: region.center,
@@ -566,6 +602,7 @@ export function App() {
         activeFrameIndex={activeFrameIndex}
         isPlaying={isPlaying}
         loopPrimed={loopPrimed}
+        canadaLoopPrimed={canadaLoopPrimed}
         proMode={proMode}
         overlays={overlays}
         stations={stations}
@@ -586,13 +623,14 @@ export function App() {
         onSelectAlert={setActiveAlert}
         onTelemetryChange={setTelemetry}
         onFrameReadinessChange={setReadyFrames}
+        onQualityChange={setRadarQuality}
       />
 
       <TopBar
         proMode={proMode}
         onTogglePro={() => setProMode((v) => !v)}
         statusLabel={statusLabel}
-        isLoading={timelineLoading || Boolean(level2Status)}
+        isLoading={timelineLoading || Boolean(level2Status) || radarQuality === 'loading'}
         stations={stations}
         activeRegionId={activeRegionId}
         onSelectRegion={handleSelectRegion}
@@ -623,6 +661,9 @@ export function App() {
           compositeMode={compositeMode}
           onChangeCompositeMode={(m) => {
             setCompositeMode(m);
+            setIsPlaying(false);
+            setLoopPrimed(false);
+            setCanadaLoopPrimed(false);
             if (m === 'europe-beta') {
               setActiveRegionId('europe');
               setCameraCommand({ center: [14.5, 55.2], zoom: 4.45, nonce: Date.now() });
@@ -673,14 +714,17 @@ export function App() {
         activeIndex={activeFrameIndex}
         isPlaying={isPlaying}
         readyCount={readyFrames.length}
+        radarQuality={radarQuality}
         speed={speed}
         onTogglePlay={() => {
           setLoopPrimed(true);
+          setCanadaLoopPrimed(true);
           setIsPlaying((p) => !p);
         }}
         onChangeIndex={(idx) => {
           setIsPlaying(false);
           setLoopPrimed(true);
+          setCanadaLoopPrimed(true);
           setActiveFrameIndex(idx);
         }}
         onCycleSpeed={() =>

@@ -20,6 +20,8 @@ export type SatelliteMode = 'off' | 'ir' | 'vis' | 'wv';
 
 export type UnitsSystem = 'imperial' | 'metric';
 
+export type RadarQualityState = 'loading' | 'preview' | 'sharpening' | 'hd';
+
 export interface RadarStation {
   id: string;
   name: string;
