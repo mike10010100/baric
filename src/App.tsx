@@ -16,7 +16,7 @@ import {
   fetchSpcDay1Outlook,
   findAlertsAtPoint,
 } from './providers/alerts';
-import { fetchRadarTimeline } from './providers/registry';
+import { buildInitialTimeline, fetchRadarTimeline } from './providers/registry';
 import { clearRadomeTileCache } from './providers/tileHarmonizer';
 import { fetchPointWeather } from './providers/weather';
 import type {
@@ -73,12 +73,12 @@ export function App() {
   const [activeRegionId, setActiveRegionId] = useState('north-america');
   const [cameraCommand, setCameraCommand] = useState<CameraCommand | null>(null);
 
-  // Timeline animation
-  const [frames, setFrames] = useState<TimelineFrame[]>([]);
-  const [activeFrameIndex, setActiveFrameIndex] = useState(0);
+  // Timeline animation — initialized synchronously so live radar fetches at t=0ms!
+  const [frames, setFrames] = useState<TimelineFrame[]>(() => buildInitialTimeline(11));
+  const [activeFrameIndex, setActiveFrameIndex] = useState(10);
   const [isPlaying, setIsPlaying] = useState(false);
   const [speed, setSpeed] = useState<number>(1);
-  const [timelineLoading, setTimelineLoading] = useState(true);
+  const [timelineLoading, setTimelineLoading] = useState(false);
 
   // Overlays
   const [overlays, setOverlays] = useState<OverlayState>({
@@ -165,14 +165,18 @@ export function App() {
 
   // Load timeline + live radar stations + live NWS alerts
   const refreshLiveFeeds = useCallback(async (clearCache = false) => {
-    setTimelineLoading(true);
-    if (clearCache) clearRadomeTileCache();
+    if (clearCache) {
+      setTimelineLoading(true);
+      clearRadomeTileCache();
+    }
     try {
       const nextFrames = await fetchRadarTimeline(11);
       setFrames(nextFrames);
-      setActiveFrameIndex(nextFrames.length - 1);
+      setActiveFrameIndex((prev) =>
+        clearCache ? nextFrames.length - 1 : Math.min(prev, nextFrames.length - 1),
+      );
     } finally {
-      setTimelineLoading(false);
+      if (clearCache) setTimelineLoading(false);
     }
     fetchActiveNwsAlerts()
       .then((bundle) => {
@@ -185,12 +189,34 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    refreshLiveFeeds(false);
+    // Load alerts & stations immediately in parallel with live radar tiles
     loadRadarStations().then(setStations);
+    fetchActiveNwsAlerts()
+      .then((bundle) => {
+        setAlertsList(bundle.alerts);
+        setAlertsGeoJson(bundle.geojson);
+      })
+      .catch(() => {});
+
+    // Defer ECCC GetCapabilities XML by 2.6s so it doesn't compete on geo.weather.gc.ca's
+    // HTTP/1.1 6-connection pool while initial live radar tiles are streaming in!
+    const initSyncTimer = window.setTimeout(() => {
+      if (pageVisibleRef.current) {
+        fetchRadarTimeline(11)
+          .then((nextFrames) => {
+            setFrames(nextFrames);
+          })
+          .catch(() => {});
+      }
+    }, 2600);
+
     const interval = setInterval(() => {
       if (pageVisibleRef.current) refreshLiveFeeds(false);
     }, 5 * 60 * 1000);
-    return () => clearInterval(interval);
+    return () => {
+      clearTimeout(initSyncTimer);
+      clearInterval(interval);
+    };
   }, [refreshLiveFeeds]);
 
   // On-demand fetch for Pro overlays (SPC Day 1 & Local Storm Reports)

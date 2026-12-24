@@ -123,6 +123,7 @@ function buildWmsUrl(
   layer: string,
   bbox: [number, number, number, number],
   extraParams: Record<string, string> = {},
+  tileSize = 512,
 ): string {
   const params = new URLSearchParams({
     SERVICE: 'WMS',
@@ -132,8 +133,8 @@ function buildWmsUrl(
     STYLES: '',
     FORMAT: 'image/png',
     TRANSPARENT: 'true',
-    WIDTH: '256',
-    HEIGHT: '256',
+    WIDTH: String(tileSize),
+    HEIGHT: String(tileSize),
     CRS: 'EPSG:3857',
     BBOX: bbox.map((v) => v.toFixed(2)).join(','),
     ...extraParams,
@@ -175,7 +176,13 @@ export function resolveUpstreamTasks(
       tasks.push({
         id: 'eccc-rain',
         agency: 'ECCC',
-        url: buildWmsUrl('https://geo.weather.gc.ca/geomet', 'RADAR_1KM_RRAI', bbox, rainParams),
+        url: buildWmsUrl(
+          'https://geo.weather.gc.ca/geomet',
+          'RADAR_1KM_RRAI',
+          bbox,
+          rainParams,
+          512,
+        ),
         decoder: 'eccc-rain',
       });
     }
@@ -354,8 +361,45 @@ export function resolveUpstreamTasks(
 }
 
 /**
- * Fetches live 6-minute North American radar animation timestamps from ECCC GeoMet GetCapabilities,
- * falling back to clean UTC-floored 6-minute steps if offline/slow.
+ * Synchronously builds optimistic 6-minute North America timeline frames so the live
+ * radar layer starts fetching at t=0ms with zero GetCapabilities blocking waterfall.
+ */
+export function buildInitialTimeline(frameCount = 11): TimelineFrame[] {
+  const stepMs = 6 * 60 * 1000;
+  const now = Date.now() - 6 * 60 * 1000;
+  const latestMs = Math.floor(now / stepMs) * stepMs;
+  return buildFramesFromLatest(latestMs, stepMs, frameCount);
+}
+
+function buildFramesFromLatest(
+  latestMs: number,
+  stepMs: number,
+  frameCount: number,
+): TimelineFrame[] {
+  const frames: TimelineFrame[] = [];
+  for (let i = frameCount - 1; i >= 0; i--) {
+    const ts = latestMs - i * stepMs;
+    const isLive = i === 0;
+    // Omit TIME= on the live frame (stored as '' for URL) so ECCC serves its exact latest
+    // live scan immediately without waiting on GetCapabilities.
+    const iso = new Date(ts).toISOString().replace(/\.\d{3}Z$/, 'Z');
+    const minsAgo = i * 5;
+    const iemOffset = isLive ? '' : `-m${String(Math.min(50, minsAgo)).padStart(2, '0')}m`;
+    frames.push({
+      id: isLive ? 'live' : iso,
+      timestampMs: ts,
+      isoTime: isLive ? '' : iso,
+      iemOffset,
+      label: formatFrameTime(ts),
+      isLive,
+    });
+  }
+  return frames;
+}
+
+/**
+ * Fetches exact 6-minute North American radar timestamps from ECCC GeoMet GetCapabilities
+ * in the background to refine historical frame timestamps and exact live scan timestamp.
  */
 export async function fetchRadarTimeline(frameCount = 11): Promise<TimelineFrame[]> {
   let latestMs: number | null = null;
@@ -393,27 +437,11 @@ export async function fetchRadarTimeline(frameCount = 11): Promise<TimelineFrame
   }
 
   if (latestMs === null) {
-    // Floor to nearest 6-minute step, offset by 6m for ingest latency
     const now = Date.now() - 6 * 60 * 1000;
     latestMs = Math.floor(now / stepMs) * stepMs;
   }
 
-  const frames: TimelineFrame[] = [];
-  for (let i = frameCount - 1; i >= 0; i--) {
-    const ts = latestMs - i * stepMs;
-    const iso = new Date(ts).toISOString().replace(/\.\d{3}Z$/, 'Z');
-    const minsAgo = i * 5;
-    const iemOffset = i === 0 ? '' : `-m${String(Math.min(50, minsAgo)).padStart(2, '0')}m`;
-    frames.push({
-      id: iso,
-      timestampMs: ts,
-      isoTime: iso,
-      iemOffset,
-      label: formatFrameTime(ts),
-      isLive: i === 0,
-    });
-  }
-  return frames;
+  return buildFramesFromLatest(latestMs, stepMs, frameCount);
 }
 
 export function formatFrameTime(ts: number): string {

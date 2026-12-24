@@ -434,21 +434,12 @@ const DECODER_TABLES: Record<AgencyDecoderKind, AgencyStop[]> = {
   europe: EUROPE_PRECIP_TABLE,
 };
 
-/**
- * Projects an agency tile RGB pixel onto the nearest piecewise-linear segment of that
- * agency's official color ramp for silky, zero-banding continuous intensity inversion [0..1].
- */
-export function decodeAgencyPixel(
+function projectRgbToIntensity(
   r: number,
   g: number,
   b: number,
-  a: number,
-  kind: AgencyDecoderKind,
+  table: AgencyStop[],
 ): number {
-  if (a < 18) return 0;
-  if (r < 12 && g < 12 && b < 12) return 0;
-
-  const table = DECODER_TABLES[kind];
   let bestDist = Infinity;
   let bestIntensity = 0.16;
 
@@ -479,6 +470,49 @@ export function decodeAgencyPixel(
     }
   }
 
-  const alphaFactor = a < 220 ? a / 220 : 1;
-  return bestIntensity * alphaFactor;
+  return bestIntensity;
+}
+
+/**
+ * Lazily precomputed 32x32x32 (32 KB) 3D RGB->intensity LUT per agency.
+ * Turns 512x512 pixel harmonization from ~3M float ops into a single O(1) Uint8 lookup (~1ms/tile).
+ */
+const decoderLutCache = new Map<AgencyDecoderKind, Uint8Array>();
+
+export function getAgencyDecoderLut(kind: AgencyDecoderKind): Uint8Array {
+  let lut = decoderLutCache.get(kind);
+  if (lut) return lut;
+  lut = new Uint8Array(32 * 32 * 32);
+  const table = DECODER_TABLES[kind];
+  let idx = 0;
+  for (let ri = 0; ri < 32; ri++) {
+    const r = (ri << 3) + 4;
+    for (let gi = 0; gi < 32; gi++) {
+      const g = (gi << 3) + 4;
+      for (let bi = 0; bi < 32; bi++) {
+        const b = (bi << 3) + 4;
+        const val = projectRgbToIntensity(r, g, b, table);
+        lut[idx++] = Math.min(255, Math.max(1, Math.round(val * 255)));
+      }
+    }
+  }
+  decoderLutCache.set(kind, lut);
+  return lut;
+}
+
+/**
+ * Fast O(1) 3D-LUT RGB->intensity inversion [0..1] for agency radar pixels.
+ */
+export function decodeAgencyPixel(
+  r: number,
+  g: number,
+  b: number,
+  a: number,
+  kind: AgencyDecoderKind,
+): number {
+  if (a < 18) return 0;
+  if (r < 12 && g < 12 && b < 12) return 0;
+  const lut = getAgencyDecoderLut(kind);
+  const intensity = lut[((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3)] / 255;
+  return a < 220 ? intensity * (a / 220) : intensity;
 }

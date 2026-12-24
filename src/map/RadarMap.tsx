@@ -135,8 +135,7 @@ export function RadarMap(props: RadarMapProps) {
   const styleReadyRef = useRef(false);
   const anchorLayerRef = useRef<string | undefined>(undefined);
   const polarLayerRef = useRef<PolarRadarLayer | null>(null);
-  const mountedFrameCountRef = useRef(0);
-  const loadedFrameSigRef = useRef('');
+  const frameUrlsRef = useRef<string[]>([]);
 
   // Keep latest callbacks/data accessible in map event handlers without rebinding
   const latestRef = useRef(props);
@@ -156,7 +155,7 @@ export function RadarMap(props: RadarMapProps) {
           {
             id: 'background',
             type: 'background',
-            paint: { 'background-color': theme === 'dark' ? '#080d17' : '#f2f5f9' },
+            paint: { 'background-color': theme === 'dark' ? '#060d1a' : '#f4f7fb' },
           },
         ],
       },
@@ -175,6 +174,11 @@ export function RadarMap(props: RadarMapProps) {
       }),
       'bottom-right',
     );
+    // Keep attribution cleanly collapsed to its compact info pill on desktop so it never touches the timeline dock
+    requestAnimationFrame(() => {
+      const el = containerRef.current?.querySelector('.maplibregl-ctrl-attrib');
+      el?.classList.remove('maplibregl-compact-show');
+    });
 
     polarLayerRef.current = new PolarRadarLayer();
     mapRef.current = map;
@@ -331,8 +335,7 @@ export function RadarMap(props: RadarMapProps) {
     if (!map) return;
     let cancelled = false;
     styleReadyRef.current = false;
-    loadedFrameSigRef.current = '';
-    mountedFrameCountRef.current = 0;
+    frameUrlsRef.current = [];
 
     loadBasemapStyle(theme)
       .then((style) => {
@@ -345,11 +348,8 @@ export function RadarMap(props: RadarMapProps) {
           if (mounted || cancelled || !mapRef.current) return;
           mounted = true;
           styleReadyRef.current = true;
-          setupOverlayLayers(map, anchor, polarLayerRef.current!);
-          syncAllDynamicLayers(map, anchor, latestRef.current, polarLayerRef.current!, {
-            mountedFrameCountRef,
-            loadedFrameSigRef,
-          });
+          setupOverlayLayers(map, anchor, polarLayerRef.current!, latestRef.current.theme);
+          syncAllDynamicLayers(map, anchor, latestRef.current, polarLayerRef.current!, frameUrlsRef);
         };
 
         map.once('style.load', onStyleReady);
@@ -375,8 +375,7 @@ export function RadarMap(props: RadarMapProps) {
       map,
       anchorLayerRef.current,
       latestRef.current,
-      mountedFrameCountRef,
-      loadedFrameSigRef,
+      frameUrlsRef,
     );
   }, [
     compositeMode,
@@ -452,6 +451,7 @@ function setupOverlayLayers(
   map: maplibregl.Map,
   anchor: string | undefined,
   polarLayer: PolarRadarLayer,
+  theme: ResolvedTheme,
 ): void {
   const emptyFc: GeoJSON.FeatureCollection = { type: 'FeatureCollection', features: [] };
 
@@ -535,7 +535,10 @@ function setupOverlayLayers(
       source: RINGS_SOURCE,
       layout: { visibility: 'none' },
       paint: {
-        'line-color': 'rgba(125, 211, 252, 0.34)',
+        'line-color':
+          theme === 'dark'
+            ? 'rgba(125, 211, 252, 0.38)'
+            : 'rgba(2, 132, 199, 0.42)',
         'line-width': 1,
         'line-dasharray': [4, 4],
       },
@@ -627,8 +630,11 @@ function setupOverlayLayers(
         'text-allow-overlap': false,
       },
       paint: {
-        'text-color': '#e2e8f0',
-        'text-halo-color': 'rgba(6, 10, 18, 0.9)',
+        'text-color': theme === 'dark' ? '#e2e8f0' : '#0f172a',
+        'text-halo-color':
+          theme === 'dark'
+            ? 'rgba(6, 13, 26, 0.92)'
+            : 'rgba(255, 255, 255, 0.92)',
         'text-halo-width': 1.5,
       },
     });
@@ -666,18 +672,9 @@ function syncAllDynamicLayers(
   anchor: string | undefined,
   props: RadarMapProps,
   polar: PolarRadarLayer,
-  refs: {
-    mountedFrameCountRef: React.MutableRefObject<number>;
-    loadedFrameSigRef: React.MutableRefObject<string>;
-  },
+  frameUrlsRef: React.MutableRefObject<string[]>,
 ): void {
-  syncCompositeLayers(
-    map,
-    anchor,
-    props,
-    refs.mountedFrameCountRef,
-    refs.loadedFrameSigRef,
-  );
+  syncCompositeLayers(map, anchor, props, frameUrlsRef);
   syncSingleSiteLayers(map, anchor, props, polar);
   syncOverlaysAndVectors(map, anchor, props);
 }
@@ -686,8 +683,7 @@ function syncCompositeLayers(
   map: maplibregl.Map,
   anchor: string | undefined,
   props: RadarMapProps,
-  mountedFrameCountRef: React.MutableRefObject<number>,
-  loadedFrameSigRef: React.MutableRefObject<string>,
+  frameUrlsRef: React.MutableRefObject<string[]>,
 ): void {
   const {
     compositeMode,
@@ -704,32 +700,38 @@ function syncCompositeLayers(
 
   if (frames.length === 0) return;
 
-  // Signature determines when raster sources must be rebuilt (mode, palette, or frame timestamps)
-  const sig = `${compositeMode}|${palette}|${frames.map((f) => f.isoTime).join(',')}`;
   const resampling = smoothRadar ? 'linear' : 'nearest';
   const beforeLayer = map.getLayer('radome-polar-l2') ? 'radome-polar-l2' : anchor;
 
-  if (loadedFrameSigRef.current !== sig) {
-    // Cleanly tear down previous frame pool
-    for (let i = 0; i < mountedFrameCountRef.current; i++) {
-      const id = `${COMP_PREFIX}${i}`;
+  // Remove any excess frame layers if frame count shrank
+  const prevUrls = frameUrlsRef.current;
+  for (let i = frames.length; i < prevUrls.length; i++) {
+    const id = `${COMP_PREFIX}${i}`;
+    if (map.getLayer(id)) map.removeLayer(id);
+    if (map.getSource(id)) map.removeSource(id);
+  }
+
+  const nextUrls: string[] = [];
+  for (let i = 0; i < frames.length; i++) {
+    const frame = frames[i];
+    const id = `${COMP_PREFIX}${i}`;
+    const tileUrl = buildRadomeTileUrl(
+      compositeMode,
+      palette,
+      frame.isoTime,
+      frame.iemOffset,
+    );
+    nextUrls.push(tileUrl);
+
+    // Only rebuild this specific slot when its URL actually changes — preserves live frame
+    // untouched when background GetCapabilities refines historical timestamps!
+    if (prevUrls[i] !== tileUrl || !map.getLayer(id)) {
       if (map.getLayer(id)) map.removeLayer(id);
       if (map.getSource(id)) map.removeSource(id);
-    }
-
-    for (let i = 0; i < frames.length; i++) {
-      const frame = frames[i];
-      const id = `${COMP_PREFIX}${i}`;
-      const tileUrl = buildRadomeTileUrl(
-        compositeMode,
-        palette,
-        frame.isoTime,
-        frame.iemOffset,
-      );
       map.addSource(id, {
         type: 'raster',
         tiles: [tileUrl],
-        tileSize: 256,
+        tileSize: 1024,
         maxzoom: 8,
       });
       map.addLayer(
@@ -750,10 +752,8 @@ function syncCompositeLayers(
         beforeLayer,
       );
     }
-
-    mountedFrameCountRef.current = frames.length;
-    loadedFrameSigRef.current = sig;
   }
+  frameUrlsRef.current = nextUrls;
 
   // Dim composite slightly when a single-site radar is actively overlaid in Pro mode
   const singleSiteActive =
@@ -762,7 +762,7 @@ function syncCompositeLayers(
     (selectedStation.stationType === 'TDWR' || level2Volume !== null);
   const effectiveOpacity = singleSiteActive ? radarOpacity * 0.22 : radarOpacity;
 
-  const total = mountedFrameCountRef.current;
+  const total = frames.length;
   const nextIdx = total > 0 ? (activeFrameIndex + 1) % total : 0;
   const next2Idx = total > 0 ? (activeFrameIndex + 2) % total : 0;
 

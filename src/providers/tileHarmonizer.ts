@@ -2,12 +2,12 @@ import * as maplibregl from 'maplibre-gl';
 import {
   RADAR_PALETTES,
   buildLut,
-  decodeAgencyPixel,
+  getAgencyDecoderLut,
 } from '../data/palettes';
 import type { CompositeMode, PaletteId } from '../types/radar';
 import { resolveUpstreamTasks } from './registry';
 
-const TILE_SIZE = 256;
+const TILE_SIZE = 512;
 const SAMPLE_GRID = 32; // Downsampled 32x32 telemetry grid per cached tile
 
 // Lazily generated 100% valid 1x1 transparent PNG via browser encoder (zero CRC/decode issues)
@@ -218,12 +218,18 @@ export function registerRadomeTileProtocol(): void {
       if (!buf) continue;
       const task = tasks[tIdx];
       const target = task.isSnow ? snowIntensity : rainIntensity;
+      const decoderLut = getAgencyDecoderLut(task.decoder);
 
       for (let p = 0; p < pixelCount; p++) {
         const o = p * 4;
         const a = buf[o + 3];
         if (a < 18) continue;
-        const val = decodeAgencyPixel(buf[o], buf[o + 1], buf[o + 2], a, task.decoder);
+        const r = buf[o];
+        const g = buf[o + 1];
+        const b = buf[o + 2];
+        if (r < 12 && g < 12 && b < 12) continue;
+        let val = decoderLut[((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3)] / 255;
+        if (a < 220) val *= a / 220;
         if (val > target[p]) {
           target[p] = val;
           anyData = true;
@@ -311,10 +317,12 @@ export function sampleCompositeAt(
   timeIso: string,
 ): { dbz: number; precipType: 'rain' | 'snow' } | null {
   const zCandidates = [
-    Math.min(8, Math.max(2, Math.floor(zoom))),
-    Math.min(8, Math.max(2, Math.ceil(zoom))),
-    5,
+    Math.min(8, Math.max(1, Math.floor(zoom) - 1)),
+    Math.min(8, Math.max(1, Math.floor(zoom))),
+    Math.min(8, Math.max(1, Math.ceil(zoom))),
+    3,
     4,
+    2,
   ];
   const tKey = timeIso || 'live';
 

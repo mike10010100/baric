@@ -9,8 +9,8 @@
   color-scheme: light dark;
 
   /* Raw palette tokens */
-  --bg-light: #f2f5f9;
-  --bg-dark: #070b14;
+  --bg-light: #f4f7fb;
+  --bg-dark: #060d1a;
 
   --surface-light: rgba(255, 255, 255, 0.86);
   --surface-dark: rgba(11, 17, 29, 0.82);
@@ -899,6 +899,8 @@ input[type="range"].radome-range:focus-visible {
   font-weight: 600;
   padding: 2px 6px;
   border-radius: 6px;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .text-action-btn:hover {
@@ -1808,5 +1810,33 @@ input[type="range"].radome-range:focus-visible {
     bottom: 10px;
     width: calc(100vw - 20px);
     padding: 9px 11px;
+  }
+}
+
+@media (max-width: 520px) {
+  .brand-status {
+    max-width: 118px;
+  }
+
+  .search-kbd {
+    display: none;
+  }
+
+  .search-input {
+    padding-right: 10px;
+    font-size: 12.5px;
+  }
+
+  .timeline-row {
+    gap: 7px;
+  }
+
+  .time-utc,
+  .speed-btn {
+    display: none;
+  }
+
+  .time-meta {
+    gap: 5px;
   }
 }
