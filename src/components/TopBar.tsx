@@ -355,7 +355,7 @@ export function TopBar(props: TopBarProps) {
       </div>
 
       {/* Right Action Cluster */}
-      <div className={`glass-pill actions-cluster ${canInstallPwa ? 'has-install' : ''}`}>
+      <div className="glass-pill actions-cluster">
         {/* Region switcher */}
         <div className="dropdown-wrap" ref={regionWrapRef}>
           <button
@@ -447,19 +447,6 @@ export function TopBar(props: TopBarProps) {
           )}
           <span>Pro</span>
         </button>
-
-        {/* Compact Native PWA Install Button (appears only when browser signals installability) */}
-        {canInstallPwa && (
-          <button
-            type="button"
-            className="icon-btn pwa-topbar-btn"
-            onClick={onInstallPwa}
-            aria-label="Install Baric app"
-            title="Install Baric app"
-          >
-            <Download size={15} aria-hidden="true" />
-          </button>
-        )}
 
         {/* Shareable Link Copy Button (per modern-web-guidance/copy-button) */}
         <span className="share-copy-wrap">

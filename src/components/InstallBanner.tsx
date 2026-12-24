@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Share, X } from 'lucide-react';
+import { Download, Share, X } from 'lucide-react';
 
 const DISMISS_KEY = 'baric:pwa-banner-dismissed';
 const DISMISS_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
@@ -23,32 +23,40 @@ function detectIosBrowser(): boolean {
 }
 
 interface InstallBannerProps {
+  canInstallPwa: boolean;
   isStandalonePwa: boolean;
   suppressed: boolean;
   proMode: boolean;
+  onInstallPwa: () => Promise<void> | void;
 }
 
-/**
- * Subtle iOS/iPadOS-only PWA install hint ("Tap Share -> Add to Home Screen").
- * Android & Desktop Chromium handle installation natively via Chrome's built-in
- * bottom Richer Install sheet and URL-bar install icon without custom overlays.
- */
 export function InstallBanner({
+  canInstallPwa,
   isStandalonePwa,
   suppressed,
   proMode,
+  onInstallPwa,
 }: InstallBannerProps) {
   const [dismissed, setDismissed] = useState<boolean>(isDismissedRecently);
   const [ready, setReady] = useState(false);
   const [isIos] = useState<boolean>(detectIosBrowser);
 
+  // Wait briefly after boot so the initial live radar map paints uninterrupted first
   useEffect(() => {
-    if (!isIos) return;
     const timer = window.setTimeout(() => setReady(true), 1200);
     return () => window.clearTimeout(timer);
-  }, [isIos]);
+  }, []);
 
-  if (!isIos || !ready || dismissed || isStandalonePwa || suppressed) {
+  const showNativePrompt = canInstallPwa;
+  const showIosHint = !canInstallPwa && isIos;
+
+  if (
+    !ready ||
+    dismissed ||
+    isStandalonePwa ||
+    suppressed ||
+    (!showNativePrompt && !showIosHint)
+  ) {
     return null;
   }
 
@@ -65,7 +73,7 @@ export function InstallBanner({
     <aside
       className={`install-banner glass-surface ${proMode ? 'is-pro-open' : ''}`}
       role="region"
-      aria-label="Install Baric on iOS"
+      aria-label="Install Baric app"
     >
       <div className="install-banner-icon" aria-hidden="true">
         <svg viewBox="0 0 32 32" fill="none">
@@ -104,16 +112,31 @@ export function InstallBanner({
 
       <div className="install-banner-copy">
         <span className="install-banner-title">Install Baric</span>
-        <span className="install-banner-sub install-banner-ios">
-          Tap <Share size={12} aria-hidden="true" /> Share → Add to Home Screen
-        </span>
+        {showNativePrompt ? (
+          <span className="install-banner-sub">Fast, ad-free homescreen app</span>
+        ) : (
+          <span className="install-banner-sub install-banner-ios">
+            Tap <Share size={12} aria-hidden="true" /> Share → Add to Home Screen
+          </span>
+        )}
       </div>
+
+      {showNativePrompt && (
+        <button
+          type="button"
+          className="install-banner-cta"
+          onClick={onInstallPwa}
+        >
+          <Download size={13} aria-hidden="true" />
+          <span>Install</span>
+        </button>
+      )}
 
       <button
         type="button"
         className="icon-mini-btn install-banner-close"
         onClick={handleDismiss}
-        aria-label="Dismiss install hint"
+        aria-label="Dismiss install banner"
         title="Dismiss"
       >
         <X size={14} aria-hidden="true" />
