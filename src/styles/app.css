@@ -1,5 +1,5 @@
 /* ==========================================================================
-   Oktas (oktas.app) — Atmospheric Observatory Design System
+   Baric (baric.app) — Atmospheric Observatory Design System
    Follows modern-web-guidance: color-scheme: light dark, light-dark() with
    prefers-color-scheme fallback, native popover & range slider styling,
    accessible >= 4.5:1 text contrast & >= 3:1 non-text boundaries.
@@ -125,14 +125,14 @@ body,
   -webkit-font-smoothing: antialiased;
 }
 
-.oktas-shell {
+.baric-shell {
   position: relative;
   width: 100dvw;
   height: 100dvh;
   overflow: hidden;
 }
 
-.oktas-map-canvas {
+.baric-map-canvas {
   position: absolute;
   inset: 0;
   width: 100%;
@@ -192,7 +192,7 @@ select:focus-visible {
 /* ==========================================================================
    Top Bar
    ========================================================================== */
-.oktas-topbar {
+.baric-topbar {
   position: fixed;
   top: 14px;
   left: 14px;
@@ -794,7 +794,7 @@ select:focus-visible {
 /* ==========================================================================
    Native Accessible Range Slider (modern-web-guidance/slider)
    ========================================================================== */
-input[type="range"].oktas-range {
+input[type="range"].baric-range {
   --slider-track-size: 5px;
   --slider-thumb-size: 15px;
   --slider-track-radius: 999px;
@@ -821,7 +821,7 @@ input[type="range"].oktas-range {
 }
 
 @supports not (opacity: progress(1, 0, 100)) {
-  input[type="range"].oktas-range {
+  input[type="range"].baric-range {
     --slider-progress: calc(
       (var(--control-value) - var(--attr-min)) /
       (var(--attr-max) - var(--attr-min)) * 100%
@@ -829,7 +829,7 @@ input[type="range"].oktas-range {
   }
 }
 
-input[type="range"].oktas-range::-webkit-slider-runnable-track {
+input[type="range"].baric-range::-webkit-slider-runnable-track {
   block-size: var(--slider-track-size);
   border: 0;
   border-radius: var(--slider-track-radius);
@@ -840,7 +840,7 @@ input[type="range"].oktas-range::-webkit-slider-runnable-track {
   );
 }
 
-input[type="range"].oktas-range::-webkit-slider-thumb {
+input[type="range"].baric-range::-webkit-slider-thumb {
   -webkit-appearance: none;
   appearance: none;
   inline-size: var(--slider-thumb-size);
@@ -852,20 +852,20 @@ input[type="range"].oktas-range::-webkit-slider-thumb {
   box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.25);
 }
 
-input[type="range"].oktas-range::-moz-range-track {
+input[type="range"].baric-range::-moz-range-track {
   block-size: var(--slider-track-size);
   border: 0;
   border-radius: var(--slider-track-radius);
   background: var(--slider-track-color);
 }
 
-input[type="range"].oktas-range::-moz-range-progress {
+input[type="range"].baric-range::-moz-range-progress {
   block-size: var(--slider-track-size);
   border-radius: var(--slider-track-radius);
   background: var(--slider-fill-color);
 }
 
-input[type="range"].oktas-range::-moz-range-thumb {
+input[type="range"].baric-range::-moz-range-thumb {
   inline-size: var(--slider-thumb-size);
   block-size: var(--slider-thumb-size);
   border: 2px solid var(--bg);
@@ -873,7 +873,7 @@ input[type="range"].oktas-range::-moz-range-thumb {
   background: var(--slider-thumb-color);
 }
 
-input[type="range"].oktas-range:focus-visible {
+input[type="range"].baric-range:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 4px;
 }
@@ -2075,7 +2075,7 @@ input[type="range"].oktas-range:focus-visible {
    Responsive Mobile Adjustments
    ========================================================================== */
 @media (max-width: 820px) {
-  .oktas-topbar {
+  .baric-topbar {
     flex-wrap: wrap;
     top: 10px;
     left: 10px;

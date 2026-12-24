@@ -487,11 +487,11 @@ async function renderOnMainThread(
 let protocolRegistered = false;
 
 /**
- * Registers the `oktas-tile://` custom MapLibre protocol powered by a 4-Worker parallel
+ * Registers the `baric-tile://` custom MapLibre protocol powered by a 4-Worker parallel
  * OffscreenCanvas pool returning zero-copy `ImageBitmap`s directly to MapLibre GL JS
  * (skipping 100% of PNG re-compression and PNG re-decoding overhead!).
  */
-export function registerOktasTileProtocol(): void {
+export function registerBaricTileProtocol(): void {
   if (protocolRegistered) return;
   protocolRegistered = true;
 
@@ -499,8 +499,8 @@ export function registerOktasTileProtocol(): void {
   // HD sharpening, and loop prefetching run concurrently without artificial client queuing.
   maplibregl.setMaxParallelImageRequests(32);
 
-  maplibregl.addProtocol('oktas-tile', async (params, abortController) => {
-    const stripped = params.url.replace(/^oktas-tile:\/\//, '');
+  maplibregl.addProtocol('baric-tile', async (params, abortController) => {
+    const stripped = params.url.replace(/^baric-tile:\/\//, '');
     const parts = stripped.split('/');
     if (parts.length < 8) {
       return { data: await createEmptyBitmap() };
@@ -823,7 +823,7 @@ async function ensureFieldCached(
   }
 }
 
-export function buildOktasTileUrl(
+export function buildBaricTileUrl(
   mode: CompositeMode,
   palette: PaletteId,
   timeIso: string,
@@ -832,7 +832,7 @@ export function buildOktasTileUrl(
 ): string {
   const t = timeIso ? encodeURIComponent(timeIso) : 'live';
   const iem = iemOffset ? encodeURIComponent(iemOffset) : 'now';
-  return `oktas-tile://${mode}/${palette}/${resPx}/${t}/${iem}/{z}/{x}/{y}`;
+  return `baric-tile://${mode}/${palette}/${resPx}/${t}/${iem}/{z}/{x}/{y}`;
 }
 
 export function sampleCompositeAt(
@@ -877,7 +877,7 @@ export function sampleCompositeAt(
   return null;
 }
 
-export function clearOktasTileCache(): void {
+export function clearBaricTileCache(): void {
   fieldCache.clear();
   flowRgbaCache.clear();
   notifyFieldListeners();

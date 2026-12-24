@@ -179,7 +179,7 @@ export function TimelineDock(props: TimelineDockProps) {
           <input
             ref={sliderRef}
             type="range"
-            className="oktas-range timeline-range"
+            className="baric-range timeline-range"
             min={0}
             max={maxIdx}
             step={1}

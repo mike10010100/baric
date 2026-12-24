@@ -56,7 +56,7 @@ export const FALLBACK_STATIONS: RadarStation[] = [
   { id: 'TJUA', name: 'San Juan', state: 'PR', country: 'US', lat: 18.1156, lon: -66.0781, elevationM: 851, stationType: 'WSR-88D' },
 ];
 
-const CACHE_KEY = 'oktas:nws-stations-v1';
+const CACHE_KEY = 'baric:nws-stations-v1';
 
 interface NwsStationFeature {
   geometry?: { coordinates?: [number, number] };
