@@ -91,7 +91,7 @@ function downsamplePaddedIntensity(padded: PaddedField): Uint8Array {
       for (let sy = sy0; sy < sy1; sy++) {
         const row = sy * padded.size;
         for (let sx = sx0; sx < sx1; sx++) {
-          sum += padded.data[row + sx] & 127;
+          sum += (padded.data[row + sx] & 63) << 1;
           cnt++;
         }
       }
@@ -376,22 +376,41 @@ export function advectPaddedNowcastField(
       const p01 = data[row1];
       const p11 = data[row1 + 1];
 
-      const v00 = p00 & 127;
-      const v10 = p10 & 127;
-      const v01 = p01 & 127;
-      const v11 = p11 & 127;
+      const v00 = p00 & 63;
+      const v10 = p10 & 63;
+      const v01 = p01 & 63;
+      const v11 = p11 & 63;
 
       const vTop = v00 + (v10 - v00) * fx;
       const vBot = v01 + (v11 - v01) * fx;
       const val = Math.round((vTop + (vBot - vTop) * fy) * confidenceDecay);
-      if (val <= 2) continue;
+      if (val <= 1) continue;
 
-      const snowVotes =
-        ((p00 & 128) ? 1 : 0) +
-        ((p10 & 128) ? 1 : 0) +
-        ((p01 & 128) ? 1 : 0) +
-        ((p11 & 128) ? 1 : 0);
-      out[rowOut + x] = (snowVotes >= 2 ? 128 : 0) | Math.min(127, val);
+      // Intensity-weighted bilinear class voting preserves Rain / Snow / Mix / Freezing Rain cleanly
+      let w0 = 0;
+      let w1 = 0;
+      let w2 = 0;
+      let w3 = 0;
+      const a00 = v00 * (1 - fx) * (1 - fy);
+      const a10 = v10 * fx * (1 - fy);
+      const a01 = v01 * (1 - fx) * fy;
+      const a11 = v11 * fx * fy;
+      const c00 = (p00 >> 6) & 3;
+      const c10 = (p10 >> 6) & 3;
+      const c01 = (p01 >> 6) & 3;
+      const c11 = (p11 >> 6) & 3;
+      if (c00 === 0) w0 += a00; else if (c00 === 1) w1 += a00; else if (c00 === 2) w2 += a00; else w3 += a00;
+      if (c10 === 0) w0 += a10; else if (c10 === 1) w1 += a10; else if (c10 === 2) w2 += a10; else w3 += a10;
+      if (c01 === 0) w0 += a01; else if (c01 === 1) w1 += a01; else if (c01 === 2) w2 += a01; else w3 += a01;
+      if (c11 === 0) w0 += a11; else if (c11 === 1) w1 += a11; else if (c11 === 2) w2 += a11; else w3 += a11;
+
+      let bestCls = 0;
+      let bestW = w0;
+      if (w1 > bestW) { bestW = w1; bestCls = 1; }
+      if (w2 > bestW) { bestW = w2; bestCls = 2; }
+      if (w3 > bestW) { bestCls = 3; }
+
+      out[rowOut + x] = (bestCls << 6) | Math.min(63, val);
     }
   }
 

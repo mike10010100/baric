@@ -6,7 +6,7 @@
  *   booting gracefully offline.
  */
 
-const CACHE_NAME = 'baric-shell-v1';
+const CACHE_NAME = 'baric-shell-v2';
 const CORE_SHELL_ASSETS = [
   './',
   './index.html',
@@ -50,10 +50,12 @@ self.addEventListener('fetch', (event) => {
   // Never intercept cross-origin public meteorological / map tile traffic
   if (url.origin !== self.location.origin) return;
 
-  // HTML navigations: network-first with cached shell fallback for offline launches
+  // HTML navigations: network-first with HTTP ETag revalidation (`cache: 'no-cache'`) so
+  // installed PWAs pick up fresh deploys immediately instead of waiting out CDN max-age,
+  // falling back cleanly to the cached app shell when offline.
   if (request.mode === 'navigate') {
     event.respondWith(
-      fetch(request)
+      fetch(request, { cache: 'no-cache' })
         .then((res) => {
           if (res.ok) {
             const copy = res.clone();

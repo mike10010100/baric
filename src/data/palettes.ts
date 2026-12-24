@@ -1,4 +1,25 @@
-import type { PaletteId, SingleSiteProduct } from '../types/radar';
+import type { PaletteId, PrecipType, SingleSiteProduct } from '../types/radar';
+
+/**
+ * Compact 1-byte-per-pixel precipitation field encoding:
+ * - Bits 0..5 (0..63): normalized intensity (0 = clear sky, 1..63 -> 0..75 dBZ)
+ * - Bits 6..7 (0..3):  precipitation class (0=Rain, 1=Snow, 2=Wintry Mix, 3=Freezing Rain)
+ */
+export const PRECIP_RAIN = 0;
+export const PRECIP_SNOW = 1;
+export const PRECIP_MIX = 2;
+export const PRECIP_ICE = 3;
+export const PRECIP_INTENSITY_MASK = 63;
+export const PRECIP_CLASS_SHIFT = 6;
+
+export type PrecipClassCode = 0 | 1 | 2 | 3;
+
+export function precipClassToType(code: number): PrecipType {
+  if (code === PRECIP_SNOW) return 'snow';
+  if (code === PRECIP_MIX) return 'mix';
+  if (code === PRECIP_ICE) return 'ice';
+  return 'rain';
+}
 
 export interface ColorStop {
   value: number;
@@ -11,6 +32,8 @@ export interface PaletteMeta {
   tagline: string;
   rainStops: ColorStop[]; // dBZ domain: 0..75
   snowStops: ColorStop[]; // normalized intensity 0..1
+  mixStops: ColorStop[];  // normalized intensity 0..1 (sleet / rain-snow mix)
+  iceStops: ColorStop[];  // normalized intensity 0..1 (freezing rain / ice)
 }
 
 /**
@@ -79,12 +102,28 @@ export const RADAR_PALETTES: Record<PaletteId, PaletteMeta> = {
       { value: 75, rgba: [255, 251, 235, 255] },
     ],
     snowStops: [
-      { value: 0.0, rgba: [186, 230, 253, 0] },
-      { value: 0.12, rgba: [186, 230, 253, 115] },
-      { value: 0.35, rgba: [147, 197, 253, 190] },
-      { value: 0.6, rgba: [129, 140, 248, 225] },
-      { value: 0.82, rgba: [196, 181, 253, 244] },
-      { value: 1.0, rgba: [245, 243, 255, 255] },
+      { value: 0.0, rgba: [172, 206, 242, 0] },
+      { value: 0.09, rgba: [156, 198, 244, 152] },
+      { value: 0.24, rgba: [182, 216, 252, 212] },
+      { value: 0.42, rgba: [152, 196, 252, 238] },
+      { value: 0.66, rgba: [216, 234, 255, 250] },
+      { value: 1.0, rgba: [248, 252, 255, 255] },
+    ],
+    mixStops: [
+      { value: 0.0, rgba: [216, 180, 254, 0] },
+      { value: 0.1, rgba: [216, 180, 254, 134] },
+      { value: 0.32, rgba: [192, 132, 252, 202] },
+      { value: 0.58, rgba: [168, 85, 247, 234] },
+      { value: 0.82, rgba: [147, 51, 234, 248] },
+      { value: 1.0, rgba: [233, 213, 255, 255] },
+    ],
+    iceStops: [
+      { value: 0.0, rgba: [251, 182, 206, 0] },
+      { value: 0.1, rgba: [249, 168, 212, 144] },
+      { value: 0.32, rgba: [244, 114, 182, 212] },
+      { value: 0.58, rgba: [236, 72, 153, 240] },
+      { value: 0.82, rgba: [219, 39, 119, 252] },
+      { value: 1.0, rgba: [253, 242, 248, 255] },
     ],
   },
   nws: {
@@ -108,10 +147,24 @@ export const RADAR_PALETTES: Record<PaletteId, PaletteMeta> = {
     ],
     snowStops: [
       { value: 0.0, rgba: [191, 219, 254, 0] },
-      { value: 0.15, rgba: [147, 197, 253, 150] },
-      { value: 0.45, rgba: [96, 165, 250, 210] },
-      { value: 0.75, rgba: [59, 130, 246, 238] },
+      { value: 0.14, rgba: [147, 197, 253, 154] },
+      { value: 0.42, rgba: [96, 165, 250, 212] },
+      { value: 0.72, rgba: [59, 130, 246, 240] },
       { value: 1.0, rgba: [224, 242, 254, 255] },
+    ],
+    mixStops: [
+      { value: 0.0, rgba: [216, 180, 254, 0] },
+      { value: 0.14, rgba: [216, 180, 254, 154] },
+      { value: 0.44, rgba: [168, 85, 247, 218] },
+      { value: 0.76, rgba: [126, 34, 206, 244] },
+      { value: 1.0, rgba: [243, 232, 255, 255] },
+    ],
+    iceStops: [
+      { value: 0.0, rgba: [249, 168, 212, 0] },
+      { value: 0.14, rgba: [249, 168, 212, 160] },
+      { value: 0.44, rgba: [244, 114, 182, 224] },
+      { value: 0.76, rgba: [219, 39, 119, 248] },
+      { value: 1.0, rgba: [253, 242, 248, 255] },
     ],
   },
   radarscope: {
@@ -134,10 +187,24 @@ export const RADAR_PALETTES: Record<PaletteId, PaletteMeta> = {
     ],
     snowStops: [
       { value: 0.0, rgba: [165, 243, 252, 0] },
-      { value: 0.15, rgba: [103, 232, 249, 145] },
-      { value: 0.45, rgba: [56, 189, 248, 205] },
-      { value: 0.75, rgba: [129, 140, 248, 238] },
+      { value: 0.14, rgba: [125, 211, 252, 152] },
+      { value: 0.44, rgba: [56, 189, 248, 212] },
+      { value: 0.74, rgba: [129, 140, 248, 240] },
       { value: 1.0, rgba: [240, 249, 255, 255] },
+    ],
+    mixStops: [
+      { value: 0.0, rgba: [216, 180, 254, 0] },
+      { value: 0.14, rgba: [192, 132, 252, 156] },
+      { value: 0.46, rgba: [168, 85, 247, 218] },
+      { value: 0.78, rgba: [124, 58, 237, 245] },
+      { value: 1.0, rgba: [237, 233, 254, 255] },
+    ],
+    iceStops: [
+      { value: 0.0, rgba: [253, 164, 175, 0] },
+      { value: 0.14, rgba: [251, 113, 133, 160] },
+      { value: 0.46, rgba: [236, 72, 153, 226] },
+      { value: 0.78, rgba: [190, 24, 93, 248] },
+      { value: 1.0, rgba: [255, 241, 242, 255] },
     ],
   },
   colorblind: {
@@ -158,10 +225,24 @@ export const RADAR_PALETTES: Record<PaletteId, PaletteMeta> = {
     ],
     snowStops: [
       { value: 0.0, rgba: [203, 213, 225, 0] },
-      { value: 0.2, rgba: [148, 163, 184, 150] },
-      { value: 0.5, rgba: [203, 213, 225, 212] },
-      { value: 0.8, rgba: [241, 245, 249, 242] },
+      { value: 0.18, rgba: [186, 200, 218, 154] },
+      { value: 0.48, rgba: [226, 232, 240, 218] },
+      { value: 0.78, rgba: [241, 245, 249, 244] },
       { value: 1.0, rgba: [255, 255, 255, 255] },
+    ],
+    mixStops: [
+      { value: 0.0, rgba: [147, 197, 253, 0] },
+      { value: 0.18, rgba: [147, 197, 253, 156] },
+      { value: 0.5, rgba: [59, 130, 246, 220] },
+      { value: 0.8, rgba: [29, 78, 216, 246] },
+      { value: 1.0, rgba: [219, 234, 254, 255] },
+    ],
+    iceStops: [
+      { value: 0.0, rgba: [249, 168, 212, 0] },
+      { value: 0.18, rgba: [244, 114, 182, 162] },
+      { value: 0.5, rgba: [236, 72, 153, 226] },
+      { value: 0.8, rgba: [190, 24, 93, 248] },
+      { value: 1.0, rgba: [253, 242, 248, 255] },
     ],
   },
 };
@@ -465,15 +546,114 @@ export type AgencyDecoderKind =
   | 'eccc-snow'
   | 'opengeo-bref'
   | 'nws-bref'
+  | 'europe'
+  | 'hrrr-refp'
+  | 'noaa-ptype-mask'
+  | 'eccc-sfcptype-mask';
+
+export type ScalarDecoderKind =
+  | 'eccc-rain'
+  | 'eccc-snow'
+  | 'opengeo-bref'
+  | 'nws-bref'
   | 'europe';
 
-const DECODER_TABLES: Record<AgencyDecoderKind, AgencyStop[]> = {
+export type PackedDecoderKind =
+  | 'hrrr-refp'
+  | 'noaa-ptype-mask'
+  | 'eccc-sfcptype-mask';
+
+const DECODER_TABLES: Record<ScalarDecoderKind, AgencyStop[]> = {
   'eccc-rain': ECCC_RAIN_TABLE,
   'eccc-snow': ECCC_SNOW_TABLE,
   'opengeo-bref': OPENGEO_BREF_TABLE,
   'nws-bref': NWS_BREF_TABLE,
   europe: EUROPE_PRECIP_TABLE,
 };
+
+interface PackedRgbStop {
+  r: number;
+  g: number;
+  b: number;
+  packed: number; // (precipClass << 6) | intensity63
+}
+
+function hexToRgb(hex: string): [number, number, number] {
+  const n = parseInt(hex.slice(1), 16);
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+}
+
+// Exact pyIEM radar_ptype() 88-color ramp used by IEM hrrr::REFP (0..55 dBZ in 2.5 dBZ steps)
+const HRRR_REFP_HEX: Record<PrecipClassCode, string[]> = {
+  [PRECIP_RAIN]: (
+    '#eef8ea #e5f5e0 #d6efd0 #c7e9c0 #b4e1ad #a0d99b #8ace88 #73c476 ' +
+    '#5ab769 #40aa5d #319a50 #228a44 #117b38 #006c2c #005723 #00441b ' +
+    '#ffe81a #ffd710 #ffc505 #ffb700 #ffab00 #ffa000'
+  ).split(' '),
+  [PRECIP_SNOW]: (
+    '#b4dae6 #99ccdd #81c0d5 #66b3cc #4ea6c4 #3399bb #1b8db3 #0080aa ' +
+    '#0073a2 #006699 #005a91 #004d88 #003f7f #003377 #00266e #001a66 ' +
+    '#8d003b #b80b4e #d81b6a #e53592 #df66b0 #cd8bc2'
+  ).split(' '),
+  [PRECIP_ICE]: (
+    '#ffeee6 #fee6da #fedecf #fdd0bc #fcc2aa #fcb499 #fca588 #fc9576 ' +
+    '#fc8767 #fb7858 #fb694a #f7593f #f24734 #ec382b #de2b25 #d11e1f ' +
+    '#c4161c #b61319 #a81016 #940b13 #7c0510 #67000d'
+  ).split(' '),
+  [PRECIP_MIX]: (
+    '#f8f6fa #f3f1f7 #eeecf4 #e6e5f1 #dedded #d5d5e9 #cacae3 #bebfdd ' +
+    '#b4b4d7 #a9a7cf #9e9ac8 #9390c3 #8885be #7e79b8 #7669af #6e58a7 ' +
+    '#66499f #5e3a98 #552a90 #4e1c8a #460d83 #3f007d'
+  ).split(' '),
+};
+
+function buildHrrrRefpStops(): PackedRgbStop[] {
+  const out: PackedRgbStop[] = [];
+  for (const cls of [PRECIP_RAIN, PRECIP_SNOW, PRECIP_MIX, PRECIP_ICE] as PrecipClassCode[]) {
+    const hexes = HRRR_REFP_HEX[cls];
+    for (let i = 0; i < hexes.length; i++) {
+      const [r, g, b] = hexToRgb(hexes[i]);
+      // Index i spans 2.5*i .. 2.5*(i+1) dBZ; map cleanly onto Baric's 0..75 dBZ -> 1..63 scale
+      const dbz = i * 2.5 + 1.25;
+      const intensity63 = Math.max(2, Math.min(63, Math.round((dbz / 75) * 63)));
+      out.push({ r, g, b, packed: (cls << PRECIP_CLASS_SHIFT) | intensity63 });
+    }
+  }
+  return out;
+}
+
+// Exact NOAA OpenGeo MRMS conus_pcpn_typ / alaska_pcpn_typ 7-class categorical stops
+// (sampled directly from GetLegendGraphic & live tiles: S = #c8c8c8 is Snow; WS/CS/C/H/ST/CT = Rain)
+const NOAA_PTYPE_MASK_STOPS: PackedRgbStop[] = [
+  { r: 200, g: 200, b: 200, packed: (PRECIP_SNOW << PRECIP_CLASS_SHIFT) | 1 }, // S: Snow
+  { r: 4, g: 80, b: 164, packed: 0 },    // WS: Warm Stratiform Rain
+  { r: 110, g: 255, b: 255, packed: 0 }, // CS: Cool Stratiform Rain
+  { r: 255, g: 50, b: 50, packed: 0 },   // C: Convective Rain
+  { r: 150, g: 0, b: 150, packed: 0 },   // H: Hail
+  { r: 0, g: 249, b: 0, packed: 0 },     // ST: Stratiform Tropical
+  { r: 0, g: 151, b: 0, packed: 0 },     // CT: Convective Tropical
+];
+
+// Exact ECCC MSC GeoMet Radar_1km_SfcPrecipType 12-class categorical stops
+// (sampled directly from GetLegendGraphic & live North America tiles)
+const ECCC_SFCPTYPE_MASK_STOPS: PackedRgbStop[] = [
+  // Snow (Light / Moderate / Heavy)
+  { r: 127, g: 224, b: 236, packed: (PRECIP_SNOW << PRECIP_CLASS_SHIFT) | 10 },
+  { r: 71, g: 165, b: 241, packed: (PRECIP_SNOW << PRECIP_CLASS_SHIFT) | 22 },
+  { r: 0, g: 0, b: 224, packed: (PRECIP_SNOW << PRECIP_CLASS_SHIFT) | 36 },
+  // Mixed Rain/Snow (Light / Moderate / Heavy)
+  { r: 225, g: 190, b: 231, packed: (PRECIP_MIX << PRECIP_CLASS_SHIFT) | 13 },
+  { r: 196, g: 109, b: 211, packed: (PRECIP_MIX << PRECIP_CLASS_SHIFT) | 25 },
+  { r: 155, g: 39, b: 175, packed: (PRECIP_MIX << PRECIP_CLASS_SHIFT) | 38 },
+  // Freezing Rain (Light / Moderate-Heavy)
+  { r: 255, g: 204, b: 201, packed: (PRECIP_ICE << PRECIP_CLASS_SHIFT) | 15 },
+  { r: 255, g: 30, b: 13, packed: (PRECIP_ICE << PRECIP_CLASS_SHIFT) | 32 },
+  // Rain + Hail/Rain (keeps intensity from RRAI, fallback floor only if RRAI missed)
+  { r: 155, g: 254, b: 155, packed: (PRECIP_RAIN << PRECIP_CLASS_SHIFT) | 10 },
+  { r: 0, g: 204, b: 0, packed: (PRECIP_RAIN << PRECIP_CLASS_SHIFT) | 24 },
+  { r: 0, g: 128, b: 0, packed: (PRECIP_RAIN << PRECIP_CLASS_SHIFT) | 38 },
+  { r: 255, g: 193, b: 7, packed: (PRECIP_RAIN << PRECIP_CLASS_SHIFT) | 46 },
+];
 
 function projectRgbToIntensity(
   r: number,
@@ -518,13 +698,17 @@ function projectRgbToIntensity(
  * Lazily precomputed 32x32x32 (32 KB) 3D RGB->intensity LUT per agency.
  * Turns 512x512 pixel harmonization from ~3M float ops into a single O(1) Uint8 lookup (~1ms/tile).
  */
-const decoderLutCache = new Map<AgencyDecoderKind, Uint8Array>();
+const decoderLutCache = new Map<ScalarDecoderKind, Uint8Array>();
 
 export function getAgencyDecoderLut(kind: AgencyDecoderKind): Uint8Array {
-  let lut = decoderLutCache.get(kind);
+  const scalarKind: ScalarDecoderKind =
+    kind === 'hrrr-refp' || kind === 'noaa-ptype-mask' || kind === 'eccc-sfcptype-mask'
+      ? 'opengeo-bref'
+      : kind;
+  let lut = decoderLutCache.get(scalarKind);
   if (lut) return lut;
   lut = new Uint8Array(32 * 32 * 32);
-  const table = DECODER_TABLES[kind];
+  const table = DECODER_TABLES[scalarKind];
   let idx = 0;
   for (let ri = 0; ri < 32; ri++) {
     const r = (ri << 3) + 4;
@@ -537,7 +721,54 @@ export function getAgencyDecoderLut(kind: AgencyDecoderKind): Uint8Array {
       }
     }
   }
-  decoderLutCache.set(kind, lut);
+  decoderLutCache.set(scalarKind, lut);
+  return lut;
+}
+
+const packedLutCache = new Map<PackedDecoderKind, Uint8Array>();
+
+/**
+ * Lazily precomputed 32x32x32 (32 KB) 3D RGB -> packed byte `(precipClass << 6) | intensity63`
+ * LUT for multi-class winter precipitation feeds (NOAA MRMS PrecipFlag, ECCC Dual-Pol
+ * Surface Precip Type, and IEM HRRR REFP).
+ */
+export function getPackedDecoderLut(kind: PackedDecoderKind): Uint8Array {
+  let lut = packedLutCache.get(kind);
+  if (lut) return lut;
+  lut = new Uint8Array(32 * 32 * 32);
+  const stops =
+    kind === 'hrrr-refp'
+      ? buildHrrrRefpStops()
+      : kind === 'noaa-ptype-mask'
+        ? NOAA_PTYPE_MASK_STOPS
+        : ECCC_SFCPTYPE_MASK_STOPS;
+  const maxDistSq = kind === 'hrrr-refp' ? 3200 : 4800;
+
+  let idx = 0;
+  for (let ri = 0; ri < 32; ri++) {
+    const r = (ri << 3) + 4;
+    for (let gi = 0; gi < 32; gi++) {
+      const g = (gi << 3) + 4;
+      for (let bi = 0; bi < 32; bi++) {
+        const b = (bi << 3) + 4;
+        let bestDist = Infinity;
+        let bestPacked = 0;
+        for (let s = 0; s < stops.length; s++) {
+          const st = stops[s];
+          const dr = r - st.r;
+          const dg = g - st.g;
+          const db = b - st.b;
+          const d = dr * dr + dg * dg + db * db;
+          if (d < bestDist) {
+            bestDist = d;
+            bestPacked = st.packed;
+          }
+        }
+        lut[idx++] = bestDist <= maxDistSq ? bestPacked : 0;
+      }
+    }
+  }
+  packedLutCache.set(kind, lut);
   return lut;
 }
 

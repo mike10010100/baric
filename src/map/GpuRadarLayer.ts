@@ -1,5 +1,10 @@
 import * as maplibregl from 'maplibre-gl';
-import { RADAR_PALETTES, buildLut } from '../data/palettes';
+import {
+  PRECIP_CLASS_SHIFT,
+  PRECIP_INTENSITY_MASK,
+  RADAR_PALETTES,
+  buildLut,
+} from '../data/palettes';
 import {
   FLOW_VERTS,
   MAX_FLOW_UV,
@@ -39,8 +44,7 @@ varying vec2 v_uv;
 uniform sampler2D u_texA;
 uniform sampler2D u_texB;
 uniform sampler2D u_flowTex;
-uniform sampler2D u_rainLut;
-uniform sampler2D u_snowLut;
+uniform sampler2D u_precipLut; // 256x4 RGBA: row 0=rain, 1=snow, 2=mix, 3=ice
 
 uniform float u_blendT;
 uniform float u_hasFlow;
@@ -55,12 +59,15 @@ vec2 tileUvToPadded(vec2 uv) {
   return u_padFrac + uv * (1.0 - 2.0 * u_padFrac);
 }
 
-vec2 sampleAdvected(vec2 uv) {
+// Each tile texture encodes intensity-premultiplied precip weights:
+// R = intensity, G = snow * intensity, B = mix * intensity, A = ice * intensity
+// Dividing G/B/A by intensity eliminates rain-color fringe along clear-sky snow/mix/ice borders!
+vec4 sampleAdvected(vec2 uv) {
   if (u_blendT <= 0.001) {
-    return texture2D(u_texA, tileUvToPadded(uv)).rg;
+    return texture2D(u_texA, tileUvToPadded(uv));
   }
   if (u_blendT >= 0.999) {
-    return texture2D(u_texB, tileUvToPadded(uv)).rg;
+    return texture2D(u_texB, tileUvToPadded(uv));
   }
   vec2 flow = vec2(0.0);
   if (u_hasFlow > 0.5) {
@@ -70,15 +77,14 @@ vec2 sampleAdvected(vec2 uv) {
   }
   vec2 uvA = clamp(tileUvToPadded(uv - flow * u_blendT), 0.0, 1.0);
   vec2 uvB = clamp(tileUvToPadded(uv + flow * (1.0 - u_blendT)), 0.0, 1.0);
-  vec2 sA = texture2D(u_texA, uvA).rg;
-  vec2 sB = texture2D(u_texB, uvB).rg;
+  vec4 sA = texture2D(u_texA, uvA);
+  vec4 sB = texture2D(u_texB, uvB);
   return mix(sA, sB, u_blendT);
 }
 
 void main() {
-  vec2 val = sampleAdvected(v_uv);
+  vec4 val = sampleAdvected(v_uv);
   float intensity = val.r;
-  float snowWeight = val.g;
 
   // Optional atmospheric bloom halo around severe convective cores (>= 45 dBZ)
   float bloomGlow = 0.0;
@@ -97,7 +103,7 @@ void main() {
     acc += max(0.0, sampleAdvected(clamp(v_uv + vec2(-r2, -r2), 0.0, 1.0)).r - 0.62) * 0.65;
     bloomGlow = clamp(acc * 0.55, 0.0, 0.52);
     if (bloomGlow > 0.004) {
-      bloomTint = texture2D(u_rainLut, vec2(0.84, 0.5)).rgb;
+      bloomTint = texture2D(u_precipLut, vec2(0.84, 0.125)).rgb;
     }
   }
 
@@ -105,9 +111,19 @@ void main() {
     discard;
   }
 
-  vec4 rainCol = texture2D(u_rainLut, vec2(clamp(intensity, 0.0, 1.0), 0.5));
-  vec4 snowCol = texture2D(u_snowLut, vec2(clamp(intensity, 0.0, 1.0), 0.5));
-  vec4 color = mix(rainCol, snowCol, clamp(snowWeight, 0.0, 1.0));
+  float denom = max(0.004, intensity);
+  float snowW = clamp(val.g / denom, 0.0, 1.0);
+  float mixW  = clamp(val.b / denom, 0.0, 1.0);
+  float iceW  = clamp(val.a / denom, 0.0, 1.0);
+  float rainW = max(0.0, 1.0 - snowW - mixW - iceW);
+  float wSum  = max(0.001, rainW + snowW + mixW + iceW);
+
+  float u = clamp(intensity, 0.0, 1.0);
+  vec4 rainCol = texture2D(u_precipLut, vec2(u, 0.125));
+  vec4 snowCol = texture2D(u_precipLut, vec2(u, 0.375));
+  vec4 mixCol  = texture2D(u_precipLut, vec2(u, 0.625));
+  vec4 iceCol  = texture2D(u_precipLut, vec2(u, 0.875));
+  vec4 color = (rainCol * rainW + snowCol * snowW + mixCol * mixW + iceCol * iceW) / wSum;
 
   // Real-time GPU dBZ core isolation filter (smoothly peels away light stratiform rain!)
   if (u_minDbzNorm > 0.005) {
@@ -166,6 +182,7 @@ interface TileGrid {
 export interface GpuRadarConfig {
   enabled: boolean;
   compositeMode: CompositeMode;
+  winterPrecip: boolean;
   palette: PaletteId;
   opacity: number;
   smooth: boolean;
@@ -202,8 +219,7 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
   private gl: WebGLRenderingContext | null = null;
   private program: WebGLProgram | null = null;
   private quadBuf: WebGLBuffer | null = null;
-  private rainLutTex: WebGLTexture | null = null;
-  private snowLutTex: WebGLTexture | null = null;
+  private precipLutTex: WebGLTexture | null = null;
   private neutralFlowTex: WebGLTexture | null = null;
 
   private aMercator = -1;
@@ -212,8 +228,7 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
   private uTexA: WebGLUniformLocation | null = null;
   private uTexB: WebGLUniformLocation | null = null;
   private uFlowTex: WebGLUniformLocation | null = null;
-  private uRainLut: WebGLUniformLocation | null = null;
-  private uSnowLut: WebGLUniformLocation | null = null;
+  private uPrecipLut: WebGLUniformLocation | null = null;
   private uBlendT: WebGLUniformLocation | null = null;
   private uHasFlow: WebGLUniformLocation | null = null;
   private uMaxFlowUv: WebGLUniformLocation | null = null;
@@ -238,6 +253,7 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
   private config: GpuRadarConfig = {
     enabled: false,
     compositeMode: 'unified',
+    winterPrecip: true,
     palette: 'atmospheric',
     opacity: 0.84,
     smooth: true,
@@ -349,13 +365,23 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
 
     const frame = this.config.frames[frameIdx];
     const mode = this.config.compositeMode;
+    const winter = this.config.winterPrecip;
 
     for (let y = grid.yMin; y <= grid.yMax; y++) {
       for (let x = grid.xMin; x <= grid.xMax; x++) {
         const hit512 = allow512
-          ? getCachedTileField(mode, 512, frame.isoTime, frame.iemOffset, z, x, y)
+          ? getCachedTileField(mode, 512, frame.isoTime, frame.iemOffset, z, x, y, winter)
           : undefined;
-        const hit256 = getCachedTileField(mode, 256, frame.isoTime, frame.iemOffset, z, x, y);
+        const hit256 = getCachedTileField(
+          mode,
+          256,
+          frame.isoTime,
+          frame.iemOffset,
+          z,
+          x,
+          y,
+          winter,
+        );
         if (!hit512 && !hit256) return false;
       }
     }
@@ -441,8 +467,7 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
     this.uTexA = gl.getUniformLocation(prog, 'u_texA');
     this.uTexB = gl.getUniformLocation(prog, 'u_texB');
     this.uFlowTex = gl.getUniformLocation(prog, 'u_flowTex');
-    this.uRainLut = gl.getUniformLocation(prog, 'u_rainLut');
-    this.uSnowLut = gl.getUniformLocation(prog, 'u_snowLut');
+    this.uPrecipLut = gl.getUniformLocation(prog, 'u_precipLut');
     this.uBlendT = gl.getUniformLocation(prog, 'u_blendT');
     this.uHasFlow = gl.getUniformLocation(prog, 'u_hasFlow');
     this.uMaxFlowUv = gl.getUniformLocation(prog, 'u_maxFlowUv');
@@ -453,8 +478,7 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
     this.uPadFrac = gl.getUniformLocation(prog, 'u_padFrac');
 
     this.quadBuf = gl.createBuffer();
-    this.rainLutTex = gl.createTexture();
-    this.snowLutTex = gl.createTexture();
+    this.precipLutTex = gl.createTexture();
     this.neutralFlowTex = gl.createTexture();
 
     // Neutral 1x1 zero-motion flow texture (R=128, G=128)
@@ -481,8 +505,7 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
   onRemove(_map: maplibregl.Map, gl: WebGLRenderingContext): void {
     if (this.program) gl.deleteProgram(this.program);
     if (this.quadBuf) gl.deleteBuffer(this.quadBuf);
-    if (this.rainLutTex) gl.deleteTexture(this.rainLutTex);
-    if (this.snowLutTex) gl.deleteTexture(this.snowLutTex);
+    if (this.precipLutTex) gl.deleteTexture(this.precipLutTex);
     if (this.neutralFlowTex) gl.deleteTexture(this.neutralFlowTex);
     for (const e of this.fieldTextures.values()) gl.deleteTexture(e.tex);
     for (const e of this.flowTextures.values()) gl.deleteTexture(e.tex);
@@ -494,23 +517,27 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
   }
 
   private uploadLuts(gl: WebGLRenderingContext, palette: PaletteId): void {
-    if (this.uploadedPalette === palette) return;
+    if (this.uploadedPalette === palette || !this.precipLutTex) return;
     const meta = RADAR_PALETTES[palette] ?? RADAR_PALETTES.atmospheric;
     const rainLut = buildLut(meta.rainStops, 0, 75);
     const snowLut = buildLut(meta.snowStops, 0, 1);
+    const mixLut = buildLut(meta.mixStops, 0, 1);
+    const iceLut = buildLut(meta.iceStops, 0, 1);
 
-    const upload = (tex: WebGLTexture | null, data: Uint8Array) => {
-      if (!tex) return;
-      gl.bindTexture(gl.TEXTURE_2D, tex);
-      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 256, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, data);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    };
-    upload(this.rainLutTex, rainLut);
-    upload(this.snowLutTex, snowLut);
+    // Pack all 4 ramps into a single 256x4 RGBA texture (row 0=rain, 1=snow, 2=mix, 3=ice)
+    const packed = new Uint8Array(256 * 4 * 4);
+    packed.set(rainLut, 0);
+    packed.set(snowLut, 256 * 4);
+    packed.set(mixLut, 256 * 4 * 2);
+    packed.set(iceLut, 256 * 4 * 3);
+
+    gl.bindTexture(gl.TEXTURE_2D, this.precipLutTex);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 256, 4, 0, gl.RGBA, gl.UNSIGNED_BYTE, packed);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     this.uploadedPalette = palette;
   }
 
@@ -587,22 +614,29 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
           const cx = Math.min(caPadded.size - 1, Math.floor(x * ratio));
           const p0 = padded.data[pRow + x];
           const p1 = caPadded.data[cRow + cx];
-          const packed = (p1 & 127) > (p0 & 127) ? p1 : p0;
+          const packed =
+            (p1 & PRECIP_INTENSITY_MASK) > (p0 & PRECIP_INTENSITY_MASK) ? p1 : p0;
+          const level = packed & PRECIP_INTENSITY_MASK;
+          const r = level === 0 ? 0 : Math.min(255, Math.round((level / 63) * 255));
+          const cls = (packed >> PRECIP_CLASS_SHIFT) & 3;
           const o = (pRow + x) * 4;
-          rgba[o] = (packed & 127) << 1;
-          rgba[o + 1] = (packed & 128) !== 0 ? 255 : 0;
-          rgba[o + 2] = 0;
-          rgba[o + 3] = 255;
+          rgba[o] = r;
+          rgba[o + 1] = cls === 1 ? r : 0;
+          rgba[o + 2] = cls === 2 ? r : 0;
+          rgba[o + 3] = cls === 3 ? r : 0;
         }
       }
     } else {
       for (let p = 0; p < pixelCount; p++) {
         const packed = padded.data[p];
+        const level = packed & PRECIP_INTENSITY_MASK;
+        const r = level === 0 ? 0 : Math.min(255, Math.round((level / 63) * 255));
+        const cls = (packed >> PRECIP_CLASS_SHIFT) & 3;
         const o = p * 4;
-        rgba[o] = (packed & 127) << 1;
-        rgba[o + 1] = (packed & 128) !== 0 ? 255 : 0;
-        rgba[o + 2] = 0;
-        rgba[o + 3] = 255;
+        rgba[o] = r;
+        rgba[o + 1] = cls === 1 ? r : 0;
+        rgba[o + 2] = cls === 2 ? r : 0;
+        rgba[o + 3] = cls === 3 ? r : 0;
       }
     }
 
@@ -814,12 +848,8 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
     gl.uniform1f(this.uBloom, cfg.stormBloom && cfg.theme === 'dark' ? 1.0 : 0.0);
 
     gl.activeTexture(gl.TEXTURE3);
-    gl.bindTexture(gl.TEXTURE_2D, this.rainLutTex);
-    gl.uniform1i(this.uRainLut, 3);
-
-    gl.activeTexture(gl.TEXTURE4);
-    gl.bindTexture(gl.TEXTURE_2D, this.snowLutTex);
-    gl.uniform1i(this.uSnowLut, 4);
+    gl.bindTexture(gl.TEXTURE_2D, this.precipLutTex);
+    gl.uniform1i(this.uPrecipLut, 3);
 
     gl.bindBuffer(gl.ARRAY_BUFFER, this.quadBuf);
     gl.enableVertexAttribArray(this.aMercator);
@@ -827,6 +857,8 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
 
     const n = 2 ** z;
     const mode = cfg.compositeMode;
+    const winter = cfg.winterPrecip;
+    const wTag = winter ? 'w1' : 'w0';
     // Use clean pure crossfade across HRRR transitions (nowcast -> HRRR or HRRR -> HRRR 1h jumps)
     // and full optical-flow advection across observed/nowcast scans so storm bands never shear!
     const allowOpticalFlow =
@@ -836,13 +868,22 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
       for (let x = xMin; x <= xMax; x++) {
         const entryA =
           (!cfg.isPlaying
-            ? getCachedTileField(mode, 512, frameA.isoTime, frameA.iemOffset, z, x, y)
+            ? getCachedTileField(mode, 512, frameA.isoTime, frameA.iemOffset, z, x, y, winter)
             : undefined) ??
-          getCachedTileField(mode, 256, frameA.isoTime, frameA.iemOffset, z, x, y);
+          getCachedTileField(mode, 256, frameA.isoTime, frameA.iemOffset, z, x, y, winter);
 
         const caA =
           mode === 'unified' && frameA.kind !== 'hrrr'
-            ? getCachedTileField('canada-eccc', 256, frameA.isoTime, frameA.iemOffset, z, x, y)
+            ? getCachedTileField(
+                'canada-eccc',
+                256,
+                frameA.isoTime,
+                frameA.iemOffset,
+                z,
+                x,
+                y,
+                winter,
+              )
             : undefined;
 
         const fieldA = entryA?.packedField;
@@ -850,11 +891,20 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
         const resA = fieldA ? entryA!.resPx : caA?.resPx ?? 256;
 
         const entryB = isMorphing
-          ? getCachedTileField(mode, 256, frameB.isoTime, frameB.iemOffset, z, x, y)
+          ? getCachedTileField(mode, 256, frameB.isoTime, frameB.iemOffset, z, x, y, winter)
           : undefined;
         const caB =
           isMorphing && mode === 'unified' && frameB.kind !== 'hrrr'
-            ? getCachedTileField('canada-eccc', 256, frameB.isoTime, frameB.iemOffset, z, x, y)
+            ? getCachedTileField(
+                'canada-eccc',
+                256,
+                frameB.isoTime,
+                frameB.iemOffset,
+                z,
+                x,
+                y,
+                winter,
+              )
             : undefined;
         const fieldB = entryB?.packedField;
         const caFieldB = caB?.packedField;
@@ -870,6 +920,7 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
             z,
             x,
             y,
+            winter,
           );
           const ringBCheck = getNeighborTileFields(
             mode,
@@ -879,6 +930,7 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
             z,
             x,
             y,
+            winter,
           );
           if (!ringACheck.some(Boolean) && !ringBCheck.some(Boolean)) continue;
         }
@@ -891,6 +943,7 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
           z,
           x,
           y,
+          winter,
         );
         const caRingA =
           mode === 'unified' && frameA.kind !== 'hrrr'
@@ -902,10 +955,11 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
                 z,
                 x,
                 y,
+                winter,
               )
             : undefined;
 
-        const keyA = `${mode}/${resA}/${frameA.isoTime || 'live'}/${frameA.iemOffset || 'now'}/${z}/${x}/${y}`;
+        const keyA = `${mode}/${wTag}/${resA}/${frameA.isoTime || 'live'}/${frameA.iemOffset || 'now'}/${z}/${x}/${y}`;
         const texEntryA = this.getOrUploadFieldTexture(
           gl,
           keyA,
@@ -931,6 +985,7 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
             z,
             x,
             y,
+            winter,
           );
           const caRingB =
             mode === 'unified' && frameB.kind !== 'hrrr'
@@ -942,10 +997,11 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
                   z,
                   x,
                   y,
+                  winter,
                 )
               : undefined;
 
-          const keyB = `${mode}/${resB}/${frameB.isoTime || 'live'}/${frameB.iemOffset || 'now'}/${z}/${x}/${y}`;
+          const keyB = `${mode}/${wTag}/${resB}/${frameB.isoTime || 'live'}/${frameB.iemOffset || 'now'}/${z}/${x}/${y}`;
           const texEntryB = this.getOrUploadFieldTexture(
             gl,
             keyB,
@@ -959,7 +1015,7 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
           blendT = rawFrac;
 
           if (allowOpticalFlow && resA === resB && ringA.some(Boolean) && ringB.some(Boolean)) {
-            const fKey = `gpuflow:${mode}/${resA}/${frameA.isoTime || 'live'}:${frameA.iemOffset}->${frameB.isoTime || 'live'}:${frameB.iemOffset}/${z}/${x}/${y}`;
+            const fKey = `gpuflow:${mode}/${wTag}/${resA}/${frameA.isoTime || 'live'}:${frameA.iemOffset}->${frameB.isoTime || 'live'}:${frameB.iemOffset}/${z}/${x}/${y}`;
             const flowEntry = this.getOrRequestFlowTexture(gl, fKey, ringA, ringB, resA);
             if (flowEntry) {
               flowTex = flowEntry.tex;

@@ -1,10 +1,17 @@
 import * as maplibregl from 'maplibre-gl';
 import {
+  PRECIP_CLASS_SHIFT,
+  PRECIP_INTENSITY_MASK,
+  PRECIP_RAIN,
+  PRECIP_SNOW,
   RADAR_PALETTES,
   buildLut,
   getAgencyDecoderLut,
+  getPackedDecoderLut,
+  precipClassToType,
+  type PackedDecoderKind,
 } from '../data/palettes';
-import type { CompositeMode, PaletteId } from '../types/radar';
+import type { CompositeMode, PaletteId, PrecipType } from '../types/radar';
 import {
   PAD_RATIO,
   advectPaddedNowcastField,
@@ -27,7 +34,7 @@ function createEmptyBitmap(): Promise<ImageBitmap> {
 interface CachedField {
   empty: boolean;
   resPx: number;
-  /** 1-byte-per-pixel palette-independent intensity field (bits 0..6 = intensity, bit 7 = snow) */
+  /** 1-byte-per-pixel field: bits 0..5 = intensity (0..63), bits 6..7 = precip class (0..3) */
   packedField?: Uint8Array;
   telemetry?: Uint8Array;
 }
@@ -104,8 +111,10 @@ export function buildFieldCacheKey(
   z: number,
   x: number,
   y: number,
+  winterPrecip = true,
 ): string {
-  return `${mode}/${resPx}/${timeIso || 'live'}/${iemOffset || 'now'}/${z}/${x}/${y}`;
+  const wFlag = winterPrecip ? 'w1' : 'w0';
+  return `${mode}/${wFlag}/${resPx}/${timeIso || 'live'}/${iemOffset || 'now'}/${z}/${x}/${y}`;
 }
 
 export function getCachedTileField(
@@ -116,8 +125,11 @@ export function getCachedTileField(
   z: number,
   x: number,
   y: number,
+  winterPrecip = true,
 ): CachedField | undefined {
-  return fieldCache.get(buildFieldCacheKey(mode, resPx, timeIso, iemOffset, z, x, y));
+  return fieldCache.get(
+    buildFieldCacheKey(mode, resPx, timeIso, iemOffset, z, x, y, winterPrecip),
+  );
 }
 
 export function getNeighborTileFields(
@@ -128,6 +140,7 @@ export function getNeighborTileFields(
   z: number,
   x: number,
   y: number,
+  winterPrecip = true,
 ): Array<Uint8Array | undefined> {
   const n = 2 ** z;
   const out: Array<Uint8Array | undefined> = new Array(9);
@@ -138,7 +151,7 @@ export function getNeighborTileFields(
       const idx = (dy + 1) * 3 + (dx + 1);
       if (nx < 0 || nx >= n || ny < 0 || ny >= n) continue;
       const entry = fieldCache.get(
-        buildFieldCacheKey(mode, resPx, timeIso, iemOffset, z, nx, ny),
+        buildFieldCacheKey(mode, resPx, timeIso, iemOffset, z, nx, ny, winterPrecip),
       );
       if (entry && !entry.empty && entry.packedField) {
         out[idx] = entry.packedField;
@@ -372,20 +385,27 @@ function getWorkerPool(): TileWorkerPool | null {
 }
 
 // Fast local LUT recolor helper for instant cached field -> ImageBitmap (< 0.8 ms!)
-const rainLutCache = new Map<PaletteId, Uint8Array>();
-const snowLutCache = new Map<PaletteId, Uint8Array>();
+interface PaletteLuts {
+  rainLut: Uint8Array;
+  snowLut: Uint8Array;
+  mixLut: Uint8Array;
+  iceLut: Uint8Array;
+}
+const lutCache = new Map<PaletteId, PaletteLuts>();
 
-function getLuts(paletteId: PaletteId): { rainLut: Uint8Array; snowLut: Uint8Array } {
-  let rainLut = rainLutCache.get(paletteId);
-  let snowLut = snowLutCache.get(paletteId);
-  if (!rainLut || !snowLut) {
+function getLuts(paletteId: PaletteId): PaletteLuts {
+  let cached = lutCache.get(paletteId);
+  if (!cached) {
     const meta = RADAR_PALETTES[paletteId] ?? RADAR_PALETTES.atmospheric;
-    rainLut = buildLut(meta.rainStops, 0, 75);
-    snowLut = buildLut(meta.snowStops, 0, 1);
-    rainLutCache.set(paletteId, rainLut);
-    snowLutCache.set(paletteId, snowLut);
+    cached = {
+      rainLut: buildLut(meta.rainStops, 0, 75),
+      snowLut: buildLut(meta.snowStops, 0, 1),
+      mixLut: buildLut(meta.mixStops, 0, 1),
+      iceLut: buildLut(meta.iceStops, 0, 1),
+    };
+    lutCache.set(paletteId, cached);
   }
-  return { rainLut, snowLut };
+  return cached;
 }
 
 async function recolorCachedField(
@@ -393,16 +413,18 @@ async function recolorCachedField(
   resPx: number,
   paletteId: PaletteId,
 ): Promise<ImageBitmap> {
-  const { rainLut, snowLut } = getLuts(paletteId);
+  const { rainLut, snowLut, mixLut, iceLut } = getLuts(paletteId);
+  const luts = [rainLut, snowLut, mixLut, iceLut];
   const pixelCount = resPx * resPx;
   const rgba = new Uint8ClampedArray(pixelCount * 4);
   for (let p = 0; p < pixelCount; p++) {
     const packed = packedField[p];
     if (packed === 0) continue;
-    const isSnow = (packed & 128) !== 0;
-    const level = packed & 127;
-    const lutIdx = Math.min(255, Math.round((level / 127) * 255)) * 4;
-    const lut = isSnow ? snowLut : rainLut;
+    const pClass = (packed >> PRECIP_CLASS_SHIFT) & 3;
+    const level = packed & PRECIP_INTENSITY_MASK;
+    if (level === 0) continue;
+    const lutIdx = Math.min(255, Math.round((level / 63) * 255)) * 4;
+    const lut = luts[pClass];
     const o = p * 4;
     rgba[o] = lut[lutIdx];
     rgba[o + 1] = lut[lutIdx + 1];
@@ -428,8 +450,10 @@ async function renderOnMainThread(
   }
 
   const pixelCount = resPx * resPx;
-  const rainField = new Uint8Array(pixelCount);
-  const snowField = new Uint8Array(pixelCount);
+  const intensityField = new Uint8Array(pixelCount);
+  const classField = new Uint8Array(pixelCount);
+  const maskClassField = new Uint8Array(pixelCount);
+  const maskFloorField = new Uint8Array(pixelCount);
   let anyData = false;
 
   await Promise.all(
@@ -444,11 +468,62 @@ async function renderOnMainThread(
         c.width = resPx;
         c.height = resPx;
         const ctx = c.getContext('2d', { willReadFrequently: true })!;
+        ctx.imageSmoothingEnabled = !(task.isPrecipMask || task.isMultiClass);
         ctx.drawImage(bmp, 0, 0, resPx, resPx);
         bmp.close();
         const buf = ctx.getImageData(0, 0, resPx, resPx).data;
-        const target = task.isSnow ? snowField : rainField;
+
+        if (task.isPrecipMask) {
+          const packedLut = getPackedDecoderLut(task.decoder as PackedDecoderKind);
+          const allowFloor = task.decoder === 'eccc-sfcptype-mask';
+          for (let p = 0; p < pixelCount; p++) {
+            const o = p * 4;
+            if (buf[o + 3] < 40) continue;
+            const r = buf[o];
+            const g = buf[o + 1];
+            const b = buf[o + 2];
+            if (r < 12 && g < 12 && b < 12) continue;
+            const decoded = packedLut[((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3)];
+            const cls = (decoded >> PRECIP_CLASS_SHIFT) & 3;
+            if (cls > 0) {
+              maskClassField[p] = cls;
+              if (allowFloor) {
+                const fl = decoded & PRECIP_INTENSITY_MASK;
+                if (fl > maskFloorField[p]) {
+                  maskFloorField[p] = fl;
+                  anyData = true;
+                }
+              }
+            }
+          }
+          return;
+        }
+
+        if (task.isMultiClass) {
+          const packedLut = getPackedDecoderLut(task.decoder as PackedDecoderKind);
+          for (let p = 0; p < pixelCount; p++) {
+            const o = p * 4;
+            const a = buf[o + 3];
+            if (a < 18) continue;
+            const r = buf[o];
+            const g = buf[o + 1];
+            const b = buf[o + 2];
+            if (r < 12 && g < 12 && b < 12) continue;
+            const decoded = packedLut[((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3)];
+            let v63 = decoded & PRECIP_INTENSITY_MASK;
+            if (v63 === 0) continue;
+            if (a < 220) v63 = Math.round((v63 * a) / 220);
+            if (v63 > intensityField[p]) {
+              intensityField[p] = v63;
+              classField[p] = (decoded >> PRECIP_CLASS_SHIFT) & 3;
+              anyData = true;
+            }
+          }
+          return;
+        }
+
         const lut = getAgencyDecoderLut(task.decoder);
+        const taskClass = task.isSnow ? PRECIP_SNOW : PRECIP_RAIN;
         for (let p = 0; p < pixelCount; p++) {
           const o = p * 4;
           const a = buf[o + 3];
@@ -460,9 +535,10 @@ async function renderOnMainThread(
           let v255 = lut[((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3)];
           if (v255 === 0) continue;
           if (a < 220) v255 = Math.round((v255 * a) / 220);
-          const v127 = v255 >> 1;
-          if (v127 > target[p]) {
-            target[p] = v127;
+          const v63 = Math.min(63, Math.round((v255 / 255) * 63));
+          if (v63 > intensityField[p]) {
+            intensityField[p] = v63;
+            classField[p] = taskClass;
             anyData = true;
           }
         }
@@ -475,10 +551,17 @@ async function renderOnMainThread(
   if (!anyData) return { bitmap: null };
   const packedField = new Uint8Array(pixelCount);
   for (let p = 0; p < pixelCount; p++) {
-    const rv = rainField[p];
-    const sv = snowField[p];
-    if (sv > rv && sv > 2) packedField[p] = 128 | sv;
-    else if (rv > 2) packedField[p] = rv;
+    let v = intensityField[p];
+    let cls = classField[p];
+    const mCls = maskClassField[p];
+    if (mCls > 0) {
+      if (v > 1) cls = mCls;
+      else if (maskFloorField[p] > 1) {
+        v = maskFloorField[p];
+        cls = mCls;
+      }
+    }
+    if (v > 1) packedField[p] = (cls << PRECIP_CLASS_SHIFT) | Math.min(63, v);
   }
   const bitmap = await recolorCachedField(packedField, resPx, paletteId);
   return { bitmap, packedField };
@@ -501,21 +584,32 @@ export function registerBaricTileProtocol(): void {
   maplibregl.addProtocol('baric-tile', async (params, abortController) => {
     const stripped = params.url.replace(/^baric-tile:\/\//, '');
     const parts = stripped.split('/');
-    if (parts.length < 8) {
+    if (parts.length < 9) {
       return { data: await createEmptyBitmap() };
     }
 
     const mode = parts[0] as CompositeMode;
     const paletteId = (parts[1] as PaletteId) || 'atmospheric';
     const resPx = Math.min(512, Math.max(128, parseInt(parts[2], 10) || 512));
-    const timeIso = decodeURIComponent(parts[3] === 'live' ? '' : parts[3]);
-    const iemOffset = decodeURIComponent(parts[4] === 'now' ? '' : parts[4]);
-    const z = parseInt(parts[5], 10);
-    const x = parseInt(parts[6], 10);
-    const y = parseInt(parts[7], 10);
+    const winterPrecip = parts[3] !== 'w0';
+    const timeIso = decodeURIComponent(parts[4] === 'live' ? '' : parts[4]);
+    const iemOffset = decodeURIComponent(parts[5] === 'now' ? '' : parts[5]);
+    const z = parseInt(parts[6], 10);
+    const x = parseInt(parts[7], 10);
+    const y = parseInt(parts[8], 10);
+    const wTag = winterPrecip ? 'w1' : 'w0';
 
     // Palette-independent cache key: switching palettes or re-looping hits RAM with 0 network!
-    const fieldKey = buildFieldCacheKey(mode, resPx, timeIso, iemOffset, z, x, y);
+    const fieldKey = buildFieldCacheKey(
+      mode,
+      resPx,
+      timeIso,
+      iemOffset,
+      z,
+      x,
+      y,
+      winterPrecip,
+    );
     const cached = fieldCache.get(fieldKey);
     if (cached) {
       if (cached.empty || !cached.packedField) {
@@ -562,6 +656,7 @@ export function registerBaricTileProtocol(): void {
                   nx,
                   ny,
                   paletteId,
+                  winterPrecip,
                   abortController.signal,
                   false,
                 ).then((entry) => {
@@ -572,7 +667,7 @@ export function registerBaricTileProtocol(): void {
               );
             } else {
               const cachedNbr = fieldCache.get(
-                buildFieldCacheKey(mode, nowRes, iso, '', z, nx, ny),
+                buildFieldCacheKey(mode, nowRes, iso, '', z, nx, ny, winterPrecip),
               );
               if (cachedNbr && !cachedNbr.empty && cachedNbr.packedField) {
                 ring[idx] = cachedNbr.packedField;
@@ -623,7 +718,7 @@ export function registerBaricTileProtocol(): void {
             telemetry: resp.telemetry,
           });
           if (resp.telemetry) {
-            telemetryByCoord.set(`${timeIso}/${z}/${x}/${y}`, resp.telemetry);
+            telemetryByCoord.set(`${wTag}/${timeIso}/${z}/${x}/${y}`, resp.telemetry);
           }
           notifyFieldListeners();
         }
@@ -637,7 +732,7 @@ export function registerBaricTileProtocol(): void {
         const prevPadded = buildPaddedField(prevRing, nowRes, padPx);
         const flow = estimatePaddedOpticalFlow(prevPadded, currPadded);
         flowRgbaCache.set(
-          `padflow:${mode}/${nowRes}/${prevIso || 'live'}->${baseIso || 'live'}/${z}/${x}/${y}`,
+          `padflow:${mode}/${wTag}/${nowRes}/${prevIso || 'live'}->${baseIso || 'live'}/${z}/${x}/${y}`,
           { rgba: encodeFlowToRgba(flow), dim: flow.dim, hasMotion: flow.hasMotion },
         );
         advected = advectPaddedNowcastField(currPadded, flow, scale, decay);
@@ -665,7 +760,7 @@ export function registerBaricTileProtocol(): void {
         packedField: advected,
         telemetry,
       });
-      telemetryByCoord.set(`${timeIso}/${z}/${x}/${y}`, telemetry);
+      telemetryByCoord.set(`${wTag}/${timeIso}/${z}/${x}/${y}`, telemetry);
       notifyFieldListeners();
       const bitmap = await recolorCachedField(advected, nowRes, paletteId);
       return { data: bitmap };
@@ -680,6 +775,7 @@ export function registerBaricTileProtocol(): void {
       x,
       y,
       paletteId,
+      winterPrecip,
       abortController.signal,
     );
     if (!entry || entry.empty) {
@@ -724,10 +820,21 @@ async function ensureFieldCached(
   x: number,
   y: number,
   paletteId: PaletteId,
+  winterPrecip: boolean,
   signal: AbortSignal,
   wantDirectBitmap = true,
 ): Promise<EnsuredFieldResult | null> {
-  const fieldKey = buildFieldCacheKey(mode, resPx, timeIso, iemOffset, z, x, y);
+  const fieldKey = buildFieldCacheKey(
+    mode,
+    resPx,
+    timeIso,
+    iemOffset,
+    z,
+    x,
+    y,
+    winterPrecip,
+  );
+  const wTag = winterPrecip ? 'w1' : 'w0';
   const cached = fieldCache.get(fieldKey);
   if (cached) return cached;
 
@@ -745,7 +852,16 @@ async function ensureFieldCached(
   }
 
   const promise = (async (): Promise<EnsuredFieldResult | null> => {
-    const tasks = resolveUpstreamTasks(mode, z, x, y, timeIso, iemOffset, resPx);
+    const tasks = resolveUpstreamTasks(
+      mode,
+      z,
+      x,
+      y,
+      timeIso,
+      iemOffset,
+      resPx,
+      winterPrecip,
+    );
     if (tasks.length === 0) {
       const emptyEntry: CachedField = { empty: true, resPx };
       fieldCache.set(fieldKey, emptyEntry);
@@ -774,7 +890,7 @@ async function ensureFieldCached(
         };
         fieldCache.set(fieldKey, entry);
         if (resp.telemetry) {
-          telemetryByCoord.set(`${timeIso || 'live'}/${z}/${x}/${y}`, resp.telemetry);
+          telemetryByCoord.set(`${wTag}/${timeIso || 'live'}/${z}/${x}/${y}`, resp.telemetry);
         }
         notifyFieldListeners();
         if (!wantDirectBitmap) {
@@ -828,10 +944,12 @@ export function buildBaricTileUrl(
   timeIso: string,
   iemOffset: string,
   resPx: 256 | 512 = 512,
+  winterPrecip = true,
 ): string {
+  const wFlag = winterPrecip ? 'w1' : 'w0';
   const t = timeIso ? encodeURIComponent(timeIso) : 'live';
   const iem = iemOffset ? encodeURIComponent(iemOffset) : 'now';
-  return `baric-tile://${mode}/${palette}/${resPx}/${t}/${iem}/{z}/{x}/{y}`;
+  return `baric-tile://${mode}/${palette}/${resPx}/${wFlag}/${t}/${iem}/{z}/{x}/{y}`;
 }
 
 export function sampleCompositeAt(
@@ -839,7 +957,8 @@ export function sampleCompositeAt(
   lon: number,
   zoom: number,
   timeIso: string,
-): { dbz: number; precipType: 'rain' | 'snow' } | null {
+  winterPrecip = true,
+): { dbz: number; precipType: PrecipType } | null {
   const zCandidates = [
     Math.min(8, Math.max(1, Math.floor(zoom) - 1)),
     Math.min(8, Math.max(1, Math.floor(zoom))),
@@ -848,6 +967,7 @@ export function sampleCompositeAt(
     4,
     2,
   ];
+  const wTag = winterPrecip ? 'w1' : 'w0';
   const tKey = timeIso || 'live';
 
   for (const z of zCandidates) {
@@ -859,18 +979,18 @@ export function sampleCompositeAt(
 
     const x = Math.floor(xFloat);
     const y = Math.floor(yFloat);
-    const grid = telemetryByCoord.get(`${tKey}/${z}/${x}/${y}`);
+    const grid = telemetryByCoord.get(`${wTag}/${tKey}/${z}/${x}/${y}`);
     if (!grid) continue;
 
     const gx = Math.min(SAMPLE_GRID - 1, Math.max(0, Math.floor((xFloat - x) * SAMPLE_GRID)));
     const gy = Math.min(SAMPLE_GRID - 1, Math.max(0, Math.floor((yFloat - y) * SAMPLE_GRID)));
     const packed = grid[gy * SAMPLE_GRID + gx];
-    const intensity = (packed & 127) / 127;
+    const intensity = (packed & PRECIP_INTENSITY_MASK) / 63;
     if (intensity <= 0.02) return null;
 
     return {
       dbz: Math.round(intensity * 75),
-      precipType: (packed & 128) !== 0 ? 'snow' : 'rain',
+      precipType: precipClassToType((packed >> PRECIP_CLASS_SHIFT) & 3),
     };
   }
   return null;

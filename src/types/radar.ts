@@ -3,6 +3,8 @@ export type ResolvedTheme = 'dark' | 'light';
 
 export type PaletteId = 'atmospheric' | 'nws' | 'radarscope' | 'colorblind';
 
+export type PrecipType = 'rain' | 'snow' | 'mix' | 'ice';
+
 export type CompositeMode =
   | 'unified'
   | 'canada-eccc'
@@ -132,7 +134,7 @@ export interface CursorTelemetry {
   moment?: SingleSiteProduct;
   elevationDeg?: number;
   compositeDbz?: number | null;
-  compositePrecipType?: 'rain' | 'snow' | null;
+  compositePrecipType?: PrecipType | null;
   windSpeedKmh?: number | null;
   windDirectionDeg?: number | null;
   windAltitude?: WindAltitude;

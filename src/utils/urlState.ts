@@ -28,6 +28,7 @@ export interface ParsedUrlState {
   radarDomes?: boolean;
   rangeRings?: boolean;
   compositeMode?: CompositeMode;
+  winterPrecip?: boolean;
   palette?: PaletteId;
   minDbz?: number;
   stormBloom?: boolean;
@@ -47,6 +48,7 @@ export interface ShareableAppState {
   futureEnabled: boolean;
   overlays: OverlayState;
   compositeMode: CompositeMode;
+  winterPrecip: boolean;
   palette: PaletteId;
   minDbz: number;
   stormBloom: boolean;
@@ -208,6 +210,12 @@ export function parseUrlHash(hash: string): ParsedUrlState {
     out.hasAnyParam = true;
   }
 
+  const winterVal = parseBoolParam(params.get('winter'));
+  if (winterVal !== undefined) {
+    out.winterPrecip = winterVal;
+    out.hasAnyParam = true;
+  }
+
   const palRaw = params.get('pal');
   if (palRaw && VALID_PALETTES.has(palRaw as PaletteId)) {
     out.palette = palRaw as PaletteId;
@@ -305,6 +313,7 @@ export function serializeUrlHash(state: ShareableAppState): string {
   if (state.proMode && !state.overlays.radarDomes) parts.push('domes=0');
   if (state.proMode && !state.overlays.rangeRings) parts.push('rings=0');
   if (state.compositeMode !== 'unified') parts.push(`mode=${state.compositeMode}`);
+  if (!state.winterPrecip) parts.push('winter=0');
   if (state.palette !== 'atmospheric') parts.push(`pal=${state.palette}`);
   if (state.minDbz > 0) parts.push(`dbz=${state.minDbz}`);
   if (state.stormBloom) parts.push('bloom=1');

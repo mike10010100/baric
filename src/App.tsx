@@ -153,6 +153,9 @@ export function App() {
   const [compositeMode, setCompositeMode] = useState<CompositeMode>(
     initialUrl.compositeMode ?? 'unified',
   );
+  const [winterPrecip, setWinterPrecip] = useState<boolean>(
+    initialUrl.winterPrecip ?? true,
+  );
   const [palette, setPalette] = useState<PaletteId>(initialUrl.palette ?? 'atmospheric');
   const [radarOpacity, setRadarOpacity] = useState(0.84);
   const [smoothRadar, setSmoothRadar] = useState(true);
@@ -722,6 +725,7 @@ export function App() {
         futureEnabled,
         overlays,
         compositeMode,
+        winterPrecip,
         palette,
         minDbz,
         stormBloom,
@@ -740,6 +744,7 @@ export function App() {
       futureEnabled,
       overlays,
       compositeMode,
+      winterPrecip,
       palette,
       minDbz,
       stormBloom,
@@ -767,6 +772,7 @@ export function App() {
     futureEnabled,
     overlays,
     compositeMode,
+    winterPrecip,
     palette,
     minDbz,
     stormBloom,
@@ -926,6 +932,7 @@ export function App() {
         initialCenter={initialCamera.center}
         initialZoom={initialCamera.zoom}
         compositeMode={compositeMode}
+        winterPrecip={winterPrecip}
         palette={palette}
         radarOpacity={radarOpacity}
         smoothRadar={smoothRadar}
@@ -1000,6 +1007,8 @@ export function App() {
         onChangeOpacity={setRadarOpacity}
         smoothRadar={smoothRadar}
         onToggleSmooth={() => setSmoothRadar((s) => !s)}
+        winterPrecip={winterPrecip}
+        onToggleWinterPrecip={() => setWinterPrecip((v) => !v)}
         liquidFlow={liquidFlow}
         onToggleLiquidFlow={() => setLiquidFlow((v) => !v)}
         stormBloom={stormBloom}
@@ -1082,7 +1091,12 @@ export function App() {
         onOpenAlert={setActiveAlert}
       />
 
-      <TelemetryBar telemetry={telemetry} units={units} proMode={proMode} />
+      <TelemetryBar
+        telemetry={telemetry}
+        units={units}
+        proMode={proMode}
+        winterPrecip={winterPrecip}
+      />
 
       <TimelineDock
         frames={frames}
@@ -1112,6 +1126,7 @@ export function App() {
         onRefresh={() => refreshLiveFeeds(true)}
         palette={palette}
         compositeMode={compositeMode}
+        winterPrecip={winterPrecip}
         proMode={proMode}
         selectedStation={selectedStation}
         selectedMoment={selectedMoment}
