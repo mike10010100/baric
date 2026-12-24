@@ -1,13 +1,17 @@
 import * as maplibregl from 'maplibre-gl';
 import { RADAR_PALETTES, buildLut } from '../data/palettes';
 import {
-  FLOW_DIM,
+  FLOW_GRID_STEPS,
+  FLOW_VERTS,
   MAX_FLOW_UV,
+  PAD_RATIO,
+  buildPaddedField,
   encodeFlowToRgba,
 } from '../providers/opticalFlow';
 import {
   getCachedTileField,
-  getOrComputeOpticalFlow,
+  getNeighborTileFields,
+  getOrComputePaddedOpticalFlow,
 } from '../providers/tileHarmonizer';
 import type {
   CompositeMode,
@@ -47,20 +51,27 @@ uniform float u_opacity;
 uniform float u_minDbzNorm;
 uniform float u_bloom;
 uniform float u_texelSize;
+uniform float u_padFrac; // padPx / (resPx + 2*padPx), maps tile [0..1] into padded halo texture
+
+vec2 tileUvToPadded(vec2 uv) {
+  return u_padFrac + uv * (1.0 - 2.0 * u_padFrac);
+}
 
 vec2 sampleAdvected(vec2 uv) {
   if (u_blendT <= 0.001) {
-    return texture2D(u_texA, uv).rg;
+    return texture2D(u_texA, tileUvToPadded(uv)).rg;
   }
   if (u_blendT >= 0.999) {
-    return texture2D(u_texB, uv).rg;
+    return texture2D(u_texB, tileUvToPadded(uv)).rg;
   }
   vec2 flow = vec2(0.0);
   if (u_hasFlow > 0.5) {
-    flow = (texture2D(u_flowTex, uv).rg - 0.50196) * 2.0 * u_maxFlowUv;
+    // Align tile uv [0..1] cleanly onto 9x9 world-aligned corner vertices (0.5/9 .. 8.5/9)
+    vec2 flowUv = (uv * 8.0 + 0.5) / 9.0;
+    flow = (texture2D(u_flowTex, flowUv).rg - 0.50196) * 2.0 * u_maxFlowUv;
   }
-  vec2 uvA = clamp(uv - flow * u_blendT, 0.0, 1.0);
-  vec2 uvB = clamp(uv + flow * (1.0 - u_blendT), 0.0, 1.0);
+  vec2 uvA = clamp(tileUvToPadded(uv - flow * u_blendT), 0.0, 1.0);
+  vec2 uvB = clamp(tileUvToPadded(uv + flow * (1.0 - u_blendT)), 0.0, 1.0);
   vec2 sA = texture2D(u_texA, uvA).rg;
   vec2 sB = texture2D(u_texB, uvB).rg;
   return mix(sA, sB, u_blendT);
@@ -139,6 +150,7 @@ function compileShader(
 interface GpuTexEntry {
   tex: WebGLTexture;
   resPx: number;
+  padPx: number;
   lastUsed: number;
 }
 
@@ -199,6 +211,7 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
   private uMinDbzNorm: WebGLUniformLocation | null = null;
   private uBloom: WebGLUniformLocation | null = null;
   private uTexelSize: WebGLUniformLocation | null = null;
+  private uPadFrac: WebGLUniformLocation | null = null;
 
   private fieldTextures = new Map<string, GpuTexEntry>();
   private flowTextures = new Map<string, GpuTexEntry>();
@@ -282,6 +295,7 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
     this.uMinDbzNorm = gl.getUniformLocation(prog, 'u_minDbzNorm');
     this.uBloom = gl.getUniformLocation(prog, 'u_bloom');
     this.uTexelSize = gl.getUniformLocation(prog, 'u_texelSize');
+    this.uPadFrac = gl.getUniformLocation(prog, 'u_padFrac');
 
     this.quadBuf = gl.createBuffer();
     this.rainLutTex = gl.createTexture();
@@ -365,30 +379,47 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
   private getOrUploadFieldTexture(
     gl: WebGLRenderingContext,
     key: string,
-    primary: Uint8Array,
+    primaryRing: Array<Uint8Array | undefined>,
     resPx: number,
-    canada?: Uint8Array,
+    padPx: number,
+    canadaRing?: Array<Uint8Array | undefined>,
     canadaResPx?: number,
   ): GpuTexEntry {
-    const texKey = canada ? `${key}+ca` : key;
+    // Include neighbor bitmask in cache key so arriving neighbor tiles automatically upgrade halo seamlessly!
+    let nbrMask = 0;
+    for (let i = 0; i < 9; i++) {
+      if (primaryRing[i]) nbrMask |= 1 << i;
+    }
+    let caMask = 0;
+    if (canadaRing) {
+      for (let i = 0; i < 9; i++) {
+        if (canadaRing[i]) caMask |= 1 << i;
+      }
+    }
+    const texKey = `${key}|p${padPx}|n${nbrMask}|c${caMask}`;
     const existing = this.fieldTextures.get(texKey);
     if (existing) {
       existing.lastUsed = ++this.useCounter;
       return existing;
     }
 
-    const pixelCount = resPx * resPx;
+    const padded = buildPaddedField(primaryRing, resPx, padPx);
+    const size = padded.size;
+    const pixelCount = size * size;
     const rgba = new Uint8Array(pixelCount * 4);
-    if (canada && canadaResPx) {
-      const ratio = canadaResPx / resPx;
-      for (let y = 0; y < resPx; y++) {
-        const cy = Math.min(canadaResPx - 1, Math.floor(y * ratio));
-        const pRow = y * resPx;
-        const cRow = cy * canadaResPx;
-        for (let x = 0; x < resPx; x++) {
-          const cx = Math.min(canadaResPx - 1, Math.floor(x * ratio));
-          const p0 = primary[pRow + x];
-          const p1 = canada[cRow + cx];
+
+    if (canadaRing && caMask !== 0 && canadaResPx) {
+      const caPad = Math.round((padPx / resPx) * canadaResPx);
+      const caPadded = buildPaddedField(canadaRing, canadaResPx, caPad);
+      const ratio = caPadded.size / size;
+      for (let y = 0; y < size; y++) {
+        const cy = Math.min(caPadded.size - 1, Math.floor(y * ratio));
+        const pRow = y * size;
+        const cRow = cy * caPadded.size;
+        for (let x = 0; x < size; x++) {
+          const cx = Math.min(caPadded.size - 1, Math.floor(x * ratio));
+          const p0 = padded.data[pRow + x];
+          const p1 = caPadded.data[cRow + cx];
           const packed = (p1 & 127) > (p0 & 127) ? p1 : p0;
           const o = (pRow + x) * 4;
           rgba[o] = (packed & 127) << 1;
@@ -398,7 +429,7 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
       }
     } else {
       for (let p = 0; p < pixelCount; p++) {
-        const packed = primary[p];
+        const packed = padded.data[p];
         const o = p * 4;
         rgba[o] = (packed & 127) << 1;
         rgba[o + 1] = (packed & 128) !== 0 ? 255 : 0;
@@ -410,13 +441,13 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
     const filter = this.config.smooth ? gl.LINEAR : gl.NEAREST;
     gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, resPx, resPx, 0, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, size, size, 0, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
 
-    const entry: GpuTexEntry = { tex, resPx, lastUsed: ++this.useCounter };
+    const entry: GpuTexEntry = { tex, resPx, padPx, lastUsed: ++this.useCounter };
     this.fieldTextures.set(texKey, entry);
     this.evictIfNeeded(gl, this.fieldTextures, MAX_GPU_TEXTURES);
     return entry;
@@ -425,8 +456,8 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
   private getOrUploadFlowTexture(
     gl: WebGLRenderingContext,
     flowKey: string,
-    fieldA: Uint8Array,
-    fieldB: Uint8Array,
+    ringA: Array<Uint8Array | undefined>,
+    ringB: Array<Uint8Array | undefined>,
     resPx: number,
   ): GpuTexEntry {
     const existing = this.flowTextures.get(flowKey);
@@ -435,18 +466,36 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
       return existing;
     }
 
-    const flow = getOrComputeOpticalFlow(flowKey, fieldA, fieldB, resPx);
+    const padPx = Math.round(resPx * PAD_RATIO);
+    const padA = buildPaddedField(ringA, resPx, padPx);
+    const padB = buildPaddedField(ringB, resPx, padPx);
+    const flow = getOrComputePaddedOpticalFlow(flowKey, padA, padB);
     const rgba = encodeFlowToRgba(flow);
     const tex = gl.createTexture()!;
     gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, FLOW_DIM, FLOW_DIM, 0, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
+    gl.texImage2D(
+      gl.TEXTURE_2D,
+      0,
+      gl.RGBA,
+      FLOW_VERTS,
+      FLOW_VERTS,
+      0,
+      gl.RGBA,
+      gl.UNSIGNED_BYTE,
+      rgba,
+    );
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
 
-    const entry: GpuTexEntry = { tex, resPx: FLOW_DIM, lastUsed: ++this.useCounter };
+    const entry: GpuTexEntry = {
+      tex,
+      resPx: FLOW_GRID_STEPS + 1,
+      padPx: 0,
+      lastUsed: ++this.useCounter,
+    };
     this.flowTextures.set(flowKey, entry);
     this.evictIfNeeded(gl, this.flowTextures, MAX_FLOW_TEXTURES);
     return entry;
@@ -569,6 +618,10 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
 
     const n = 2 ** z;
     const mode = cfg.compositeMode;
+    // Use clean pure crossfade across HRRR transitions (nowcast -> HRRR or HRRR -> HRRR 1h jumps)
+    // and full optical-flow advection across observed/nowcast scans so storm bands never shear!
+    const allowOpticalFlow =
+      isMorphing && frameA.kind !== 'hrrr' && frameB.kind !== 'hrrr';
 
     for (let y = yMin; y <= yMax; y++) {
       for (let x = xMin; x <= xMax; x++) {
@@ -585,21 +638,41 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
 
         const fieldA = entryA?.packedField;
         const caFieldA = caA?.packedField;
-        if (!fieldA && !caFieldA) {
-          // If morphing, check if B has storm echoes entering an empty tile
-          if (!isMorphing) continue;
-        }
+        if (!fieldA && !caFieldA && !isMorphing) continue;
 
         const resA = fieldA ? entryA!.resPx : caA?.resPx ?? 256;
-        const primaryA = fieldA ?? new Uint8Array(resA * resA);
+        const gpuPadPx = isMorphing ? 24 : 8; // Seamless cross-tile halo for Liquid Flow & Bloom!
+        const ringA = getNeighborTileFields(
+          mode,
+          resA,
+          frameA.isoTime,
+          frameA.iemOffset,
+          z,
+          x,
+          y,
+        );
+        const caRingA =
+          mode === 'unified' && frameA.kind !== 'hrrr'
+            ? getNeighborTileFields(
+                'canada-eccc',
+                256,
+                frameA.isoTime,
+                frameA.iemOffset,
+                z,
+                x,
+                y,
+              )
+            : undefined;
+
         const keyA = `${mode}/${resA}/${frameA.isoTime || 'live'}/${frameA.iemOffset || 'now'}/${z}/${x}/${y}`;
         const texEntryA = this.getOrUploadFieldTexture(
           gl,
           keyA,
-          primaryA,
+          ringA,
           resA,
-          caFieldA,
-          caA?.resPx,
+          gpuPadPx,
+          caRingA,
+          256,
         );
 
         let texB = texEntryA.tex;
@@ -618,30 +691,56 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
 
           if (fieldB || caFieldB) {
             const resB = fieldB ? entryB!.resPx : caB?.resPx ?? 256;
-            const primaryB = fieldB ?? new Uint8Array(resB * resB);
+            const ringB = getNeighborTileFields(
+              mode,
+              resB,
+              frameB.isoTime,
+              frameB.iemOffset,
+              z,
+              x,
+              y,
+            );
+            const caRingB =
+              mode === 'unified' && frameB.kind !== 'hrrr'
+                ? getNeighborTileFields(
+                    'canada-eccc',
+                    256,
+                    frameB.isoTime,
+                    frameB.iemOffset,
+                    z,
+                    x,
+                    y,
+                  )
+                : undefined;
+
             const keyB = `${mode}/${resB}/${frameB.isoTime || 'live'}/${frameB.iemOffset || 'now'}/${z}/${x}/${y}`;
             const texEntryB = this.getOrUploadFieldTexture(
               gl,
               keyB,
-              primaryB,
+              ringB,
               resB,
-              caFieldB,
-              caB?.resPx,
+              gpuPadPx,
+              caRingB,
+              256,
             );
             texB = texEntryB.tex;
             blendT = rawFrac;
 
-            // Compute/cache optical flow when both frames share 256px resolution
-            if (fieldA && fieldB && resA === resB) {
-              const fKey = `flow:${mode}/${resA}/${frameA.isoTime || 'live'}:${frameA.iemOffset}->${frameB.isoTime || 'live'}:${frameB.iemOffset}/${z}/${x}/${y}`;
-              const flowEntry = this.getOrUploadFlowTexture(gl, fKey, fieldA, fieldB, resA);
+            if (allowOpticalFlow && resA === resB && ringA.some(Boolean) && ringB.some(Boolean)) {
+              let mA = 0;
+              let mB = 0;
+              for (let k = 0; k < 9; k++) {
+                if (ringA[k]) mA |= 1 << k;
+                if (ringB[k]) mB |= 1 << k;
+              }
+              const fKey = `gpuflow:${mode}/${resA}/${frameA.isoTime || 'live'}:${frameA.iemOffset}->${frameB.isoTime || 'live'}:${frameB.iemOffset}/${z}/${x}/${y}|m${mA}_${mB}`;
+              const flowEntry = this.getOrUploadFlowTexture(gl, fKey, ringA, ringB, resA);
               flowTex = flowEntry.tex;
               hasFlow = 1;
             }
           }
         }
 
-        // Skip completely empty tile when neither frame A nor B has echoes
         if (!fieldA && !caFieldA && blendT === 0) continue;
 
         const mx0 = x / n;
@@ -663,7 +762,8 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
 
         gl.uniform1f(this.uBlendT, blendT);
         gl.uniform1f(this.uHasFlow, hasFlow);
-        gl.uniform1f(this.uTexelSize, 1 / Math.max(128, texEntryA.resPx));
+        gl.uniform1f(this.uTexelSize, 1 / Math.max(128, texEntryA.resPx + 2 * texEntryA.padPx));
+        gl.uniform1f(this.uPadFrac, texEntryA.padPx / (texEntryA.resPx + 2 * texEntryA.padPx));
 
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, texEntryA.tex);
