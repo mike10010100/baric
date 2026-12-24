@@ -136,7 +136,7 @@ async function fetchAndGradeStyle(theme: ResolvedTheme): Promise<StyleSpecificat
     // Inject crisp vector coastline stroke right over water polygons so shorelines pop
     if (waterInsertIdx !== -1) {
       const coastlineLayer: LayerSpecification = {
-        id: 'radome-coastline',
+        id: 'oktas-coastline',
         type: 'line',
         source: waterSource,
         'source-layer': waterSourceLayer,
@@ -164,7 +164,7 @@ export function findRadarAnchorLayer(style: StyleSpecification): string | undefi
   const layers = style.layers ?? [];
   for (const layer of layers) {
     const id = layer.id.toLowerCase();
-    if (id === 'radome-coastline') continue;
+    if (id === 'oktas-coastline') continue;
     if (
       layer.type === 'symbol' ||
       id.includes('boundary') ||

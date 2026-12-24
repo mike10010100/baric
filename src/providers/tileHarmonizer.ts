@@ -487,11 +487,11 @@ async function renderOnMainThread(
 let protocolRegistered = false;
 
 /**
- * Registers the `radome-tile://` custom MapLibre protocol powered by a 4-Worker parallel
+ * Registers the `oktas-tile://` custom MapLibre protocol powered by a 4-Worker parallel
  * OffscreenCanvas pool returning zero-copy `ImageBitmap`s directly to MapLibre GL JS
  * (skipping 100% of PNG re-compression and PNG re-decoding overhead!).
  */
-export function registerRadomeTileProtocol(): void {
+export function registerOktasTileProtocol(): void {
   if (protocolRegistered) return;
   protocolRegistered = true;
 
@@ -499,8 +499,8 @@ export function registerRadomeTileProtocol(): void {
   // HD sharpening, and loop prefetching run concurrently without artificial client queuing.
   maplibregl.setMaxParallelImageRequests(32);
 
-  maplibregl.addProtocol('radome-tile', async (params, abortController) => {
-    const stripped = params.url.replace(/^radome-tile:\/\//, '');
+  maplibregl.addProtocol('oktas-tile', async (params, abortController) => {
+    const stripped = params.url.replace(/^oktas-tile:\/\//, '');
     const parts = stripped.split('/');
     if (parts.length < 8) {
       return { data: await createEmptyBitmap() };
@@ -823,7 +823,7 @@ async function ensureFieldCached(
   }
 }
 
-export function buildRadomeTileUrl(
+export function buildOktasTileUrl(
   mode: CompositeMode,
   palette: PaletteId,
   timeIso: string,
@@ -832,7 +832,7 @@ export function buildRadomeTileUrl(
 ): string {
   const t = timeIso ? encodeURIComponent(timeIso) : 'live';
   const iem = iemOffset ? encodeURIComponent(iemOffset) : 'now';
-  return `radome-tile://${mode}/${palette}/${resPx}/${t}/${iem}/{z}/{x}/{y}`;
+  return `oktas-tile://${mode}/${palette}/${resPx}/${t}/${iem}/{z}/{x}/{y}`;
 }
 
 export function sampleCompositeAt(
@@ -877,7 +877,7 @@ export function sampleCompositeAt(
   return null;
 }
 
-export function clearRadomeTileCache(): void {
+export function clearOktasTileCache(): void {
   fieldCache.clear();
   flowRgbaCache.clear();
   notifyFieldListeners();

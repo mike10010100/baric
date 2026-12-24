@@ -141,7 +141,7 @@ function mercatorToLngLat(mx: number, my: number): [number, number] {
  * ribbons, multi-altitude color grading, and automatic battery/reduced-motion throttling.
  */
 export class WindParticleLayer implements maplibregl.CustomLayerInterface {
-  readonly id = 'radome-wind-streamlines';
+  readonly id = 'oktas-wind-streamlines';
   readonly type = 'custom' as const;
   readonly renderingMode = '2d' as const;
 
