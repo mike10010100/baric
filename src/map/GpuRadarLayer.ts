@@ -277,6 +277,7 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
     if (smoothChanged && this.gl) {
       this.lastSmooth = next.smooth;
       const filter = next.smooth ? this.gl.LINEAR : this.gl.NEAREST;
+      this.gl.activeTexture(this.gl.TEXTURE0);
       for (const entry of this.fieldTextures.values()) {
         this.gl.bindTexture(this.gl.TEXTURE_2D, entry.tex);
         this.gl.texParameteri(this.gl.TEXTURE_2D, this.gl.TEXTURE_MIN_FILTER, filter);
@@ -482,6 +483,7 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
     this.neutralFlowTex = gl.createTexture();
 
     // Neutral 1x1 zero-motion flow texture (R=128, G=128)
+    gl.activeTexture(gl.TEXTURE2);
     gl.bindTexture(gl.TEXTURE_2D, this.neutralFlowTex);
     gl.texImage2D(
       gl.TEXTURE_2D,
@@ -531,6 +533,7 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
     packed.set(mixLut, 256 * 4 * 2);
     packed.set(iceLut, 256 * 4 * 3);
 
+    gl.activeTexture(gl.TEXTURE3);
     gl.bindTexture(gl.TEXTURE_2D, this.precipLutTex);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 256, 4, 0, gl.RGBA, gl.UNSIGNED_BYTE, packed);
@@ -642,6 +645,7 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
 
     const tex = existing ? existing.tex : gl.createTexture()!;
     const filter = this.config.smooth ? gl.LINEAR : gl.NEAREST;
+    gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, size, size, 0, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
@@ -699,6 +703,7 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
     }
 
     const tex = gl.createTexture()!;
+    gl.activeTexture(gl.TEXTURE2);
     gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
     gl.texImage2D(
@@ -847,6 +852,7 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
     gl.uniform1f(this.uMinDbzNorm, Math.max(0, Math.min(0.85, cfg.minDbz / 75)));
     gl.uniform1f(this.uBloom, cfg.stormBloom && cfg.theme === 'dark' ? 1.0 : 0.0);
 
+    gl.activeTexture(gl.TEXTURE3);
     gl.activeTexture(gl.TEXTURE3);
     gl.bindTexture(gl.TEXTURE_2D, this.precipLutTex);
     gl.uniform1i(this.uPrecipLut, 3);
@@ -1057,10 +1063,115 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
         gl.bindTexture(gl.TEXTURE_2D, flowTex);
         gl.uniform1i(this.uFlowTex, 2);
 
+        gl.activeTexture(gl.TEXTURE3);
+        gl.bindTexture(gl.TEXTURE_2D, this.precipLutTex);
+        gl.uniform1i(this.uPrecipLut, 3);
+
         gl.drawArrays(gl.TRIANGLES, 0, 6);
       }
     }
 
+    // Lookahead optical-flow pre-warming so Loop #1 has motion vectors ready before the playhead
+    // enters each frame transition (eliminates mid-transition crossfade -> advection pops).
+    if (cfg.isPlaying && !this.interacting) {
+      if (idxA !== idxB) {
+        this.prewarmFlowForPair(z, xMin, xMax, yMin, yMax, idxA, idxB);
+      }
+      if (idxB < maxIdx) {
+        this.prewarmFlowForPair(z, xMin, xMax, yMin, yMax, idxB, idxB + 1);
+      }
+      if (idxB >= this.loopEnd && this.loopEnd > this.loopStart) {
+        this.prewarmFlowForPair(z, xMin, xMax, yMin, yMax, this.loopStart, this.loopStart + 1);
+      }
+    }
+
+    gl.activeTexture(gl.TEXTURE0);
     gl.disableVertexAttribArray(this.aUv);
+  }
+
+  /** Pre-dispatches async optical-flow worker jobs for an upcoming frame pair when both frames are cached. */
+  private prewarmFlowForPair(
+    z: number,
+    xMin: number,
+    xMax: number,
+    yMin: number,
+    yMax: number,
+    fromIdx: number,
+    toIdx: number,
+  ): void {
+    const cfg = this.config;
+    if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx || toIdx >= cfg.frames.length) return;
+    const frameFrom = cfg.frames[fromIdx];
+    const frameTo = cfg.frames[toIdx];
+    if (!frameFrom || !frameTo || frameFrom.kind === 'hrrr' || frameTo.kind === 'hrrr') return;
+    if (
+      !this.isFrameFullyCachedAtZoom(fromIdx, z, false) ||
+      !this.isFrameFullyCachedAtZoom(toIdx, z, false)
+    ) {
+      return;
+    }
+
+    const mode = cfg.compositeMode;
+    const winter = cfg.winterPrecip;
+    const wTag = winter ? 'w1' : 'w0';
+
+    for (let y = yMin; y <= yMax; y++) {
+      for (let x = xMin; x <= xMax; x++) {
+        const entryFrom = getCachedTileField(
+          mode,
+          256,
+          frameFrom.isoTime,
+          frameFrom.iemOffset,
+          z,
+          x,
+          y,
+          winter,
+        );
+        const entryTo = getCachedTileField(
+          mode,
+          256,
+          frameTo.isoTime,
+          frameTo.iemOffset,
+          z,
+          x,
+          y,
+          winter,
+        );
+        const resFrom = entryFrom?.packedField ? entryFrom.resPx : 256;
+        const resTo = entryTo?.packedField ? entryTo.resPx : 256;
+        if (resFrom !== resTo) continue;
+
+        const fKey = `gpuflow:${mode}/${wTag}/${resFrom}/${frameFrom.isoTime || 'live'}:${frameFrom.iemOffset}->${frameTo.isoTime || 'live'}:${frameTo.iemOffset}/${z}/${x}/${y}`;
+        if (this.flowTextures.has(fKey) || getCachedFlowRgba(fKey)) continue;
+
+        const ringFrom = getNeighborTileFields(
+          mode,
+          resFrom,
+          frameFrom.isoTime,
+          frameFrom.iemOffset,
+          z,
+          x,
+          y,
+          winter,
+        );
+        if (!ringFrom.some(Boolean)) continue;
+
+        const ringTo = getNeighborTileFields(
+          mode,
+          resTo,
+          frameTo.isoTime,
+          frameTo.iemOffset,
+          z,
+          x,
+          y,
+          winter,
+        );
+        if (!ringTo.some(Boolean)) continue;
+
+        requestFlowRgbaAsync(fKey, ringFrom, ringTo, resFrom, () => {
+          this.map?.triggerRepaint();
+        });
+      }
+    }
   }
 }
