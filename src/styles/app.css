@@ -153,6 +153,54 @@ body,
   color: var(--text-muted);
 }
 
+/* Auto-appearing Compass / Reset True North Button (only visible when rotated off 0°) */
+.compass-reset-btn {
+  position: fixed;
+  right: calc(10px + env(safe-area-inset-right, 0px));
+  bottom: calc(52px + env(safe-area-inset-bottom, 0px));
+  z-index: 19;
+  width: 40px;
+  height: 40px;
+  min-inline-size: 40px;
+  min-block-size: 40px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text);
+  opacity: 0;
+  transform: scale(0.84);
+  pointer-events: none;
+  transition: opacity 160ms ease, transform 160ms cubic-bezier(0.2, 0.8, 0.2, 1), background 140ms ease;
+}
+
+.compass-reset-btn.is-visible {
+  opacity: 1;
+  transform: scale(1);
+  pointer-events: auto;
+}
+
+.compass-reset-btn:hover {
+  background: var(--surface-strong);
+}
+
+.compass-reset-btn svg {
+  width: 26px;
+  height: 26px;
+}
+
+.compass-needle {
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .compass-reset-btn {
+    transform: none;
+    transition: opacity 120ms ease;
+  }
+}
+
 /* Shared Glass Surfaces */
 .glass-pill,
 .glass-surface {
@@ -2398,6 +2446,10 @@ input[type="range"].baric-range:focus-visible {
   .maplibregl-ctrl-bottom-right {
     bottom: calc(126px + env(safe-area-inset-bottom, 0px));
   }
+
+  .compass-reset-btn {
+    bottom: calc(168px + env(safe-area-inset-bottom, 0px));
+  }
 }
 
 @media (max-width: 560px) {
@@ -2506,5 +2558,9 @@ input[type="range"].baric-range:focus-visible {
 
   .maplibregl-ctrl-bottom-right {
     bottom: calc(136px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .compass-reset-btn {
+    bottom: calc(178px + env(safe-area-inset-bottom, 0px));
   }
 }
