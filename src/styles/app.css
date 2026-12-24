@@ -401,6 +401,52 @@ select:focus-visible {
   color: var(--text);
 }
 
+.wind-btn-group {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  transition: background 140ms ease, border-color 140ms ease;
+}
+
+.wind-btn-group.is-on {
+  background: rgba(45, 212, 191, 0.14);
+  border-color: rgba(45, 212, 191, 0.48);
+}
+
+.wind-btn.is-on {
+  color: var(--text);
+}
+
+.wind-alt-chip {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  padding: 2px 7px;
+  margin-right: 4px;
+  border-radius: 999px;
+  border: 1px solid rgba(45, 212, 191, 0.45);
+  background: rgba(45, 212, 191, 0.2);
+  color: #14b8a6;
+}
+
+@media (prefers-color-scheme: dark) {
+  .wind-alt-chip {
+    color: #5eead4;
+  }
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .wind-alt-chip {
+  color: #5eead4;
+}
+:root:has(> head > meta[name="color-scheme"][content="light"]) .wind-alt-chip {
+  color: #0f766e;
+}
+
+.wind-alt-chip:hover {
+  filter: brightness(1.12);
+}
+
 .count-chip {
   font-family: var(--font-mono);
   font-size: 11px;
@@ -1136,13 +1182,18 @@ input[type="range"].radome-range:focus-visible {
   bottom: 14px;
   left: 50%;
   transform: translateX(-50%);
-  width: min(650px, calc(100vw - 28px));
+  width: min(690px, calc(100vw - 28px));
   z-index: 20;
   padding: 10px 14px 10px;
   display: flex;
   flex-direction: column;
   gap: 7px;
   overflow: hidden;
+  transition: border-color 200ms ease;
+}
+
+.timeline-dock.is-forecast-active {
+  border-color: rgba(168, 85, 247, 0.55);
 }
 
 /* Razor-thin progressive resolution shimmer bar along top edge of timeline dock */
@@ -1250,8 +1301,19 @@ input[type="range"].radome-range:focus-visible {
   background: var(--border);
 }
 
+.frame-tick.is-forecast {
+  background: rgba(168, 85, 247, 0.55);
+}
+
+.frame-tick.is-now-divider {
+  width: 2.5px;
+  height: 9px;
+  background: #22c55e;
+  box-shadow: 0 0 6px rgba(34, 197, 94, 0.7);
+}
+
 .frame-tick.is-active {
-  height: 6px;
+  height: 7px;
   background: var(--accent);
 }
 
@@ -1284,7 +1346,8 @@ input[type="range"].radome-range:focus-visible {
 .live-pill,
 .delta-pill,
 .buffer-pill,
-.quality-pill {
+.quality-pill,
+.forecast-pill {
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -1295,6 +1358,56 @@ input[type="range"].radome-range:focus-visible {
   border-radius: 6px;
   letter-spacing: 0.05em;
   white-space: nowrap;
+}
+
+.forecast-pill.is-nowcast {
+  background: rgba(168, 85, 247, 0.18);
+  color: var(--purple);
+  border: 1px solid rgba(168, 85, 247, 0.52);
+}
+
+.forecast-pill.is-hrrr {
+  background: rgba(99, 102, 241, 0.2);
+  color: #6366f1;
+  border: 1px solid rgba(99, 102, 241, 0.52);
+}
+
+@media (prefers-color-scheme: dark) {
+  .forecast-pill.is-hrrr {
+    color: #a5b4fc;
+  }
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .forecast-pill.is-hrrr {
+  color: #a5b4fc;
+}
+:root:has(> head > meta[name="color-scheme"][content="light"]) .forecast-pill.is-hrrr {
+  color: #4338ca;
+}
+
+.future-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 3px 7px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--surface-sub);
+  color: var(--text-muted);
+  transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.future-btn:hover {
+  color: var(--text);
+  background: var(--surface-hover);
+}
+
+.future-btn.is-on {
+  background: rgba(168, 85, 247, 0.18);
+  border-color: rgba(168, 85, 247, 0.55);
+  color: var(--purple);
 }
 
 .buffer-pill {
@@ -1457,6 +1570,23 @@ input[type="range"].radome-range:focus-visible {
 .tel-value {
   color: var(--accent);
   font-weight: 600;
+}
+
+.tel-wind {
+  color: #0f766e;
+  font-weight: 600;
+}
+
+@media (prefers-color-scheme: dark) {
+  .tel-wind {
+    color: #5eead4;
+  }
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .tel-wind {
+  color: #5eead4;
+}
+:root:has(> head > meta[name="color-scheme"][content="light"]) .tel-wind {
+  color: #0f766e;
 }
 
 .tel-coords {
@@ -1854,7 +1984,9 @@ input[type="range"].radome-range:focus-visible {
   .tilt-chip.is-active,
   .play-btn,
   .quality-pill.is-sharpening,
-  .quality-pill.is-loading {
+  .quality-pill.is-loading,
+  .future-btn.is-on,
+  .wind-btn-group.is-on {
     background: Highlight;
     color: HighlightText;
     border: 1px solid Highlight;

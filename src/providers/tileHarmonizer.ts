@@ -5,6 +5,11 @@ import {
   getAgencyDecoderLut,
 } from '../data/palettes';
 import type { CompositeMode, PaletteId } from '../types/radar';
+import {
+  advectNowcastField,
+  estimateOpticalFlow,
+  type OpticalFlowField,
+} from './opticalFlow';
 import { resolveUpstreamTasks, tileToMercatorBbox, type UpstreamTileTask } from './registry';
 import type { TileWorkerRequest, TileWorkerResponse } from './tileWorker';
 
@@ -57,9 +62,66 @@ class LruCache<K, V> {
 }
 
 // Palette-independent field cache (64 KB per 256px tile, 256 KB per 512px tile).
-// Enables zero-network instant palette switching AND zero-PNG-compression playback loops!
-const fieldCache = new LruCache<string, CachedField>(380);
-const telemetryByCoord = new LruCache<string, Uint8Array>(380);
+// Enables zero-network instant palette switching, GPU shader compositing, and optical-flow nowcasts!
+const fieldCache = new LruCache<string, CachedField>(460);
+const telemetryByCoord = new LruCache<string, Uint8Array>(460);
+const flowCache = new LruCache<string, OpticalFlowField>(240);
+
+const fieldListeners = new Set<() => void>();
+let fieldCacheVersion = 0;
+
+function notifyFieldListeners(): void {
+  fieldCacheVersion++;
+  for (const fn of fieldListeners) {
+    fn();
+  }
+}
+
+export function onTileFieldCached(listener: () => void): () => void {
+  fieldListeners.add(listener);
+  return () => fieldListeners.delete(listener);
+}
+
+export function getFieldCacheVersion(): number {
+  return fieldCacheVersion;
+}
+
+export function buildFieldCacheKey(
+  mode: CompositeMode,
+  resPx: number,
+  timeIso: string,
+  iemOffset: string,
+  z: number,
+  x: number,
+  y: number,
+): string {
+  return `${mode}/${resPx}/${timeIso || 'live'}/${iemOffset || 'now'}/${z}/${x}/${y}`;
+}
+
+export function getCachedTileField(
+  mode: CompositeMode,
+  resPx: number,
+  timeIso: string,
+  iemOffset: string,
+  z: number,
+  x: number,
+  y: number,
+): CachedField | undefined {
+  return fieldCache.get(buildFieldCacheKey(mode, resPx, timeIso, iemOffset, z, x, y));
+}
+
+export function getOrComputeOpticalFlow(
+  flowKey: string,
+  prevField: Uint8Array,
+  currField: Uint8Array,
+  resPx: number,
+): OpticalFlowField {
+  const cached = flowCache.get(flowKey);
+  if (cached) return cached;
+  const computed = estimateOpticalFlow(prevField, currField, resPx);
+  flowCache.set(flowKey, computed);
+  return computed;
+}
 
 // 4-Worker parallel tile decoding & harmonizing pool (true multi-core off-main-thread!)
 interface PendingJob {
@@ -310,7 +372,7 @@ export function registerRadomeTileProtocol(): void {
     const y = parseInt(parts[7], 10);
 
     // Palette-independent cache key: switching palettes or re-looping hits RAM with 0 network!
-    const fieldKey = `${mode}/${resPx}/${timeIso || 'live'}/${iemOffset || 'now'}/${z}/${x}/${y}`;
+    const fieldKey = buildFieldCacheKey(mode, resPx, timeIso, iemOffset, z, x, y);
     const cached = fieldCache.get(fieldKey);
     if (cached) {
       if (cached.empty || !cached.packedField) {
@@ -320,59 +382,203 @@ export function registerRadomeTileProtocol(): void {
       return { data: bitmap };
     }
 
+    // Client-side Optical-Flow Nowcast (+15m / +30m / +45m) computed directly from cached live scans!
+    if (timeIso.startsWith('nowcast:')) {
+      const payload = timeIso.slice(8);
+      const [scaleStr, rawBase, rawPrev] = payload.split('|');
+      const scale = Math.max(0.25, Math.min(5, parseFloat(scaleStr) || 1.25));
+      const baseIso = rawBase === 'live' ? '' : rawBase || '';
+      const prevIso = rawPrev === 'live' ? '' : rawPrev || '';
+      const nowRes = 256; // Optical-flow nowcast operates cleanly on fast 256px scans
+
+      const [currEntry, prevEntry] = await Promise.all([
+        ensureFieldCached(mode, nowRes, baseIso, '', z, x, y, paletteId, abortController.signal, false),
+        ensureFieldCached(mode, nowRes, prevIso, '', z, x, y, paletteId, abortController.signal, false),
+      ]);
+
+      if (!currEntry || currEntry.empty || !currEntry.packedField) {
+        fieldCache.set(fieldKey, { empty: true, resPx: nowRes });
+        notifyFieldListeners();
+        return { data: await createEmptyBitmap() };
+      }
+
+      let advected: Uint8Array;
+      const decay = Math.max(0.8, 1 - scale * 0.045);
+      if (prevEntry && !prevEntry.empty && prevEntry.packedField) {
+        const fKey = `${mode}/${nowRes}/${prevIso || 'live'}->${baseIso || 'live'}/${z}/${x}/${y}`;
+        const flow = getOrComputeOpticalFlow(
+          fKey,
+          prevEntry.packedField,
+          currEntry.packedField,
+          nowRes,
+        );
+        advected = advectNowcastField(currEntry.packedField, nowRes, flow, scale, decay);
+      } else {
+        advected = currEntry.packedField;
+      }
+
+      const telemetry = buildTelemetryGrid(advected, nowRes);
+      fieldCache.set(fieldKey, {
+        empty: false,
+        resPx: nowRes,
+        packedField: advected,
+        telemetry,
+      });
+      telemetryByCoord.set(`${timeIso}/${z}/${x}/${y}`, telemetry);
+      notifyFieldListeners();
+      const bitmap = await recolorCachedField(advected, nowRes, paletteId);
+      return { data: bitmap };
+    }
+
+    const entry = await ensureFieldCached(
+      mode,
+      resPx,
+      timeIso,
+      iemOffset,
+      z,
+      x,
+      y,
+      paletteId,
+      abortController.signal,
+    );
+    if (!entry || entry.empty) {
+      return { data: await createEmptyBitmap() };
+    }
+    if (entry.directBitmap) {
+      return { data: entry.directBitmap };
+    }
+    if (!entry.packedField) {
+      return { data: await createEmptyBitmap() };
+    }
+    const bitmap = await recolorCachedField(entry.packedField, entry.resPx, paletteId);
+    return { data: bitmap };
+  });
+}
+
+function buildTelemetryGrid(packedField: Uint8Array, resPx: number): Uint8Array {
+  const telemetry = new Uint8Array(SAMPLE_GRID * SAMPLE_GRID);
+  const step = resPx / SAMPLE_GRID;
+  for (let gy = 0; gy < SAMPLE_GRID; gy++) {
+    for (let gx = 0; gx < SAMPLE_GRID; gx++) {
+      const px = Math.min(resPx - 1, Math.floor(gx * step + step / 2));
+      const py = Math.min(resPx - 1, Math.floor(gy * step + step / 2));
+      telemetry[gy * SAMPLE_GRID + gx] = packedField[py * resPx + px];
+    }
+  }
+  return telemetry;
+}
+
+interface EnsuredFieldResult extends CachedField {
+  directBitmap?: ImageBitmap;
+}
+
+const inflightFetches = new Map<string, Promise<EnsuredFieldResult | null>>();
+
+async function ensureFieldCached(
+  mode: CompositeMode,
+  resPx: number,
+  timeIso: string,
+  iemOffset: string,
+  z: number,
+  x: number,
+  y: number,
+  paletteId: PaletteId,
+  signal: AbortSignal,
+  wantDirectBitmap = true,
+): Promise<EnsuredFieldResult | null> {
+  const fieldKey = buildFieldCacheKey(mode, resPx, timeIso, iemOffset, z, x, y);
+  const cached = fieldCache.get(fieldKey);
+  if (cached) return cached;
+
+  const existing = inflightFetches.get(fieldKey);
+  if (existing) {
+    const shared = await existing;
+    if (!shared) return null;
+    // Never share a single-owner ImageBitmap across two concurrent callers
+    return {
+      empty: shared.empty,
+      resPx: shared.resPx,
+      packedField: shared.packedField,
+      telemetry: shared.telemetry,
+    };
+  }
+
+  const promise = (async (): Promise<EnsuredFieldResult | null> => {
     const tasks = resolveUpstreamTasks(mode, z, x, y, timeIso, iemOffset, resPx);
     if (tasks.length === 0) {
-      fieldCache.set(fieldKey, { empty: true, resPx });
-      return { data: await createEmptyBitmap() };
+      const emptyEntry: CachedField = { empty: true, resPx };
+      fieldCache.set(fieldKey, emptyEntry);
+      notifyFieldListeners();
+      return emptyEntry;
     }
 
     const bbox = tileToMercatorBbox(z, x, y);
     const pool = getWorkerPool();
 
     if (pool) {
-      const resp = await pool.runRender(
-        tasks,
-        bbox,
-        resPx,
-        paletteId,
-        abortController.signal,
-      );
+      const resp = await pool.runRender(tasks, bbox, resPx, paletteId, signal);
       if (resp.type !== 'done' || resp.empty) {
         if (resp.type === 'done' && resp.empty && resp.cacheable !== false) {
           fieldCache.set(fieldKey, { empty: true, resPx });
+          notifyFieldListeners();
         }
-        return { data: await createEmptyBitmap() };
+        return { empty: true, resPx };
       }
       if (resp.packedField) {
-        fieldCache.set(fieldKey, {
+        const entry: CachedField = {
           empty: false,
           resPx,
           packedField: resp.packedField,
           telemetry: resp.telemetry,
-        });
+        };
+        fieldCache.set(fieldKey, entry);
+        if (resp.telemetry) {
+          telemetryByCoord.set(`${timeIso || 'live'}/${z}/${x}/${y}`, resp.telemetry);
+        }
+        notifyFieldListeners();
+        if (!wantDirectBitmap) {
+          resp.bitmap.close();
+          return entry;
+        }
+        return { ...entry, directBitmap: resp.bitmap };
       }
-      if (resp.telemetry) {
-        telemetryByCoord.set(`${timeIso || 'live'}/${z}/${x}/${y}`, resp.telemetry);
+      // Passthrough tile (e.g. NOAA Precip Type categorical PNG)
+      if (!wantDirectBitmap) {
+        resp.bitmap.close();
+        return { empty: false, resPx };
       }
-      return { data: resp.bitmap };
+      return { empty: false, resPx, directBitmap: resp.bitmap };
     }
 
-    // Fallback when Workers/OffscreenCanvas aren't available
-    const fallback = await renderOnMainThread(
-      tasks,
-      resPx,
-      paletteId,
-      abortController.signal,
-    );
+    const fallback = await renderOnMainThread(tasks, resPx, paletteId, signal);
     if (!fallback.bitmap) {
       fieldCache.set(fieldKey, { empty: true, resPx });
-      return { data: await createEmptyBitmap() };
+      notifyFieldListeners();
+      return { empty: true, resPx };
     }
     if (fallback.packedField) {
-      fieldCache.set(fieldKey, { empty: false, resPx, packedField: fallback.packedField });
+      const entry: CachedField = { empty: false, resPx, packedField: fallback.packedField };
+      fieldCache.set(fieldKey, entry);
+      notifyFieldListeners();
+      if (!wantDirectBitmap) {
+        fallback.bitmap.close();
+        return entry;
+      }
+      return { ...entry, directBitmap: fallback.bitmap };
     }
-    return { data: fallback.bitmap };
-  });
+    if (!wantDirectBitmap) {
+      fallback.bitmap.close();
+      return { empty: false, resPx };
+    }
+    return { empty: false, resPx, directBitmap: fallback.bitmap };
+  })();
+
+  inflightFetches.set(fieldKey, promise);
+  try {
+    return await promise;
+  } finally {
+    inflightFetches.delete(fieldKey);
+  }
 }
 
 export function buildRadomeTileUrl(
@@ -431,4 +637,6 @@ export function sampleCompositeAt(
 
 export function clearRadomeTileCache(): void {
   fieldCache.clear();
+  flowCache.clear();
+  notifyFieldListeners();
 }

@@ -177,6 +177,21 @@ export function resolveUpstreamTasks(
   const tasks: UpstreamTileTask[] = [];
   const timeParams: Record<string, string> = timeIso ? { TIME: timeIso } : {};
 
+  // NOAA HRRR 3km physics-model simulated reflectivity forecast (via IEM CORS-open TMS)
+  if (timeIso.startsWith('hrrr:')) {
+    const fCode = timeIso.slice(5); // e.g. 'F0180'
+    const hrrrBounds = { west: -130.0, south: 21.0, east: -62.0, north: 53.5 };
+    if (intersects(geo, hrrrBounds)) {
+      tasks.push({
+        id: `hrrr-${fCode}`,
+        agency: 'NOAA HRRR',
+        url: `https://mesonet.agron.iastate.edu/cache/tile.py/1.0.0/hrrr::REFD-${fCode}-0/${z}/${x}/${y}.png`,
+        decoder: 'opengeo-bref',
+      });
+    }
+    return tasks;
+  }
+
   if (mode === 'unified' || mode === 'us-noaa') {
     // Use exact timestamp for CONUS (matched directly to GetCapabilities) and a +/-2 min
     // ISO interval window for Alaska/Hawaii/PR whose scan seconds differ slightly from CONUS.
@@ -452,6 +467,8 @@ function buildFramesFromLatest(
       iemOffset,
       label: formatFrameTime(ts),
       isLive,
+      kind: 'observed',
+      forecastMinutes: 0,
     });
   }
   return frames;
@@ -502,6 +519,8 @@ export async function fetchRadarTimeline(frameCount = 10): Promise<TimelineFrame
               iemOffset,
               label: formatFrameTime(ts),
               isLive,
+              kind: 'observed',
+              forecastMinutes: 0,
             });
           }
           return frames;
@@ -513,6 +532,112 @@ export async function fetchRadarTimeline(frameCount = 10): Promise<TimelineFrame
   }
 
   return buildInitialTimeline(frameCount);
+}
+
+export interface HrrrRunMeta {
+  modelInitMs: number;
+  modelInitIso: string;
+}
+
+/**
+ * Fetches latest NOAA HRRR model initialization timestamp from IEM metadata JSON (~150ms, CORS: *).
+ * Ensures every +1h..+6h future radar frame aligns with the exact future UTC wall clock rather than
+ * blindly using F0060 when the latest HRRR run initialized 90 minutes ago.
+ */
+export async function fetchHrrrMetadata(): Promise<HrrrRunMeta | null> {
+  try {
+    const ctrl = new AbortController();
+    const t = setTimeout(() => ctrl.abort(), 3500);
+    const res = await fetch(
+      'https://mesonet.agron.iastate.edu/data/gis/images/4326/hrrr/refd_0060.json',
+      { signal: ctrl.signal },
+    );
+    clearTimeout(t);
+    if (!res.ok) return null;
+    const json = (await res.json()) as { model_init_utc?: string };
+    if (json.model_init_utc) {
+      const ms = Date.parse(json.model_init_utc);
+      if (!Number.isNaN(ms)) {
+        return { modelInitMs: ms, modelInitIso: json.model_init_utc };
+      }
+    }
+  } catch {
+    // Graceful fallback handled by buildForecastFrames
+  }
+  return null;
+}
+
+/**
+ * Builds seamless Future Radar prediction frames extending past NOW:
+ * 1. +15m, +30m, +45m: Instant global browser Optical-Flow Nowcast (0 extra forecast APIs)
+ * 2. +1h, +2h, +3h, +4h, +6h: Real NOAA HRRR 3 km physics-model simulated reflectivity
+ */
+export function buildForecastFrames(
+  observedFrames: TimelineFrame[],
+  hrrrMeta: HrrrRunMeta | null,
+): TimelineFrame[] {
+  if (observedFrames.length === 0) return [];
+
+  const live = observedFrames[observedFrames.length - 1];
+  // Use a scan ~12 min prior to live for stable optical-flow velocity estimation
+  const prev = observedFrames[Math.max(0, observedFrames.length - 3)];
+  const dtMin = Math.max(6, (live.timestampMs - prev.timestampMs) / 60000);
+  const baseIso = live.isoTime; // '' for live
+  const prevIso = prev.isoTime;
+
+  const forecast: TimelineFrame[] = [];
+
+  // Tier 1: Global Browser Optical-Flow Nowcast (+15m, +30m, +45m)
+  for (const leadMin of [15, 30, 45]) {
+    const scale = Number((leadMin / dtMin).toFixed(2));
+    const ts = live.timestampMs + leadMin * 60 * 1000;
+    const encodedTime = `nowcast:${scale}|${baseIso || 'live'}|${prevIso || 'live'}`;
+    forecast.push({
+      id: `nowcast-${leadMin}`,
+      timestampMs: ts,
+      isoTime: encodedTime,
+      iemOffset: '',
+      label: formatFrameTime(ts),
+      isLive: false,
+      kind: 'nowcast',
+      forecastMinutes: leadMin,
+      nowcastBaseIso: baseIso,
+      nowcastPrevIso: prevIso,
+      nowcastScale: scale,
+    });
+  }
+
+  // Tier 2: NOAA HRRR 3km Model Forecast (+1h, +2h, +3h, +4h, +6h)
+  const fallbackInitMs =
+    Math.floor((Date.now() - 75 * 60 * 1000) / (60 * 60 * 1000)) * (60 * 60 * 1000);
+  const initMs = hrrrMeta?.modelInitMs ?? fallbackInitMs;
+  const initIso =
+    hrrrMeta?.modelInitIso ??
+    new Date(initMs).toISOString().replace(/\.\d{3}Z$/, 'Z');
+
+  for (const leadMin of [60, 120, 180, 240, 360]) {
+    const targetMs = live.timestampMs + leadMin * 60 * 1000;
+    const rawStep = Math.round((targetMs - initMs) / 60000);
+    const snappedStep = Math.max(15, Math.min(1080, Math.round(rawStep / 15) * 15));
+    const fCode = `F${String(snappedStep).padStart(4, '0')}`;
+    const validMs = initMs + snappedStep * 60 * 1000;
+    const actualLeadMin = Math.max(30, Math.round((validMs - live.timestampMs) / 60000));
+
+    forecast.push({
+      id: `hrrr-${fCode}`,
+      timestampMs: validMs,
+      isoTime: `hrrr:${fCode}`,
+      iemOffset: '',
+      label: formatFrameTime(validMs),
+      isLive: false,
+      kind: 'hrrr',
+      forecastMinutes: actualLeadMin,
+      hrrrForecastMin: snappedStep,
+      hrrrModelInitIso: initIso,
+    });
+  }
+
+  return forecast;
 }
 
 export function formatFrameTime(ts: number): string {

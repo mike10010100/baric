@@ -16,7 +16,13 @@ import {
   fetchSpcDay1Outlook,
   findAlertsAtPoint,
 } from './providers/alerts';
-import { buildInitialTimeline, fetchRadarTimeline } from './providers/registry';
+import {
+  buildForecastFrames,
+  buildInitialTimeline,
+  fetchHrrrMetadata,
+  fetchRadarTimeline,
+  type HrrrRunMeta,
+} from './providers/registry';
 import { clearRadomeTileCache } from './providers/tileHarmonizer';
 import { fetchPointWeather } from './providers/weather';
 import type {
@@ -37,6 +43,7 @@ import type {
   TimelineFrame,
   UnitsSystem,
   WeatherAlertFeature,
+  WindAltitude,
 } from './types/radar';
 
 const SCHEME_KEY = 'radome:color-scheme';
@@ -103,7 +110,20 @@ export function App() {
   const userInteractedCameraRef = useRef(false);
 
   // Timeline animation — initialized synchronously so live radar fetches at t=0ms!
-  const [frames, setFrames] = useState<TimelineFrame[]>(() => buildInitialTimeline(10));
+  const [observedFrames, setObservedFrames] = useState<TimelineFrame[]>(() =>
+    buildInitialTimeline(10),
+  );
+  const [futureEnabled, setFutureEnabled] = useState(false);
+  const [hrrrMeta, setHrrrMeta] = useState<HrrrRunMeta | null>(null);
+  const frames = useMemo(
+    () =>
+      futureEnabled
+        ? [...observedFrames, ...buildForecastFrames(observedFrames, hrrrMeta)]
+        : observedFrames,
+    [observedFrames, futureEnabled, hrrrMeta],
+  );
+  const liveFrameIndex = Math.max(0, observedFrames.length - 1);
+
   const [activeFrameIndex, setActiveFrameIndex] = useState(9);
   const [isPlaying, setIsPlaying] = useState(false);
   const [loopPrimed, setLoopPrimed] = useState(false);
@@ -112,6 +132,13 @@ export function App() {
   const [readyFrames, setReadyFrames] = useState<number[]>([]);
   const [speed, setSpeed] = useState<number>(1);
   const [timelineLoading, setTimelineLoading] = useState(false);
+
+  // WebGL Wind Streamlines & Custom GPU Radar Shader FX
+  const [windEnabled, setWindEnabled] = useState(false);
+  const [windAltitude, setWindAltitude] = useState<WindAltitude>('10m');
+  const [liquidFlow, setLiquidFlow] = useState(true);
+  const [minDbz, setMinDbz] = useState(0);
+  const [stormBloom, setStormBloom] = useState(false);
 
   // Overlays
   const [overlays, setOverlays] = useState<OverlayState>({
@@ -151,6 +178,8 @@ export function App() {
   const workerRef = useRef<Worker | null>(null);
   const requestIdRef = useRef(0);
   const pageVisibleRef = useRef(true);
+  const futureEnabledRef = useRef(futureEnabled);
+  futureEnabledRef.current = futureEnabled;
 
   // Sync <meta name="color-scheme">, localStorage, media query & cross-tab storage
   useEffect(() => {
@@ -204,10 +233,13 @@ export function App() {
     }
     try {
       const nextFrames = await fetchRadarTimeline(10);
-      setFrames(nextFrames);
+      setObservedFrames(nextFrames);
       setActiveFrameIndex((prev) =>
         clearCache ? nextFrames.length - 1 : Math.min(prev, nextFrames.length - 1),
       );
+      if (futureEnabledRef.current) {
+        fetchHrrrMetadata().then((m) => m && setHrrrMeta(m)).catch(() => {});
+      }
     } finally {
       if (clearCache) setTimelineLoading(false);
     }
@@ -234,7 +266,7 @@ export function App() {
     // Sync exact NOAA OpenGeo timestamps (~145ms over HTTP/2!)
     fetchRadarTimeline(10)
       .then((nextFrames) => {
-        setFrames(nextFrames);
+        setObservedFrames(nextFrames);
       })
       .catch(() => {});
 
@@ -274,6 +306,29 @@ export function App() {
       clearInterval(interval);
     };
   }, [refreshLiveFeeds]);
+
+  // Fetch HRRR model init timestamp lazily whenever Future Radar is turned on
+  useEffect(() => {
+    if (futureEnabled && !hrrrMeta) {
+      fetchHrrrMetadata().then((m) => m && setHrrrMeta(m)).catch(() => {});
+    }
+  }, [futureEnabled, hrrrMeta]);
+
+  const handleToggleFuture = useCallback(() => {
+    setFutureEnabled((prev) => {
+      const next = !prev;
+      if (!next) {
+        setActiveFrameIndex((idx) => Math.min(idx, Math.max(0, observedFrames.length - 1)));
+      }
+      return next;
+    });
+  }, [observedFrames.length]);
+
+  const handleCycleWindAltitude = useCallback(() => {
+    setWindAltitude((cur) =>
+      cur === '10m' ? '850hPa' : cur === '850hPa' ? '250hPa' : '10m',
+    );
+  }, []);
 
   // On-demand fetch for Pro overlays (SPC Day 1 & Local Storm Reports)
   useEffect(() => {
@@ -371,7 +426,7 @@ export function App() {
     if (!isPlaying || frames.length <= 1) return;
     setLoopPrimed(true);
     setCanadaLoopPrimed(true);
-    const baseMs = 520 / speed;
+    const baseMs = 560 / speed;
     const id = window.setInterval(() => {
       if (!pageVisibleRef.current) return;
       setActiveFrameIndex((prev) => {
@@ -412,6 +467,10 @@ export function App() {
         setActiveFrameIndex((idx) => (idx >= frames.length - 1 ? 0 : idx + 1));
       } else if (e.key.toLowerCase() === 'p' && !e.metaKey && !e.ctrlKey) {
         setProMode((v) => !v);
+      } else if (e.key.toLowerCase() === 'w' && !e.metaKey && !e.ctrlKey) {
+        setWindEnabled((v) => !v);
+      } else if (e.key.toLowerCase() === 'f' && !e.metaKey && !e.ctrlKey) {
+        handleToggleFuture();
       } else if (e.key === 'Escape') {
         setPointWeather(null);
         setSelectedPin(null);
@@ -420,7 +479,7 @@ export function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [frames.length]);
+  }, [frames.length, handleToggleFuture]);
 
   const handleSelectStation = useCallback(
     (station: RadarStation | null) => {
@@ -601,8 +660,14 @@ export function App() {
         frames={frames}
         activeFrameIndex={activeFrameIndex}
         isPlaying={isPlaying}
+        speed={speed}
         loopPrimed={loopPrimed}
         canadaLoopPrimed={canadaLoopPrimed}
+        windEnabled={windEnabled}
+        windAltitude={windAltitude}
+        liquidFlow={liquidFlow}
+        minDbz={minDbz}
+        stormBloom={stormBloom}
         proMode={proMode}
         overlays={overlays}
         stations={stations}
@@ -643,6 +708,10 @@ export function App() {
         onToggleAlerts={() =>
           setOverlays((o) => ({ ...o, nwsAlerts: !o.nwsAlerts }))
         }
+        windEnabled={windEnabled}
+        windAltitude={windAltitude}
+        onToggleWind={() => setWindEnabled((v) => !v)}
+        onCycleWindAltitude={handleCycleWindAltitude}
         colorSchemePref={colorSchemePref}
         resolvedTheme={resolvedTheme}
         onChangeColorScheme={setColorSchemePref}
@@ -654,6 +723,10 @@ export function App() {
         onChangeOpacity={setRadarOpacity}
         smoothRadar={smoothRadar}
         onToggleSmooth={() => setSmoothRadar((s) => !s)}
+        liquidFlow={liquidFlow}
+        onToggleLiquidFlow={() => setLiquidFlow((v) => !v)}
+        stormBloom={stormBloom}
+        onToggleStormBloom={() => setStormBloom((v) => !v)}
       />
 
       {proMode && (
@@ -673,6 +746,18 @@ export function App() {
           onChangePalette={setPalette}
           overlays={overlays}
           onUpdateOverlays={(patch) => setOverlays((o) => ({ ...o, ...patch }))}
+          windEnabled={windEnabled}
+          onToggleWind={() => setWindEnabled((v) => !v)}
+          windAltitude={windAltitude}
+          onChangeWindAltitude={setWindAltitude}
+          futureEnabled={futureEnabled}
+          onToggleFuture={handleToggleFuture}
+          liquidFlow={liquidFlow}
+          onToggleLiquidFlow={() => setLiquidFlow((v) => !v)}
+          minDbz={minDbz}
+          onChangeMinDbz={setMinDbz}
+          stormBloom={stormBloom}
+          onToggleStormBloom={() => setStormBloom((v) => !v)}
           stations={stations}
           selectedStation={selectedStation}
           onSelectStation={handleSelectStation}
@@ -712,6 +797,9 @@ export function App() {
       <TimelineDock
         frames={frames}
         activeIndex={activeFrameIndex}
+        liveIndex={liveFrameIndex}
+        futureEnabled={futureEnabled}
+        onToggleFuture={handleToggleFuture}
         isPlaying={isPlaying}
         readyCount={readyFrames.length}
         radarQuality={radarQuality}

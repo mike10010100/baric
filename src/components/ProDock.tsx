@@ -1,3 +1,4 @@
+import { useEffect, useRef } from 'react';
 import {
   AlertTriangle,
   Cloud,
@@ -5,7 +6,9 @@ import {
   Loader2,
   Radio,
   Radar,
+  Sparkles,
   Target,
+  Wind,
   X,
   Zap,
 } from 'lucide-react';
@@ -21,6 +24,7 @@ import type {
   SatelliteMode,
   SingleSiteProduct,
   TdwrProduct,
+  WindAltitude,
 } from '../types/radar';
 
 interface ProDockProps {
@@ -30,6 +34,18 @@ interface ProDockProps {
   onChangePalette: (p: PaletteId) => void;
   overlays: OverlayState;
   onUpdateOverlays: (patch: Partial<OverlayState>) => void;
+  windEnabled: boolean;
+  onToggleWind: () => void;
+  windAltitude: WindAltitude;
+  onChangeWindAltitude: (alt: WindAltitude) => void;
+  futureEnabled: boolean;
+  onToggleFuture: () => void;
+  liquidFlow: boolean;
+  onToggleLiquidFlow: () => void;
+  minDbz: number;
+  onChangeMinDbz: (dbz: number) => void;
+  stormBloom: boolean;
+  onToggleStormBloom: () => void;
   stations: RadarStation[];
   selectedStation: RadarStation | null;
   onSelectStation: (station: RadarStation | null) => void;
@@ -66,6 +82,18 @@ export function ProDock(props: ProDockProps) {
     onChangePalette,
     overlays,
     onUpdateOverlays,
+    windEnabled,
+    onToggleWind,
+    windAltitude,
+    onChangeWindAltitude,
+    futureEnabled,
+    onToggleFuture,
+    liquidFlow,
+    onToggleLiquidFlow,
+    minDbz,
+    onChangeMinDbz,
+    stormBloom,
+    onToggleStormBloom,
     stations,
     selectedStation,
     onSelectStation,
@@ -81,6 +109,15 @@ export function ProDock(props: ProDockProps) {
     tdwrProduct,
     onSelectTdwrProduct,
   } = props;
+
+  const dbzSliderRef = useRef<HTMLInputElement | null>(null);
+  useEffect(() => {
+    const el = dbzSliderRef.current;
+    if (!el) return;
+    el.style.setProperty('--attr-min', '0');
+    el.style.setProperty('--attr-max', '50');
+    el.style.setProperty('--control-value', String(minDbz));
+  }, [minDbz]);
 
   const uniqueElevs = level2Volume ? getUniqueElevations(level2Volume).slice(0, 8) : [];
   const volumeMoments = new Set<SingleSiteProduct>();
@@ -279,6 +316,95 @@ export function ProDock(props: ProDockProps) {
             </button>
           ))}
         </div>
+      </div>
+
+      {/* GPU Shaders, Wind Streamlines & Forecast */}
+      <div className="pro-section">
+        <div className="pro-section-head">
+          <span className="pro-section-title">
+            <Wind size={14} aria-hidden="true" />
+            Wind &amp; GPU Shaders
+          </span>
+        </div>
+
+        <div className="overlay-toggles">
+          <button
+            type="button"
+            className={`overlay-chip ${windEnabled ? 'is-on' : ''}`}
+            onClick={onToggleWind}
+            aria-pressed={windEnabled}
+          >
+            <Wind size={13} /> Wind Flow
+          </button>
+          <button
+            type="button"
+            className={`overlay-chip ${futureEnabled ? 'is-on' : ''}`}
+            onClick={onToggleFuture}
+            aria-pressed={futureEnabled}
+          >
+            <Sparkles size={13} /> Future +6h
+          </button>
+          <button
+            type="button"
+            className={`overlay-chip ${liquidFlow ? 'is-on' : ''}`}
+            onClick={onToggleLiquidFlow}
+            aria-pressed={liquidFlow}
+          >
+            Liquid 60fps
+          </button>
+          <button
+            type="button"
+            className={`overlay-chip ${stormBloom ? 'is-on' : ''}`}
+            onClick={onToggleStormBloom}
+            aria-pressed={stormBloom}
+          >
+            Core Bloom
+          </button>
+        </div>
+
+        <div className="pro-sublabel">Wind Altitude Level</div>
+        <div className="segmented-3" role="radiogroup" aria-label="Wind streamline altitude">
+          {(
+            [
+              ['10m', 'Surface'],
+              ['850hPa', '850 hPa'],
+              ['250hPa', 'Jet 250'],
+            ] as Array<[WindAltitude, string]>
+          ).map(([alt, lbl]) => (
+            <button
+              key={alt}
+              type="button"
+              role="radio"
+              aria-checked={windAltitude === alt}
+              className={`seg-btn ${windAltitude === alt ? 'is-active' : ''}`}
+              onClick={() => {
+                onChangeWindAltitude(alt);
+                if (!windEnabled) onToggleWind();
+              }}
+            >
+              {lbl}
+            </button>
+          ))}
+        </div>
+
+        <div className="setting-label-row" style={{ marginTop: 4 }}>
+          <label htmlFor="pro-dbz-filter" className="pro-sublabel" style={{ marginTop: 0 }}>
+            GPU Core Filter
+          </label>
+          <span className="mono-val">{minDbz > 0 ? `≥ ${minDbz} dBZ` : 'All'}</span>
+        </div>
+        <input
+          ref={dbzSliderRef}
+          id="pro-dbz-filter"
+          type="range"
+          className="radome-range"
+          min={0}
+          max={50}
+          step={5}
+          value={minDbz}
+          aria-valuetext={minDbz > 0 ? `${minDbz} dBZ minimum` : 'Off, showing all precipitation'}
+          onChange={(e) => onChangeMinDbz(Number(e.target.value))}
+        />
       </div>
 
       {/* GOES Satellite */}
