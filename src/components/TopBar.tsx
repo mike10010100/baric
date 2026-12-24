@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Check,
   Crosshair,
+  Download,
   Globe2,
   Link2,
   MapPin,
@@ -65,7 +66,9 @@ interface TopBarProps {
   onToggleLiquidFlow: () => void;
   stormBloom: boolean;
   onToggleStormBloom: () => void;
+  canInstallPwa: boolean;
   isStandalonePwa: boolean;
+  onInstallPwa: () => void;
 }
 
 export function TopBar(props: TopBarProps) {
@@ -104,7 +107,9 @@ export function TopBar(props: TopBarProps) {
     onToggleLiquidFlow,
     stormBloom,
     onToggleStormBloom,
+    canInstallPwa,
     isStandalonePwa,
+    onInstallPwa,
   } = props;
 
   const [query, setQuery] = useState('');
@@ -350,18 +355,20 @@ export function TopBar(props: TopBarProps) {
       </div>
 
       {/* Right Action Cluster */}
-      <div className="glass-pill actions-cluster">
+      <div className={`glass-pill actions-cluster ${canInstallPwa ? 'has-install' : ''}`}>
         {/* Region switcher */}
         <div className="dropdown-wrap" ref={regionWrapRef}>
           <button
             type="button"
-            className="action-btn"
+            className="action-btn region-btn"
             onClick={() => setRegionOpen((v) => !v)}
             aria-expanded={regionOpen}
             aria-haspopup="menu"
+            aria-label={`Region: ${activeRegion.label}`}
+            title={`Region: ${activeRegion.label}`}
           >
             <Globe2 size={15} aria-hidden="true" />
-            <span>{activeRegion.shortLabel}</span>
+            <span className="region-label">{activeRegion.shortLabel}</span>
           </button>
 
           {regionOpen && (
@@ -440,6 +447,19 @@ export function TopBar(props: TopBarProps) {
           )}
           <span>Pro</span>
         </button>
+
+        {/* Compact Native PWA Install Button (appears only when browser signals installability) */}
+        {canInstallPwa && (
+          <button
+            type="button"
+            className="icon-btn pwa-topbar-btn"
+            onClick={onInstallPwa}
+            aria-label="Install Baric app"
+            title="Install Baric app"
+          >
+            <Download size={15} aria-hidden="true" />
+          </button>
+        )}
 
         {/* Shareable Link Copy Button (per modern-web-guidance/copy-button) */}
         <span className="share-copy-wrap">
@@ -630,12 +650,23 @@ export function TopBar(props: TopBarProps) {
           </div>
         </div>
 
-        {isStandalonePwa && (
+        {(canInstallPwa || isStandalonePwa) && (
           <div className="setting-group pwa-group">
-            <span className="pwa-installed-note">
-              <Check size={13} aria-hidden="true" />
-              <span>Running as installed app</span>
-            </span>
+            {canInstallPwa ? (
+              <button
+                type="button"
+                className="pwa-install-btn"
+                onClick={onInstallPwa}
+              >
+                <Download size={14} aria-hidden="true" />
+                <span>Install Baric App</span>
+              </button>
+            ) : (
+              <span className="pwa-installed-note">
+                <Check size={13} aria-hidden="true" />
+                <span>Running as installed app</span>
+              </span>
+            )}
           </div>
         )}
 
