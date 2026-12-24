@@ -495,9 +495,8 @@ export function registerBaricTileProtocol(): void {
   if (protocolRegistered) return;
   protocolRegistered = true;
 
-  // Raise MapLibre's internal parallel raster cap from 16 -> 32 so HTTP/2 OpenGeo tiles,
-  // HD sharpening, and loop prefetching run concurrently without artificial client queuing.
-  maplibregl.setMaxParallelImageRequests(32);
+  // Keep parallel raster tile concurrency respectful of public government WMS servers
+  maplibregl.setMaxParallelImageRequests(16);
 
   maplibregl.addProtocol('baric-tile', async (params, abortController) => {
     const stripped = params.url.replace(/^baric-tile:\/\//, '');
