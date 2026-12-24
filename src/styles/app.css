@@ -393,6 +393,7 @@ select:focus-visible {
   padding: 0 11px;
   font-size: 13px;
   font-weight: 500;
+  white-space: nowrap;
 }
 
 .alerts-btn.is-on {
@@ -464,6 +465,7 @@ select:focus-visible {
   font-weight: 600;
   border: 1px solid var(--border);
   background: var(--surface-sub);
+  white-space: nowrap;
 }
 
 .pro-toggle-btn:hover {
@@ -2064,6 +2066,22 @@ input[type="range"].radome-range:focus-visible {
 
   .actions-cluster {
     margin-left: auto;
+    max-width: 100%;
+  }
+
+  .search-results {
+    position: fixed;
+    top: 62px;
+    left: 10px;
+    right: 10px;
+    min-width: 0;
+    max-width: none;
+    z-index: 45;
+  }
+
+  .region-menu {
+    left: 0;
+    right: auto;
   }
 
   .hide-sm {
@@ -2131,7 +2149,31 @@ input[type="range"].radome-range:focus-visible {
 
 @media (max-width: 560px) {
   .brand-status {
-    max-width: 118px;
+    max-width: 112px;
+  }
+
+  .actions-cluster {
+    gap: 4px;
+    padding: 4px 6px;
+    min-height: 40px;
+  }
+
+  .actions-cluster .action-btn,
+  .actions-cluster .pro-toggle-btn {
+    height: 30px;
+    padding: 0 8px;
+    font-size: 12px;
+    gap: 4px;
+  }
+
+  .actions-cluster .icon-btn {
+    width: 30px;
+    height: 30px;
+  }
+
+  .actions-cluster .wind-alt-chip {
+    padding: 1px 5px;
+    font-size: 9.5px;
   }
 
   .search-kbd {
