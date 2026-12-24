@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import * as maplibregl from 'maplibre-gl';
 import maplibreWorkerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url';
 import 'maplibre-gl/dist/maplibre-gl.css';
@@ -218,6 +218,8 @@ export function RadarMap(props: RadarMapProps) {
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<maplibregl.Map | null>(null);
+  const compassNeedleRef = useRef<SVGGElement | null>(null);
+  const [isRotated, setIsRotated] = useState(false);
   const styleReadyRef = useRef(false);
   const anchorLayerRef = useRef<string | undefined>(undefined);
   const polarLayerRef = useRef<PolarRadarLayer | null>(null);
@@ -765,7 +767,18 @@ export function RadarMap(props: RadarMapProps) {
       }
     });
 
+    const syncCompass = () => {
+      const bearing = map.getBearing();
+      if (compassNeedleRef.current) {
+        compassNeedleRef.current.style.transform = `rotate(${-bearing}deg)`;
+      }
+      const rotatedNow = Math.abs(bearing) >= 0.5;
+      setIsRotated((prev) => (prev === rotatedNow ? prev : rotatedNow));
+    };
+    map.on('rotate', syncCompass);
+
     map.on('moveend', (ev) => {
+      syncCompass();
       evaluateQuality();
       scheduleGpuSync();
       const c = map.getCenter();
@@ -1049,13 +1062,53 @@ export function RadarMap(props: RadarMapProps) {
     });
   }, [cameraCommand]);
 
+  const handleResetNorth = () => {
+    const map = mapRef.current;
+    if (!map) return;
+    const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    map.resetNorth({ duration: reduced ? 0 : 420 });
+  };
+
   return (
-    <div
-      ref={containerRef}
-      className="baric-map-canvas"
-      role="application"
-      aria-label="Interactive North America and global weather radar map"
-    />
+    <>
+      <div
+        ref={containerRef}
+        className="baric-map-canvas"
+        role="application"
+        aria-label="Interactive North America and global weather radar map"
+      />
+      <button
+        type="button"
+        className={`compass-reset-btn glass-pill ${isRotated ? 'is-visible' : ''}`}
+        onClick={handleResetNorth}
+        aria-label="Reset map orientation to true north"
+        aria-hidden={!isRotated}
+        tabIndex={isRotated ? 0 : -1}
+        title="Reset to true north"
+      >
+        <svg viewBox="0 0 32 32" fill="none" aria-hidden="true">
+          <circle
+            cx="16"
+            cy="16"
+            r="12.5"
+            stroke="currentColor"
+            strokeOpacity="0.22"
+            strokeWidth="1.2"
+          />
+          <g ref={compassNeedleRef} className="compass-needle">
+            {/* North pointer (coral red) */}
+            <path d="M16 5.5 L19.4 16 L16 14.3 L12.6 16 Z" fill="#f43f5e" />
+            {/* South pointer (subtle neutral) */}
+            <path
+              d="M16 26.5 L19.4 16 L16 17.7 L12.6 16 Z"
+              fill="currentColor"
+              fillOpacity="0.45"
+            />
+            <circle cx="16" cy="16" r="1.7" fill="currentColor" />
+          </g>
+        </svg>
+      </button>
+    </>
   );
 }
 
