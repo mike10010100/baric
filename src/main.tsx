@@ -1,5 +1,7 @@
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
+import '@fontsource-variable/inter';
+import '@fontsource-variable/jetbrains-mono';
 import App from './App';
 import { loadBasemapStyle } from './map/basemap';
 import './styles/app.css';
@@ -18,6 +20,15 @@ const initialTheme = (() => {
   return window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
 })();
 void loadBasemapStyle(initialTheme);
+
+// Register lightweight app-shell Service Worker in production builds for offline-ready PWA boot
+if ('serviceWorker' in navigator && import.meta.env.PROD) {
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register('./sw.js', { scope: './' }).catch(() => {
+      // Non-fatal if browser restricts service workers (e.g., private browsing)
+    });
+  });
+}
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
