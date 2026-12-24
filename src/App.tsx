@@ -59,11 +59,6 @@ const LEGACY_SCHEME_KEYS = ['oktas:color-scheme', 'radome:color-scheme'] as cons
 const LOCATION_KEY = 'baric:user-location';
 const LEGACY_LOCATION_KEYS = ['oktas:user-location', 'radome:user-location'] as const;
 
-interface BeforeInstallPromptEvent extends Event {
-  prompt: () => Promise<void>;
-  userChoice: Promise<{ outcome: 'accepted' | 'dismissed'; platform: string }>;
-}
-
 function isRunningStandalone(): boolean {
   return (
     window.matchMedia?.('(display-mode: standalone)').matches ||
@@ -269,8 +264,6 @@ export function App() {
   const [activeAlert, setActiveAlert] = useState<WeatherAlertFeature | null>(null);
   const [telemetry, setTelemetry] = useState<CursorTelemetry | null>(null);
   const [isStandalonePwa, setIsStandalonePwa] = useState<boolean>(isRunningStandalone);
-  const [installPromptEvent, setInstallPromptEvent] =
-    useState<BeforeInstallPromptEvent | null>(null);
 
   const workerRef = useRef<Worker | null>(null);
   const requestIdRef = useRef(0);
@@ -296,41 +289,21 @@ export function App() {
     }
   }, [colorSchemePref, resolvedTheme]);
 
-  // Capture standard browser PWA install prompt when available (zero nag banners; offered inside Settings)
+  // Track standalone PWA state without calling preventDefault() on beforeinstallprompt,
+  // so Android Chrome shows its native bottom Richer Install UI and Desktop Chrome/Edge
+  // shows the native URL-bar install icon cleanly.
   useEffect(() => {
-    const onBeforeInstall = (ev: Event) => {
-      ev.preventDefault();
-      setInstallPromptEvent(ev as BeforeInstallPromptEvent);
-    };
-    const onInstalled = () => {
-      setInstallPromptEvent(null);
-      setIsStandalonePwa(true);
-    };
+    const onInstalled = () => setIsStandalonePwa(true);
     const standaloneMq = window.matchMedia?.('(display-mode: standalone)');
     const onDisplayModeChange = () => setIsStandalonePwa(isRunningStandalone());
 
-    window.addEventListener('beforeinstallprompt', onBeforeInstall);
     window.addEventListener('appinstalled', onInstalled);
     standaloneMq?.addEventListener('change', onDisplayModeChange);
     return () => {
-      window.removeEventListener('beforeinstallprompt', onBeforeInstall);
       window.removeEventListener('appinstalled', onInstalled);
       standaloneMq?.removeEventListener('change', onDisplayModeChange);
     };
   }, []);
-
-  const handleInstallPwa = useCallback(async () => {
-    if (!installPromptEvent) return;
-    try {
-      await installPromptEvent.prompt();
-      const choice = await installPromptEvent.userChoice;
-      if (choice.outcome === 'accepted') {
-        setInstallPromptEvent(null);
-      }
-    } catch {
-      // Ignore cancelled prompt
-    }
-  }, [installPromptEvent]);
 
   useEffect(() => {
     const mq = window.matchMedia('(prefers-color-scheme: dark)');
@@ -1003,19 +976,15 @@ export function App() {
         onToggleLiquidFlow={() => setLiquidFlow((v) => !v)}
         stormBloom={stormBloom}
         onToggleStormBloom={() => setStormBloom((v) => !v)}
-        canInstallPwa={!isStandalonePwa && installPromptEvent !== null}
         isStandalonePwa={isStandalonePwa}
-        onInstallPwa={handleInstallPwa}
       />
 
       <InstallBanner
-        canInstallPwa={!isStandalonePwa && installPromptEvent !== null}
         isStandalonePwa={isStandalonePwa}
         suppressed={
           Boolean(pointWeather || weatherLoading || weatherError || activeAlert)
         }
         proMode={proMode}
-        onInstallPwa={handleInstallPwa}
       />
 
       {proMode && (

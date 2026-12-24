@@ -663,27 +663,6 @@ select:focus-visible {
   margin: 0;
 }
 
-.pwa-install-btn {
-  width: 100%;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 7px;
-  min-block-size: 36px;
-  padding: 7px 12px;
-  border-radius: 10px;
-  border: 1px solid var(--accent);
-  background: var(--accent-soft);
-  color: var(--accent);
-  font-size: 13px;
-  font-weight: 600;
-  transition: filter 140ms ease, background 140ms ease;
-}
-
-.pwa-install-btn:hover {
-  filter: brightness(1.08);
-}
-
 .pwa-installed-note {
   display: inline-flex;
   align-items: center;
@@ -771,41 +750,6 @@ select:focus-visible {
   display: inline-flex;
   align-items: center;
   gap: 3px;
-}
-
-.install-banner-cta {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  min-block-size: 32px;
-  padding: 0 12px;
-  border-radius: 999px;
-  border: 1px solid var(--accent);
-  background: var(--accent);
-  color: #06101f;
-  font-size: 12.5px;
-  font-weight: 600;
-  white-space: nowrap;
-  flex-shrink: 0;
-  transition: filter 140ms ease;
-}
-
-:root:has(> head > meta[name="color-scheme"][content="light"]) .install-banner-cta {
-  color: #ffffff;
-}
-
-@media (prefers-color-scheme: light) {
-  .install-banner-cta {
-    color: #ffffff;
-  }
-}
-
-:root:has(> head > meta[name="color-scheme"][content="dark"]) .install-banner-cta {
-  color: #06101f;
-}
-
-.install-banner-cta:hover {
-  filter: brightness(1.08);
 }
 
 .install-banner-close {
