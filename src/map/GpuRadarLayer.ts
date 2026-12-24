@@ -1,17 +1,15 @@
 import * as maplibregl from 'maplibre-gl';
 import { RADAR_PALETTES, buildLut } from '../data/palettes';
 import {
-  FLOW_GRID_STEPS,
   FLOW_VERTS,
   MAX_FLOW_UV,
-  PAD_RATIO,
   buildPaddedField,
-  encodeFlowToRgba,
 } from '../providers/opticalFlow';
 import {
+  getCachedFlowRgba,
   getCachedTileField,
   getNeighborTileFields,
-  getOrComputePaddedOpticalFlow,
+  requestFlowRgbaAsync,
 } from '../providers/tileHarmonizer';
 import type {
   CompositeMode,
@@ -169,8 +167,9 @@ export interface GpuRadarConfig {
   isPlaying: boolean;
 }
 
-const MAX_GPU_TEXTURES = 64;
-const MAX_FLOW_TEXTURES = 40;
+const MAX_GPU_TEXTURES = 84;
+const MAX_FLOW_TEXTURES = 48;
+const MAX_UPLOADS_PER_FRAME = 4;
 
 /**
  * Custom MapLibre GL WebGL Composite Radar Shader Layer.
@@ -216,6 +215,10 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
   private fieldTextures = new Map<string, GpuTexEntry>();
   private flowTextures = new Map<string, GpuTexEntry>();
   private useCounter = 0;
+  private quadVerts = new Float32Array(24);
+  private packScratch = new Uint8Array(560 * 560 * 4);
+  private interacting = false;
+  private lastGoodZoom: number | null = null;
 
   private config: GpuRadarConfig = {
     enabled: false,
@@ -254,12 +257,73 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
     this.map?.triggerRepaint();
   }
 
+  /**
+   * Locks GPU zoom level and pauses new texture/flow uploads during active pinch/wheel zoom
+   * so MapLibre scales existing GPU textures at locked 60 FPS with zero stutter!
+   */
+  setInteracting(active: boolean): void {
+    this.interacting = active;
+    if (!active) {
+      this.map?.triggerRepaint();
+    }
+  }
+
   /** Reports whether this layer currently has cached fields to paint the active viewport */
   hasRenderableCoverage(): boolean {
     if (!this.config.enabled || !this.map || this.config.frames.length === 0) return false;
     if (this.config.compositeMode === 'us-ptype') return false;
     const { z } = this.pickCoveringZoom();
     return z !== null;
+  }
+
+  /** Reports whether a specific frame index already has cached coverage at current or fallback zoom */
+  hasFrameCoverage(frameIdx: number): boolean {
+    if (!this.map || frameIdx < 0 || frameIdx >= this.config.frames.length) return false;
+    const frame = this.config.frames[frameIdx];
+    const mode = this.config.compositeMode;
+    const zoom = this.map.getZoom();
+    const bounds = this.map.getBounds();
+    const idealZ = Math.max(1, Math.min(8, Math.floor(zoom) - 1));
+    const zList = Array.from(
+      new Set(
+        [idealZ, this.lastGoodZoom, Math.max(1, idealZ - 1), Math.min(8, idealZ + 1)].filter(
+          (v): v is number => v !== null,
+        ),
+      ),
+    );
+    const west = Math.max(-179.9, bounds.getWest());
+    const east = Math.min(179.9, bounds.getEast());
+    const north = Math.min(84.5, bounds.getNorth());
+    const south = Math.max(-84.5, bounds.getSouth());
+
+    for (const z of zList) {
+      const n = 2 ** z;
+      const xMin = Math.max(0, Math.min(n - 1, Math.floor(((west + 180) / 360) * n)));
+      const xMax = Math.max(0, Math.min(n - 1, Math.floor(((east + 180) / 360) * n)));
+      const latToY = (lat: number) => {
+        const rad = (lat * Math.PI) / 180;
+        return Math.floor(
+          ((1 - Math.log(Math.tan(rad) + 1 / Math.cos(rad)) / Math.PI) / 2) * n,
+        );
+      };
+      const yMin = Math.max(0, Math.min(n - 1, latToY(north)));
+      const yMax = Math.max(0, Math.min(n - 1, latToY(south)));
+      let hits = 0;
+      let total = 0;
+      for (let y = yMin; y <= yMax; y++) {
+        for (let x = xMin; x <= xMax; x++) {
+          total++;
+          if (
+            getCachedTileField(mode, 256, frame.isoTime, frame.iemOffset, z, x, y) ||
+            getCachedTileField(mode, 512, frame.isoTime, frame.iemOffset, z, x, y)
+          ) {
+            hits++;
+          }
+        }
+      }
+      if (total > 0 && hits >= Math.ceil(total * 0.6)) return true;
+    }
+    return false;
   }
 
   onAdd(map: maplibregl.Map, gl: WebGLRenderingContext): void {
@@ -382,10 +446,10 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
     primaryRing: Array<Uint8Array | undefined>,
     resPx: number,
     padPx: number,
+    uploadBudget: { remaining: number; deferred: boolean },
     canadaRing?: Array<Uint8Array | undefined>,
     canadaResPx?: number,
-  ): GpuTexEntry {
-    // Include neighbor bitmask in cache key so arriving neighbor tiles automatically upgrade halo seamlessly!
+  ): GpuTexEntry | null {
     let nbrMask = 0;
     for (let i = 0; i < 9; i++) {
       if (primaryRing[i]) nbrMask |= 1 << i;
@@ -396,17 +460,45 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
         if (canadaRing[i]) caMask |= 1 << i;
       }
     }
-    const texKey = `${key}|p${padPx}|n${nbrMask}|c${caMask}`;
-    const existing = this.fieldTextures.get(texKey);
+    const exactKey = `${key}|p${padPx}|n${nbrMask}|c${caMask}`;
+    const existing = this.fieldTextures.get(exactKey);
     if (existing) {
       existing.lastUsed = ++this.useCounter;
       return existing;
     }
 
+    // While actively zooming or when per-frame upload budget is spent, reuse any prior
+    // texture for this same tile (even with an older neighbor mask) so zoom never stalls!
+    const basePrefix = `${key}|p${padPx}|`;
+    let fallback: GpuTexEntry | null = null;
+    if (this.interacting || uploadBudget.remaining <= 0) {
+      for (const [k, v] of this.fieldTextures.entries()) {
+        if (k.startsWith(basePrefix)) {
+          fallback = v;
+          break;
+        }
+      }
+      if (fallback) {
+        fallback.lastUsed = ++this.useCounter;
+        if (!this.interacting) uploadBudget.deferred = true;
+        return fallback;
+      }
+      if (this.interacting) return null;
+      if (uploadBudget.remaining <= 0) {
+        uploadBudget.deferred = true;
+        return null;
+      }
+    }
+
+    uploadBudget.remaining--;
     const padded = buildPaddedField(primaryRing, resPx, padPx);
     const size = padded.size;
     const pixelCount = size * size;
-    const rgba = new Uint8Array(pixelCount * 4);
+    const byteLen = pixelCount * 4;
+    if (this.packScratch.length < byteLen) {
+      this.packScratch = new Uint8Array(byteLen);
+    }
+    const rgba = this.packScratch.subarray(0, byteLen);
 
     if (canadaRing && caMask !== 0 && canadaResPx) {
       const caPad = Math.round((padPx / resPx) * canadaResPx);
@@ -424,6 +516,7 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
           const o = (pRow + x) * 4;
           rgba[o] = (packed & 127) << 1;
           rgba[o + 1] = (packed & 128) !== 0 ? 255 : 0;
+          rgba[o + 2] = 0;
           rgba[o + 3] = 255;
         }
       }
@@ -433,6 +526,7 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
         const o = p * 4;
         rgba[o] = (packed & 127) << 1;
         rgba[o + 1] = (packed & 128) !== 0 ? 255 : 0;
+        rgba[o + 2] = 0;
         rgba[o + 3] = 255;
       }
     }
@@ -448,29 +542,40 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
 
     const entry: GpuTexEntry = { tex, resPx, padPx, lastUsed: ++this.useCounter };
-    this.fieldTextures.set(texKey, entry);
+    this.fieldTextures.set(exactKey, entry);
     this.evictIfNeeded(gl, this.fieldTextures, MAX_GPU_TEXTURES);
     return entry;
   }
 
-  private getOrUploadFlowTexture(
+  /**
+   * 100% NON-BLOCKING flow texture lookup:
+   * - If flow is already computed by a worker -> binds it in ~0.01ms!
+   * - If not yet computed -> dispatches async worker job (when not zooming) and returns null
+   *   so the current frame renders smoothly with 0ms linear crossfade instead of stalling!
+   */
+  private getOrRequestFlowTexture(
     gl: WebGLRenderingContext,
     flowKey: string,
     ringA: Array<Uint8Array | undefined>,
     ringB: Array<Uint8Array | undefined>,
     resPx: number,
-  ): GpuTexEntry {
+  ): GpuTexEntry | null {
     const existing = this.flowTextures.get(flowKey);
     if (existing) {
       existing.lastUsed = ++this.useCounter;
       return existing;
     }
 
-    const padPx = Math.round(resPx * PAD_RATIO);
-    const padA = buildPaddedField(ringA, resPx, padPx);
-    const padB = buildPaddedField(ringB, resPx, padPx);
-    const flow = getOrComputePaddedOpticalFlow(flowKey, padA, padB);
-    const rgba = encodeFlowToRgba(flow);
+    const cached = getCachedFlowRgba(flowKey);
+    if (!cached) {
+      if (!this.interacting) {
+        requestFlowRgbaAsync(flowKey, ringA, ringB, resPx, () => {
+          this.map?.triggerRepaint();
+        });
+      }
+      return null;
+    }
+
     const tex = gl.createTexture()!;
     gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
@@ -478,12 +583,12 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
       gl.TEXTURE_2D,
       0,
       gl.RGBA,
-      FLOW_VERTS,
-      FLOW_VERTS,
+      cached.dim || FLOW_VERTS,
+      cached.dim || FLOW_VERTS,
       0,
       gl.RGBA,
       gl.UNSIGNED_BYTE,
-      rgba,
+      cached.rgba,
     );
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
@@ -492,7 +597,7 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
 
     const entry: GpuTexEntry = {
       tex,
-      resPx: FLOW_GRID_STEPS + 1,
+      resPx: cached.dim || FLOW_VERTS,
       padPx: 0,
       lastUsed: ++this.useCounter,
     };
@@ -520,7 +625,13 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
 
     // MapLibre with tileSize: 1024 requests tile zoom = floor(zoom) - 1 (capped at maxzoom 8)
     const idealZ = Math.max(1, Math.min(8, Math.floor(zoom) - 1));
-    const zOrder = [idealZ, Math.min(8, idealZ + 1), Math.max(1, idealZ - 1)];
+    // During active pinch/wheel zoom, prioritize the already-uploaded zoom level so
+    // hardware scaling stays locked at 60 FPS; after zoom settles, fall back smoothly to
+    // lastGoodZoom until the new zoom's tiles finish loading (zero 1/18 stall or flicker!).
+    const rawOrder: Array<number | null> = this.interacting
+      ? [this.lastGoodZoom, idealZ, Math.max(1, idealZ - 1), Math.min(8, idealZ + 1)]
+      : [idealZ, this.lastGoodZoom, Math.max(1, idealZ - 1), Math.min(8, idealZ + 1)];
+    const zOrder = Array.from(new Set(rawOrder.filter((v): v is number => v !== null)));
 
     for (const z of zOrder) {
       const n = 2 ** z;
@@ -553,6 +664,9 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
         }
       }
       if (total > 0 && hits >= Math.ceil(total * 0.6)) {
+        if (!this.interacting) {
+          this.lastGoodZoom = z;
+        }
         return { z, xMin, xMax, yMin, yMax };
       }
     }
@@ -622,6 +736,7 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
     // and full optical-flow advection across observed/nowcast scans so storm bands never shear!
     const allowOpticalFlow =
       isMorphing && frameA.kind !== 'hrrr' && frameB.kind !== 'hrrr';
+    const uploadBudget = { remaining: MAX_UPLOADS_PER_FRAME, deferred: false };
 
     for (let y = yMin; y <= yMax; y++) {
       for (let x = xMin; x <= xMax; x++) {
@@ -641,7 +756,7 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
         if (!fieldA && !caFieldA && !isMorphing) continue;
 
         const resA = fieldA ? entryA!.resPx : caA?.resPx ?? 256;
-        const gpuPadPx = isMorphing ? 24 : 8; // Seamless cross-tile halo for Liquid Flow & Bloom!
+        const gpuPadPx = isMorphing ? 16 : 8;
         const ringA = getNeighborTileFields(
           mode,
           resA,
@@ -671,9 +786,11 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
           ringA,
           resA,
           gpuPadPx,
+          uploadBudget,
           caRingA,
           256,
         );
+        if (!texEntryA) continue;
 
         let texB = texEntryA.tex;
         let flowTex = this.neutralFlowTex!;
@@ -720,23 +837,22 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
               ringB,
               resB,
               gpuPadPx,
+              uploadBudget,
               caRingB,
               256,
             );
-            texB = texEntryB.tex;
-            blendT = rawFrac;
+            if (texEntryB) {
+              texB = texEntryB.tex;
+              blendT = rawFrac;
 
-            if (allowOpticalFlow && resA === resB && ringA.some(Boolean) && ringB.some(Boolean)) {
-              let mA = 0;
-              let mB = 0;
-              for (let k = 0; k < 9; k++) {
-                if (ringA[k]) mA |= 1 << k;
-                if (ringB[k]) mB |= 1 << k;
+              if (allowOpticalFlow && resA === resB && ringA.some(Boolean) && ringB.some(Boolean)) {
+                const fKey = `gpuflow:${mode}/${resA}/${frameA.isoTime || 'live'}:${frameA.iemOffset}->${frameB.isoTime || 'live'}:${frameB.iemOffset}/${z}/${x}/${y}`;
+                const flowEntry = this.getOrRequestFlowTexture(gl, fKey, ringA, ringB, resA);
+                if (flowEntry) {
+                  flowTex = flowEntry.tex;
+                  hasFlow = 1;
+                }
               }
-              const fKey = `gpuflow:${mode}/${resA}/${frameA.isoTime || 'live'}:${frameA.iemOffset}->${frameB.isoTime || 'live'}:${frameB.iemOffset}/${z}/${x}/${y}|m${mA}_${mB}`;
-              const flowEntry = this.getOrUploadFlowTexture(gl, fKey, ringA, ringB, resA);
-              flowTex = flowEntry.tex;
-              hasFlow = 1;
             }
           }
         }
@@ -748,15 +864,14 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
         const my0 = y / n;
         const my1 = (y + 1) / n;
 
-        const quad = new Float32Array([
-          mx0, my0, 0, 0,
-          mx1, my0, 1, 0,
-          mx0, my1, 0, 1,
-          mx0, my1, 0, 1,
-          mx1, my0, 1, 0,
-          mx1, my1, 1, 1,
-        ]);
-        gl.bufferData(gl.ARRAY_BUFFER, quad, gl.STREAM_DRAW);
+        const q = this.quadVerts;
+        q[0] = mx0; q[1] = my0; q[2] = 0; q[3] = 0;
+        q[4] = mx1; q[5] = my0; q[6] = 1; q[7] = 0;
+        q[8] = mx0; q[9] = my1; q[10] = 0; q[11] = 1;
+        q[12] = mx0; q[13] = my1; q[14] = 0; q[15] = 1;
+        q[16] = mx1; q[17] = my0; q[18] = 1; q[19] = 0;
+        q[20] = mx1; q[21] = my1; q[22] = 1; q[23] = 1;
+        gl.bufferData(gl.ARRAY_BUFFER, q, gl.STREAM_DRAW);
         gl.vertexAttribPointer(this.aMercator, 2, gl.FLOAT, false, 16, 0);
         gl.vertexAttribPointer(this.aUv, 2, gl.FLOAT, false, 16, 8);
 
@@ -782,5 +897,8 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
     }
 
     gl.disableVertexAttribArray(this.aUv);
+    if (uploadBudget.deferred) {
+      this.map.triggerRepaint();
+    }
   }
 }

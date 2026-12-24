@@ -317,7 +317,10 @@ export function App() {
   const handleToggleFuture = useCallback(() => {
     setFutureEnabled((prev) => {
       const next = !prev;
-      if (!next) {
+      if (next) {
+        // Immediately pre-warm optical-flow nowcast & HRRR tiles off-thread so Play transitions smoothly!
+        setLoopPrimed(true);
+      } else {
         setActiveFrameIndex((idx) => Math.min(idx, Math.max(0, observedFrames.length - 1)));
       }
       return next;
@@ -394,6 +397,10 @@ export function App() {
 
   const readySetRef = useRef<Set<number>>(new Set());
   readySetRef.current = new Set(readyFrames);
+  const mapInteractingRef = useRef(false);
+  const handleMapInteractingChange = useCallback((active: boolean) => {
+    mapInteractingRef.current = active;
+  }, []);
 
   // Gentle, API-respectful background loop pre-warming for fast HTTP/2 NOAA OpenGeo feeds only.
   // Waits until live 512px HD radar & initial geolocation settle, and keeps HTTP/1.1 ECCC Canada
@@ -421,26 +428,39 @@ export function App() {
     return () => clearTimeout(timer);
   }, [compositeMode, loopPrimed, isPlaying, locating, radarQuality, frames.length]);
 
-  // Buffered playback timer — NEVER steps onto a blank unloaded frame!
+  // Buffered playback timer — pauses frame-stepping cleanly during active zoom gestures
+  // and never hard-halts on slow cold HRRR frames (smoothly loops ready frames while HRRR warms!)
   useEffect(() => {
     if (!isPlaying || frames.length <= 1) return;
     setLoopPrimed(true);
     setCanadaLoopPrimed(true);
     const baseMs = 560 / speed;
+    let stallTicks = 0;
     const id = window.setInterval(() => {
-      if (!pageVisibleRef.current) return;
+      if (!pageVisibleRef.current || mapInteractingRef.current) return;
       setActiveFrameIndex((prev) => {
         const ready = readySetRef.current;
-        // Wait until at least 3 frames are ready before looping so playback is smooth & non-blank
         if (ready.size < Math.min(3, frames.length)) return prev;
         const candidate = prev >= frames.length - 1 ? 0 : prev + 1;
-        if (ready.has(candidate)) return candidate;
-        // If candidate is still buffering, hold current frame until it finishes
+        if (ready.has(candidate)) {
+          stallTicks = 0;
+          return candidate;
+        }
+        // If an HRRR forecast frame is still cold-loading on IEM, wait at most 1 beat
+        // then smoothly advance to the next ready frame (or wrap cleanly to 0) instead of freezing!
+        stallTicks++;
+        if (stallTicks >= 2 && frames[candidate]?.kind === 'hrrr') {
+          stallTicks = 0;
+          for (let offset = 2; offset < frames.length; offset++) {
+            const alt = (prev + offset) % frames.length;
+            if (ready.has(alt)) return alt;
+          }
+        }
         return prev;
       });
     }, baseMs);
     return () => clearInterval(id);
-  }, [isPlaying, frames.length, speed]);
+  }, [isPlaying, frames, speed]);
 
   // Global keyboard shortcuts (Space = play/pause, Arrows = step, P = Pro, Esc = dismiss drawer)
   useEffect(() => {
@@ -663,6 +683,7 @@ export function App() {
         speed={speed}
         loopPrimed={loopPrimed}
         canadaLoopPrimed={canadaLoopPrimed}
+        futureEnabled={futureEnabled}
         windEnabled={windEnabled}
         windAltitude={windAltitude}
         liquidFlow={liquidFlow}
@@ -689,6 +710,7 @@ export function App() {
         onTelemetryChange={setTelemetry}
         onFrameReadinessChange={setReadyFrames}
         onQualityChange={setRadarQuality}
+        onInteractingChange={handleMapInteractingChange}
       />
 
       <TopBar

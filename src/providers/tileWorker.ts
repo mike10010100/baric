@@ -4,6 +4,13 @@ import {
   getAgencyDecoderLut,
 } from '../data/palettes';
 import type { PaletteId } from '../types/radar';
+import {
+  PAD_RATIO,
+  advectPaddedNowcastField,
+  buildPaddedField,
+  encodeFlowToRgba,
+  estimatePaddedOpticalFlow,
+} from './opticalFlow';
 import type { UpstreamTileTask } from './registry';
 
 const ORIGIN_SHIFT = 20037508.342789244;
@@ -94,6 +101,23 @@ export type TileWorkerRequest =
       paletteId: PaletteId;
     }
   | {
+      type: 'nowcast';
+      id: number;
+      currRing: Array<Uint8Array | undefined>;
+      prevRing: Array<Uint8Array | undefined>;
+      resPx: number;
+      scale: number;
+      decay: number;
+      paletteId: PaletteId;
+    }
+  | {
+      type: 'flow';
+      id: number;
+      ringA: Array<Uint8Array | undefined>;
+      ringB: Array<Uint8Array | undefined>;
+      resPx: number;
+    }
+  | {
       type: 'abort';
       id: number;
     };
@@ -112,6 +136,13 @@ export type TileWorkerResponse =
       bitmap: ImageBitmap;
       packedField?: Uint8Array;
       telemetry?: Uint8Array;
+    }
+  | {
+      type: 'flow-done';
+      id: number;
+      flowRgba: Uint8Array;
+      dim: number;
+      hasMotion: boolean;
     }
   | {
       type: 'aborted';
@@ -200,6 +231,74 @@ self.onmessage = async (ev: MessageEvent<TileWorkerRequest>) => {
       bitmap,
     };
     (self as unknown as Worker).postMessage(res, [bitmap]);
+    return;
+  }
+
+  if (msg.type === 'flow') {
+    const padPx = Math.round(msg.resPx * PAD_RATIO);
+    const padA = buildPaddedField(msg.ringA, msg.resPx, padPx);
+    const padB = buildPaddedField(msg.ringB, msg.resPx, padPx);
+    const flow = estimatePaddedOpticalFlow(padA, padB);
+    const flowRgba = encodeFlowToRgba(flow);
+    const res: TileWorkerResponse = {
+      type: 'flow-done',
+      id: msg.id,
+      flowRgba,
+      dim: flow.dim,
+      hasMotion: flow.hasMotion,
+    };
+    (self as unknown as Worker).postMessage(res, [flowRgba.buffer]);
+    return;
+  }
+
+  if (msg.type === 'nowcast') {
+    const padPx = Math.round(msg.resPx * PAD_RATIO);
+    const currPadded = buildPaddedField(msg.currRing, msg.resPx, padPx);
+    let advected: Uint8Array;
+    if (msg.prevRing.some(Boolean)) {
+      const prevPadded = buildPaddedField(msg.prevRing, msg.resPx, padPx);
+      const flow = estimatePaddedOpticalFlow(prevPadded, currPadded);
+      advected = advectPaddedNowcastField(currPadded, flow, msg.scale, msg.decay);
+    } else {
+      advected = msg.currRing[4] ? new Uint8Array(msg.currRing[4]) : new Uint8Array(msg.resPx * msg.resPx);
+    }
+
+    let anyEcho = false;
+    for (let i = 0; i < advected.length; i++) {
+      if (advected[i] !== 0) {
+        anyEcho = true;
+        break;
+      }
+    }
+    if (!anyEcho) {
+      postEmpty(msg.id, true);
+      return;
+    }
+
+    const bitmap = renderPackedFieldToBitmap(advected, msg.resPx, msg.paletteId);
+    const telemetry = new Uint8Array(SAMPLE_GRID * SAMPLE_GRID);
+    const step = msg.resPx / SAMPLE_GRID;
+    for (let gy = 0; gy < SAMPLE_GRID; gy++) {
+      for (let gx = 0; gx < SAMPLE_GRID; gx++) {
+        const px = Math.min(msg.resPx - 1, Math.floor(gx * step + step / 2));
+        const py = Math.min(msg.resPx - 1, Math.floor(gy * step + step / 2));
+        telemetry[gy * SAMPLE_GRID + gx] = advected[py * msg.resPx + px];
+      }
+    }
+
+    const res: TileWorkerResponse = {
+      type: 'done',
+      id: msg.id,
+      empty: false,
+      bitmap,
+      packedField: advected,
+      telemetry,
+    };
+    (self as unknown as Worker).postMessage(res, [
+      bitmap,
+      advected.buffer,
+      telemetry.buffer,
+    ]);
     return;
   }
 

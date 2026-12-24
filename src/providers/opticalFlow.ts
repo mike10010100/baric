@@ -198,28 +198,49 @@ export function estimatePaddedOpticalFlow(
       let bestDy = 0;
       let bestScore = Infinity;
 
-      // Symmetric full local search [-6..+6] with stride 2 inside 13×13 patch -> ~0.04ms per vertex!
-      for (let dy = -MAX_SHIFT; dy <= MAX_SHIFT; dy++) {
-        for (let dx = -MAX_SHIFT; dx <= MAX_SHIFT; dx++) {
-          let sad = 0;
-          let cnt = 0;
-          for (let py = -HALF_PATCH; py <= HALF_PATCH; py += 2) {
-            const ay = cy + py;
-            const by = ay + dy;
-            if (ay < 0 || ay >= WORK_SIZE || by < 0 || by >= WORK_SIZE) continue;
-            const rA = ay * WORK_SIZE;
-            const rB = by * WORK_SIZE;
-            for (let px = -HALF_PATCH; px <= HALF_PATCH; px += 2) {
-              const ax = cx + px;
-              const bx = ax + dx;
-              if (ax < 0 || ax >= WORK_SIZE || bx < 0 || bx >= WORK_SIZE) continue;
-              sad += Math.abs(a[rA + ax] - b[rB + bx]);
-              cnt++;
-            }
+      const evalShift = (dx: number, dy: number): number => {
+        let sad = 0;
+        let cnt = 0;
+        for (let py = -HALF_PATCH; py <= HALF_PATCH; py += 2) {
+          const ay = cy + py;
+          const by = ay + dy;
+          if (ay < 0 || ay >= WORK_SIZE || by < 0 || by >= WORK_SIZE) continue;
+          const rA = ay * WORK_SIZE;
+          const rB = by * WORK_SIZE;
+          for (let px = -HALF_PATCH; px <= HALF_PATCH; px += 2) {
+            const ax = cx + px;
+            const bx = ax + dx;
+            if (ax < 0 || ax >= WORK_SIZE || bx < 0 || bx >= WORK_SIZE) continue;
+            sad += Math.abs(a[rA + ax] - b[rB + bx]);
+            cnt++;
           }
-          if (cnt < 10) continue;
-          const reg = (dx * dx + dy * dy) * 0.28;
-          const score = sad / cnt + reg;
+        }
+        if (cnt < 10) return Infinity;
+        return sad / cnt + (dx * dx + dy * dy) * 0.28;
+      };
+
+      // Coarse-to-fine symmetric search (25 coarse + 9 refine = 34 checks vs 121 -> 3.6× faster,
+      // strictly local to this world vertex so adjacent tiles remain bit-for-bit identical across seams!)
+      let coarseDx = 0;
+      let coarseDy = 0;
+      for (let dy = -4; dy <= 4; dy += 2) {
+        for (let dx = -4; dx <= 4; dx += 2) {
+          const score = evalShift(dx, dy);
+          if (score < bestScore) {
+            bestScore = score;
+            coarseDx = dx;
+            coarseDy = dy;
+          }
+        }
+      }
+      bestDx = coarseDx;
+      bestDy = coarseDy;
+      for (let oy = -1; oy <= 1; oy++) {
+        for (let ox = -1; ox <= 1; ox++) {
+          if (ox === 0 && oy === 0) continue;
+          const dx = Math.max(-MAX_SHIFT, Math.min(MAX_SHIFT, coarseDx + ox));
+          const dy = Math.max(-MAX_SHIFT, Math.min(MAX_SHIFT, coarseDy + oy));
+          const score = evalShift(dx, dy);
           if (score < bestScore) {
             bestScore = score;
             bestDx = dx;
