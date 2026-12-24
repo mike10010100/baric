@@ -91,6 +91,7 @@ export async function fetchPointWeather(
   const omUrl =
     `https://api.open-meteo.com/v1/forecast?latitude=${lat.toFixed(4)}&longitude=${lon.toFixed(4)}` +
     `&current=temperature_2m,relative_humidity_2m,apparent_temperature,is_day,precipitation,pressure_msl,weather_code,wind_speed_10m,wind_direction_10m,wind_gusts_10m` +
+    `&minutely_15=precipitation,rain,snowfall,weather_code&forecast_minutely_15=24` +
     `&hourly=temperature_2m,precipitation_probability,precipitation,pressure_msl&forecast_hours=18&timezone=auto`;
 
   const [omRes, nwsPoint] = await Promise.all([
@@ -108,6 +109,19 @@ export async function fetchPointWeather(
   const hourlyProb: number[] = omRes.hourly?.precipitation_probability ?? [];
   const hourlyPrecip: number[] = omRes.hourly?.precipitation ?? [];
   const hourlyPress: number[] = omRes.hourly?.pressure_msl ?? [];
+
+  const m15Times: string[] = omRes.minutely_15?.time ?? [];
+  const m15Precip: number[] = omRes.minutely_15?.precipitation ?? [];
+  const m15Rain: number[] = omRes.minutely_15?.rain ?? [];
+  const m15Snow: number[] = omRes.minutely_15?.snowfall ?? [];
+  const m15Code: number[] = omRes.minutely_15?.weather_code ?? [];
+  const minutely15 = m15Times.slice(0, 24).map((time, idx) => ({
+    time,
+    precipMm: m15Precip[idx] ?? 0,
+    rainMm: m15Rain[idx] ?? 0,
+    snowCm: m15Snow[idx] ?? 0,
+    weatherCode: m15Code[idx] ?? 0,
+  }));
 
   const pressureHpa =
     typeof cur.pressure_msl === 'number' && Number.isFinite(cur.pressure_msl)
@@ -149,6 +163,7 @@ export async function fetchPointWeather(
     pressureTrend,
     weatherCode: cur.weather_code ?? 0,
     isDay: cur.is_day === 1,
+    minutely15,
     hourly,
     nwsSummary: nwsPoint?.forecast,
     nearestStation,

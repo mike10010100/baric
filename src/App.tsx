@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertDialog } from './components/AlertDialog';
 import { InstallBanner } from './components/InstallBanner';
 import { LocationDrawer } from './components/LocationDrawer';
+import { MeasureBar } from './components/MeasureBar';
 import { ProDock } from './components/ProDock';
 import { TelemetryBar } from './components/TelemetryBar';
 import { TimelineDock } from './components/TimelineDock';
@@ -17,6 +18,7 @@ import {
   fetchSpcDay1Outlook,
   findAlertsAtPoint,
 } from './providers/alerts';
+import { computePrecipEta } from './providers/precipEta';
 import {
   buildForecastFrames,
   buildInitialTimeline,
@@ -24,8 +26,14 @@ import {
   fetchRadarTimeline,
   type HrrrRunMeta,
 } from './providers/registry';
-import { clearBaricTileCache } from './providers/tileHarmonizer';
+import { clearBaricTileCache, onTileFieldCached } from './providers/tileHarmonizer';
 import { fetchPointWeather } from './providers/weather';
+import {
+  findMatchingSavedLocation,
+  loadSavedLocations,
+  removeSavedLocationFromList,
+  toggleSavedLocationInList,
+} from './utils/savedLocations';
 import {
   copyTextToClipboard,
   parseUrlHash,
@@ -38,6 +46,7 @@ import type {
   CompositeMode,
   CursorTelemetry,
   Level2Volume,
+  MeasurePoint,
   OverlayState,
   PaletteId,
   PointWeather,
@@ -45,6 +54,7 @@ import type {
   RadarStation,
   RegionPreset,
   ResolvedTheme,
+  SavedLocation,
   SearchResult,
   SingleSiteProduct,
   TdwrProduct,
@@ -265,10 +275,18 @@ export function App() {
     initialUrl.tdwrProduct ?? 'bref1',
   );
 
-  // Interactive Location Drawer, Alert Dialog, Cursor Telemetry
+  // Interactive Location Drawer, Saved Places, Measure Tool, Alert Dialog, Cursor Telemetry
   const [selectedPin, setSelectedPin] = useState<{ lat: number; lon: number } | null>(
     initialUrl.pin ?? null,
   );
+  const [savedLocations, setSavedLocations] = useState<SavedLocation[]>(loadSavedLocations);
+  const [radarCacheTick, setRadarCacheTick] = useState(0);
+  const [measureMode, setMeasureMode] = useState(false);
+  const [measurePoints, setMeasurePoints] = useState<MeasurePoint[]>([]);
+  const [measurePreview, setMeasurePreview] = useState<MeasurePoint | null>(null);
+  const [measureLiveWindKmh, setMeasureLiveWindKmh] = useState<number | null>(null);
+  // Presets in km/h (~35 mph default, ~50 mph fast squall, ~20 mph slow cell; 0 = live wind when available)
+  const [measureSpeedPresetIdx, setMeasureSpeedPresetIdx] = useState(0);
   const [pointWeather, setPointWeather] = useState<PointWeather | null>(null);
   const [weatherLoading, setWeatherLoading] = useState(false);
   const [weatherError, setWeatherError] = useState<string | null>(null);
@@ -600,9 +618,23 @@ export function App() {
         setWindEnabled((v) => !v);
       } else if (e.key.toLowerCase() === 'i' && !e.metaKey && !e.ctrlKey) {
         setIsobarsEnabled((v) => !v);
+      } else if (e.key.toLowerCase() === 'm' && !e.metaKey && !e.ctrlKey) {
+        setMeasureMode((v) => {
+          if (v) {
+            setMeasurePoints([]);
+            setMeasurePreview(null);
+          }
+          return !v;
+        });
       } else if (e.key.toLowerCase() === 'f' && !e.metaKey && !e.ctrlKey) {
         handleToggleFuture();
       } else if (e.key === 'Escape') {
+        if (measureMode) {
+          setMeasureMode(false);
+          setMeasurePoints([]);
+          setMeasurePreview(null);
+          return;
+        }
         setPointWeather(null);
         setSelectedPin(null);
         setWeatherError(null);
@@ -610,7 +642,7 @@ export function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [frames.length, handleToggleFuture]);
+  }, [frames.length, handleToggleFuture, measureMode]);
 
   const handleSelectStation = useCallback(
     (
@@ -901,6 +933,101 @@ export function App() {
     return findAlertsAtPoint(selectedPin.lat, selectedPin.lon, alertsList);
   }, [selectedPin, alertsList]);
 
+  // Refresh Precip ETA reactively if optical-flow / HRRR tiles finish caching while drawer is open
+  useEffect(() => {
+    if (!pointWeather) return;
+    let raf = 0;
+    return onTileFieldCached(() => {
+      if (raf) return;
+      raf = requestAnimationFrame(() => {
+        raf = 0;
+        setRadarCacheTick((n) => n + 1);
+      });
+    });
+  }, [pointWeather]);
+
+  const pointPrecipEta = useMemo(() => {
+    if (!pointWeather) return null;
+    void radarCacheTick;
+    return computePrecipEta(pointWeather, frames, cameraView.zoom, winterPrecip);
+  }, [pointWeather, frames, cameraView.zoom, winterPrecip, radarCacheTick]);
+
+  const isCurrentPinSaved = useMemo(() => {
+    if (!pointWeather) return false;
+    return Boolean(
+      findMatchingSavedLocation(savedLocations, pointWeather.lat, pointWeather.lon),
+    );
+  }, [savedLocations, pointWeather]);
+
+  const handleToggleSaveCurrentPin = useCallback(() => {
+    if (!pointWeather) return;
+    setSavedLocations((prev) =>
+      toggleSavedLocationInList(prev, {
+        name: pointWeather.placeName,
+        lat: pointWeather.lat,
+        lon: pointWeather.lon,
+      }).next,
+    );
+  }, [pointWeather]);
+
+  const handleSelectSavedLocation = useCallback(
+    (loc: SavedLocation) => {
+      userInteractedCameraRef.current = true;
+      setCameraCommand({
+        center: [loc.lon, loc.lat],
+        zoom: 7.4,
+        nonce: Date.now(),
+      });
+      inspectPoint(loc.lat, loc.lon, loc.name);
+    },
+    [inspectPoint],
+  );
+
+  const handleRemoveSavedLocation = useCallback((id: string) => {
+    setSavedLocations((prev) => removeSavedLocationFromList(prev, id));
+  }, []);
+
+  const handleToggleMeasureMode = useCallback(() => {
+    setMeasureMode((prev) => {
+      if (prev) {
+        setMeasurePoints([]);
+        setMeasurePreview(null);
+      }
+      return !prev;
+    });
+  }, []);
+
+  const handleMeasureClick = useCallback((pt: MeasurePoint) => {
+    setMeasurePoints((prev) => {
+      if (prev.length === 0 || prev.length >= 2) {
+        setMeasurePreview(null);
+        return [pt];
+      }
+      setMeasurePreview(null);
+      return [prev[0], pt];
+    });
+  }, []);
+
+  // Measure speed options: [live wind if loaded, 35 mph / 56 km/h, 50 mph / 80 km/h, 20 mph / 32 km/h]
+  const measureSpeedOptions = useMemo(() => {
+    const opts: Array<{ kmh: number; label: string }> = [];
+    if (measureLiveWindKmh != null && measureLiveWindKmh >= 8) {
+      const val =
+        units === 'imperial'
+          ? `${Math.round(measureLiveWindKmh * 0.621371)} mph wind`
+          : `${Math.round(measureLiveWindKmh)} km/h wind`;
+      opts.push({ kmh: measureLiveWindKmh, label: val });
+    }
+    opts.push(
+      { kmh: 56.3, label: units === 'imperial' ? '35 mph' : '55 km/h' },
+      { kmh: 80.5, label: units === 'imperial' ? '50 mph' : '80 km/h' },
+      { kmh: 32.2, label: units === 'imperial' ? '20 mph' : '30 km/h' },
+    );
+    return opts;
+  }, [measureLiveWindKmh, units]);
+  const activeMeasureSpeed =
+    measureSpeedOptions[measureSpeedPresetIdx % measureSpeedOptions.length];
+
   const statusLabel = useMemo(() => {
     if (level2Status) return level2Status;
     if (proMode && selectedStation) {
@@ -973,6 +1100,12 @@ export function App() {
         lsrGeoJson={lsrGeoJson}
         selectedPin={selectedPin}
         userLocation={userLocation}
+        measureMode={measureMode}
+        measurePoints={measurePoints}
+        measurePreview={measurePreview}
+        onMeasureClick={handleMeasureClick}
+        onMeasurePreview={setMeasurePreview}
+        onMeasureWindSpeedChange={setMeasureLiveWindKmh}
         cameraCommand={cameraCommand}
         onMapClick={(lat, lon) => inspectPoint(lat, lon)}
         onSelectStation={handleSelectStation}
@@ -991,6 +1124,9 @@ export function App() {
         statusLabel={statusLabel}
         isLoading={timelineLoading || Boolean(level2Status) || radarQuality === 'loading'}
         stations={stations}
+        savedLocations={savedLocations}
+        onSelectSavedLocation={handleSelectSavedLocation}
+        onRemoveSavedLocation={handleRemoveSavedLocation}
         activeRegionId={activeRegionId}
         onSelectRegion={handleSelectRegion}
         onSelectSearchResult={handleSelectSearchResult}
@@ -1025,16 +1161,33 @@ export function App() {
         onToggleLiquidFlow={() => setLiquidFlow((v) => !v)}
         stormBloom={stormBloom}
         onToggleStormBloom={() => setStormBloom((v) => !v)}
+        measureMode={measureMode}
+        onToggleMeasureMode={handleToggleMeasureMode}
         canInstallPwa={!isStandalonePwa && installPromptEvent !== null}
         isStandalonePwa={isStandalonePwa}
         onInstallPwa={handleInstallPwa}
+      />
+
+      <MeasureBar
+        active={measureMode}
+        points={measurePoints}
+        preview={measurePreview}
+        units={units}
+        speedKmh={activeMeasureSpeed.kmh}
+        speedLabel={activeMeasureSpeed.label}
+        onCycleSpeed={() => setMeasureSpeedPresetIdx((i) => i + 1)}
+        onReset={() => {
+          setMeasurePoints([]);
+          setMeasurePreview(null);
+        }}
+        onClose={handleToggleMeasureMode}
       />
 
       <InstallBanner
         canInstallPwa={!isStandalonePwa && installPromptEvent !== null}
         isStandalonePwa={isStandalonePwa}
         suppressed={
-          Boolean(pointWeather || weatherLoading || weatherError || activeAlert)
+          Boolean(pointWeather || weatherLoading || weatherError || activeAlert || measureMode)
         }
         proMode={proMode}
         onInstallPwa={handleInstallPwa}
@@ -1063,6 +1216,8 @@ export function App() {
           onChangeWindAltitude={setWindAltitude}
           isobarsEnabled={isobarsEnabled}
           onToggleIsobars={() => setIsobarsEnabled((v) => !v)}
+          measureMode={measureMode}
+          onToggleMeasureMode={handleToggleMeasureMode}
           futureEnabled={futureEnabled}
           onToggleFuture={handleToggleFuture}
           liquidFlow={liquidFlow}
@@ -1095,6 +1250,9 @@ export function App() {
         loading={weatherLoading}
         error={weatherError}
         pointAlerts={pointAlerts}
+        precipEta={pointPrecipEta}
+        isSaved={isCurrentPinSaved}
+        onToggleSave={handleToggleSaveCurrentPin}
         units={units}
         onClose={() => {
           setPointWeather(null);

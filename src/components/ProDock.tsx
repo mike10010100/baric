@@ -6,6 +6,7 @@ import {
   Loader2,
   Radio,
   Radar,
+  Ruler,
   Sparkles,
   Target,
   Wind,
@@ -40,6 +41,8 @@ interface ProDockProps {
   onChangeWindAltitude: (alt: WindAltitude) => void;
   isobarsEnabled: boolean;
   onToggleIsobars: () => void;
+  measureMode: boolean;
+  onToggleMeasureMode: () => void;
   futureEnabled: boolean;
   onToggleFuture: () => void;
   liquidFlow: boolean;
@@ -90,6 +93,8 @@ export function ProDock(props: ProDockProps) {
     onChangeWindAltitude,
     isobarsEnabled,
     onToggleIsobars,
+    measureMode,
+    onToggleMeasureMode,
     futureEnabled,
     onToggleFuture,
     liquidFlow,
@@ -347,6 +352,14 @@ export function ProDock(props: ProDockProps) {
             aria-pressed={isobarsEnabled}
           >
             Isobars (H/L)
+          </button>
+          <button
+            type="button"
+            className={`overlay-chip ${measureMode ? 'is-on' : ''}`}
+            onClick={onToggleMeasureMode}
+            aria-pressed={measureMode}
+          >
+            <Ruler size={13} /> Measure ETA
           </button>
           <button
             type="button"

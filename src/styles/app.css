@@ -2022,8 +2022,258 @@ input[type="range"].baric-range:focus-visible {
   border-color: var(--accent);
 }
 
+.drawer-save-btn.is-saved {
+  color: #f59e0b;
+  border-color: rgba(245, 158, 11, 0.52);
+  background: rgba(245, 158, 11, 0.14);
+}
+
 .drawer-expand-btn {
   display: none;
+}
+
+/* Saved Places Search Dropdown */
+.saved-places-menu {
+  padding: 6px;
+}
+
+.saved-places-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.saved-place-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.saved-place-btn {
+  flex: 1;
+  min-width: 0;
+}
+
+.row-icon.saved-star {
+  color: #f59e0b;
+}
+
+.saved-remove-btn {
+  flex-shrink: 0;
+  opacity: 0.72;
+}
+
+.saved-remove-btn:hover {
+  opacity: 1;
+}
+
+/* Optical-Flow + 15-Min Precip Arrival Countdown Card */
+.precip-eta-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 11px;
+  border-radius: 12px;
+  background: var(--surface-sub);
+  border: 1px solid var(--border);
+}
+
+.precip-eta-card.is-active,
+.precip-eta-card.is-incoming {
+  border-color: rgba(56, 189, 248, 0.42);
+  background: rgba(56, 189, 248, 0.08);
+}
+
+.precip-eta-card.is-snow.is-active,
+.precip-eta-card.is-snow.is-incoming {
+  border-color: rgba(147, 197, 253, 0.5);
+  background: rgba(147, 197, 253, 0.1);
+}
+
+.precip-eta-card.is-mix.is-active,
+.precip-eta-card.is-mix.is-incoming {
+  border-color: rgba(192, 132, 252, 0.5);
+  background: rgba(192, 132, 252, 0.1);
+}
+
+.precip-eta-card.is-ice.is-active,
+.precip-eta-card.is-ice.is-incoming {
+  border-color: rgba(244, 114, 182, 0.55);
+  background: rgba(244, 114, 182, 0.11);
+}
+
+.precip-eta-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.precip-eta-headline {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.25;
+}
+
+.precip-eta-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: #22c55e;
+}
+
+.precip-eta-card.is-active .precip-eta-dot {
+  background: #38bdf8;
+  box-shadow: 0 0 8px rgba(56, 189, 248, 0.7);
+}
+
+.precip-eta-card.is-incoming .precip-eta-dot {
+  background: #f59e0b;
+}
+
+.precip-eta-card.is-snow .precip-eta-dot { background: #93c5fd; }
+.precip-eta-card.is-mix .precip-eta-dot { background: #c084fc; }
+.precip-eta-card.is-ice .precip-eta-dot { background: #f472b6; }
+.precip-eta-card.is-dry .precip-eta-dot { background: #22c55e; }
+
+.precip-eta-source {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.precip-eta-sub {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  line-height: 1.35;
+}
+
+.precip-eta-bars {
+  display: grid;
+  grid-template-columns: repeat(8, 1fr);
+  gap: 5px;
+  padding-top: 4px;
+}
+
+.eta-bar-col {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+}
+
+.eta-bar-track {
+  width: 100%;
+  height: 22px;
+  border-radius: 4px;
+  background: var(--surface-hover);
+  display: flex;
+  align-items: flex-end;
+  overflow: hidden;
+}
+
+.eta-bar-fill {
+  width: 100%;
+  border-radius: 3px 3px 0 0;
+  background: linear-gradient(180deg, #38bdf8, #3b82f6);
+}
+
+.eta-bar-fill.is-snow {
+  background: linear-gradient(180deg, #dbeafe, #60a5fa);
+}
+
+.eta-bar-fill.is-mix {
+  background: linear-gradient(180deg, #d8b4fe, #9333ea);
+}
+
+.eta-bar-fill.is-ice {
+  background: linear-gradient(180deg, #f9a8d4, #db2777);
+}
+
+.eta-bar-lbl {
+  font-family: var(--font-mono);
+  font-size: 9px;
+  color: var(--text-muted);
+  min-height: 11px;
+}
+
+/* Floating Distance & Storm ETA Measure Bar */
+.measure-bar {
+  position: fixed;
+  top: calc(70px + env(safe-area-inset-top, 0px));
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 21;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px 6px 13px;
+  font-size: 12.5px;
+  white-space: nowrap;
+  max-width: calc(100vw - 24px);
+}
+
+.measure-icon {
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.measure-hint {
+  color: var(--text-muted);
+  font-weight: 500;
+}
+
+.measure-metrics {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.measure-dist {
+  color: var(--text);
+  font-weight: 700;
+}
+
+.measure-brg {
+  color: var(--text-muted);
+}
+
+.measure-eta {
+  color: var(--accent);
+  font-weight: 700;
+}
+
+.measure-sep {
+  opacity: 0.45;
+}
+
+.measure-speed-chip {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-sub);
+  color: var(--text-muted);
+}
+
+.measure-speed-chip:hover {
+  border-color: var(--accent);
+  color: var(--text);
 }
 
 .drawer-title {
@@ -2524,6 +2774,21 @@ input[type="range"].baric-range:focus-visible {
     left: calc(10px + env(safe-area-inset-left, 0px));
     right: calc(10px + env(safe-area-inset-right, 0px));
     max-width: none;
+  }
+
+  .measure-bar {
+    top: calc(116px + env(safe-area-inset-top, 0px));
+    padding: 5px 8px 5px 10px;
+    gap: 5px;
+  }
+
+  .measure-metrics {
+    font-size: 11px;
+    gap: 4px;
+  }
+
+  .measure-brg {
+    display: none;
   }
 
   .install-banner.is-pro-open {

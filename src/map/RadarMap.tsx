@@ -28,10 +28,12 @@ import {
   sampleWindAt,
   windGridCoversViewport,
 } from '../providers/wind';
+import { buildGeodesicLine } from '../utils/geoMeasure';
 import type {
   CompositeMode,
   CursorTelemetry,
   Level2Volume,
+  MeasurePoint,
   OverlayState,
   PaletteId,
   RadarQualityState,
@@ -93,6 +95,12 @@ interface RadarMapProps {
   lsrGeoJson: GeoJSON.FeatureCollection | null;
   selectedPin: { lat: number; lon: number } | null;
   userLocation: { lat: number; lon: number } | null;
+  measureMode: boolean;
+  measurePoints: MeasurePoint[];
+  measurePreview: MeasurePoint | null;
+  onMeasureClick?: (pt: MeasurePoint) => void;
+  onMeasurePreview?: (pt: MeasurePoint | null) => void;
+  onMeasureWindSpeedChange?: (speedKmh: number | null) => void;
   cameraCommand: CameraCommand | null;
   onMapClick: (lat: number, lon: number) => void;
   onSelectStation: (station: RadarStation) => void;
@@ -140,6 +148,11 @@ const USER_LOC_DOT = 'baric-user-loc-dot';
 const PIN_SOURCE = 'baric-pin-src';
 const PIN_RING = 'baric-pin-ring';
 const PIN_DOT = 'baric-pin-dot';
+const MEASURE_LINE_SOURCE = 'baric-measure-line-src';
+const MEASURE_LINE_CASING = 'baric-measure-line-casing';
+const MEASURE_LINE_LAYER = 'baric-measure-line';
+const MEASURE_PTS_SOURCE = 'baric-measure-pts-src';
+const MEASURE_PTS_LAYER = 'baric-measure-pts';
 
 function computeContiguousLoopRange(
   ready: Set<number>,
@@ -234,6 +247,9 @@ export function RadarMap(props: RadarMapProps) {
     lsrGeoJson,
     selectedPin,
     userLocation,
+    measureMode,
+    measurePoints,
+    measurePreview,
     cameraCommand,
   } = props;
 
@@ -337,9 +353,13 @@ export function RadarMap(props: RadarMapProps) {
       isobarWorkerRef.current = isoWorker;
     }
 
-    // Interactive click handler (stations > alerts > point weather)
+    // Interactive click handler (measure mode > stations > alerts > point weather)
     map.on('click', (e) => {
       const cur = latestRef.current;
+      if (cur.measureMode) {
+        cur.onMeasureClick?.({ lat: e.lngLat.lat, lon: e.lngLat.lng });
+        return;
+      }
       // 1. Check radar station pins first
       if (map.getLayer(STATIONS_DOT)) {
         const hits = map.queryRenderedFeatures(e.point, {
@@ -378,15 +398,19 @@ export function RadarMap(props: RadarMapProps) {
     let lastMoveTs = 0;
     map.on('mousemove', (e) => {
       const cur = latestRef.current;
-      // Pointer styling on interactive features
-      const interactiveLayers: string[] = [];
-      if (map.getLayer(STATIONS_DOT)) interactiveLayers.push(STATIONS_DOT);
-      if (cur.overlays.nwsAlerts && map.getLayer(ALERTS_FILL)) {
-        interactiveLayers.push(ALERTS_FILL);
-      }
-      if (interactiveLayers.length > 0) {
-        const hovered = map.queryRenderedFeatures(e.point, { layers: interactiveLayers });
-        map.getCanvas().style.cursor = hovered.length > 0 ? 'pointer' : '';
+      if (cur.measureMode) {
+        map.getCanvas().style.cursor = 'crosshair';
+      } else {
+        // Pointer styling on interactive features
+        const interactiveLayers: string[] = [];
+        if (map.getLayer(STATIONS_DOT)) interactiveLayers.push(STATIONS_DOT);
+        if (cur.overlays.nwsAlerts && map.getLayer(ALERTS_FILL)) {
+          interactiveLayers.push(ALERTS_FILL);
+        }
+        if (interactiveLayers.length > 0) {
+          const hovered = map.queryRenderedFeatures(e.point, { layers: interactiveLayers });
+          map.getCanvas().style.cursor = hovered.length > 0 ? 'pointer' : '';
+        }
       }
 
       const now = performance.now();
@@ -395,6 +419,18 @@ export function RadarMap(props: RadarMapProps) {
 
       const lat = e.lngLat.lat;
       const lon = e.lngLat.lng;
+
+      if (cur.measureMode && cur.measurePoints.length === 1) {
+        cur.onMeasurePreview?.({ lat, lon });
+        if (windGridRef.current) {
+          const midLat = (cur.measurePoints[0].lat + lat) * 0.5;
+          const midLon = (cur.measurePoints[0].lon + lon) * 0.5;
+          const af = cur.frames[cur.activeFrameIndex];
+          const hr = Math.max(0, (af?.forecastMinutes ?? 0) / 60);
+          const ws = sampleWindAt(windGridRef.current, midLat, midLon, hr);
+          cur.onMeasureWindSpeedChange?.(ws ? ws.speedKmh : null);
+        }
+      }
 
       // In Pro Single-Site WSR-88D mode, compute exact polar gate & 4/3 beam height AGL!
       if (
@@ -1031,6 +1067,22 @@ export function RadarMap(props: RadarMapProps) {
   useEffect(() => {
     if (!styleReadyRef.current) return;
     refreshWindRef.current();
+    if (
+      latestRef.current.measureMode &&
+      latestRef.current.measurePoints.length >= 2 &&
+      windGridRef.current
+    ) {
+      const [p0, p1] = latestRef.current.measurePoints;
+      const af = latestRef.current.frames[latestRef.current.activeFrameIndex];
+      const hr = Math.max(0, (af?.forecastMinutes ?? 0) / 60);
+      const ws = sampleWindAt(
+        windGridRef.current,
+        (p0.lat + p1.lat) * 0.5,
+        (p0.lon + p1.lon) * 0.5,
+        hr,
+      );
+      latestRef.current.onMeasureWindSpeedChange?.(ws ? ws.speedKmh : null);
+    }
   }, [windEnabled, windAltitude, isobarsEnabled, theme, activeFrameIndex, frames]);
 
   // 3b2. Switch isobar contour & H/L center unit labels live between hPa (metric) and inHg (imperial)
@@ -1166,7 +1218,31 @@ export function RadarMap(props: RadarMapProps) {
     lsrGeoJson,
     selectedPin,
     userLocation,
+    measureMode,
+    measurePoints,
+    measurePreview,
   ]);
+
+  // 5b. Keep map canvas crosshair synchronized with Measure Mode
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+    map.getCanvas().style.cursor = measureMode ? 'crosshair' : '';
+    if (measureMode && measurePoints.length === 2 && windGridRef.current) {
+      const [p0, p1] = measurePoints;
+      const af = latestRef.current.frames[latestRef.current.activeFrameIndex];
+      const hr = Math.max(0, (af?.forecastMinutes ?? 0) / 60);
+      const ws = sampleWindAt(
+        windGridRef.current,
+        (p0.lat + p1.lat) * 0.5,
+        (p0.lon + p1.lon) * 0.5,
+        hr,
+      );
+      latestRef.current.onMeasureWindSpeedChange?.(ws ? ws.speedKmh : null);
+    } else if (!measureMode) {
+      latestRef.current.onMeasureWindSpeedChange?.(null);
+    }
+  }, [measureMode, measurePoints]);
 
   // 6. Camera jump commands (region switch, search result, geolocate)
   useEffect(() => {
@@ -1587,6 +1663,48 @@ function setupOverlayLayers(
         'circle-radius': 5,
         'circle-color': '#f8fafc',
         'circle-stroke-color': '#0284c7',
+        'circle-stroke-width': 2.5,
+      },
+    });
+  }
+
+  // Distance & Storm ETA Measure Tool geodesic line & pins
+  if (!map.getSource(MEASURE_LINE_SOURCE)) {
+    const isDark = theme === 'dark';
+    map.addSource(MEASURE_LINE_SOURCE, { type: 'geojson', data: emptyFc });
+    map.addLayer({
+      id: MEASURE_LINE_CASING,
+      type: 'line',
+      source: MEASURE_LINE_SOURCE,
+      layout: { 'line-cap': 'round', 'line-join': 'round' },
+      paint: {
+        'line-color': isDark ? 'rgba(6, 13, 26, 0.85)' : 'rgba(255, 255, 255, 0.9)',
+        'line-width': 5,
+      },
+    });
+    map.addLayer({
+      id: MEASURE_LINE_LAYER,
+      type: 'line',
+      source: MEASURE_LINE_SOURCE,
+      layout: { 'line-cap': 'round', 'line-join': 'round' },
+      paint: {
+        'line-color': isDark ? '#38bdf8' : '#0284c7',
+        'line-width': 2.5,
+        'line-dasharray': [2.5, 2],
+      },
+    });
+  }
+
+  if (!map.getSource(MEASURE_PTS_SOURCE)) {
+    map.addSource(MEASURE_PTS_SOURCE, { type: 'geojson', data: emptyFc });
+    map.addLayer({
+      id: MEASURE_PTS_LAYER,
+      type: 'circle',
+      source: MEASURE_PTS_SOURCE,
+      paint: {
+        'circle-radius': 5.5,
+        'circle-color': '#ffffff',
+        'circle-stroke-color': theme === 'dark' ? '#38bdf8' : '#0284c7',
         'circle-stroke-width': 2.5,
       },
     });
@@ -2016,6 +2134,9 @@ function syncOverlaysAndVectors(
     lsrGeoJson,
     selectedPin,
     userLocation,
+    measureMode,
+    measurePoints,
+    measurePreview,
   } = props;
 
   // Satellite (beneath composite radar frames)
@@ -2121,6 +2242,47 @@ function syncOverlaysAndVectors(
                 geometry: {
                   type: 'Point',
                   coordinates: [selectedPin.lon, selectedPin.lat],
+                },
+                properties: {},
+              },
+            ],
+          }
+        : { type: 'FeatureCollection', features: [] },
+    );
+  }
+
+  // Distance & Storm ETA Measure Geodesic Line & Endpoints
+  const mLineSrc = map.getSource(MEASURE_LINE_SOURCE) as maplibregl.GeoJSONSource | undefined;
+  const mPtsSrc = map.getSource(MEASURE_PTS_SOURCE) as maplibregl.GeoJSONSource | undefined;
+  if (mLineSrc && mPtsSrc) {
+    const startPt = measureMode ? measurePoints[0] : undefined;
+    const endPt = measureMode ? (measurePoints[1] ?? measurePreview ?? undefined) : undefined;
+    const pts: GeoJSON.Feature[] = [];
+    if (startPt) {
+      pts.push({
+        type: 'Feature',
+        geometry: { type: 'Point', coordinates: [startPt.lon, startPt.lat] },
+        properties: { role: 'start' },
+      });
+    }
+    if (endPt) {
+      pts.push({
+        type: 'Feature',
+        geometry: { type: 'Point', coordinates: [endPt.lon, endPt.lat] },
+        properties: { role: 'end' },
+      });
+    }
+    mPtsSrc.setData({ type: 'FeatureCollection', features: pts });
+    mLineSrc.setData(
+      startPt && endPt
+        ? {
+            type: 'FeatureCollection',
+            features: [
+              {
+                type: 'Feature',
+                geometry: {
+                  type: 'LineString',
+                  coordinates: buildGeodesicLine(startPt, endPt),
                 },
                 properties: {},
               },

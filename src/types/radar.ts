@@ -160,6 +160,27 @@ export interface WeatherAlertFeature {
   geometry: GeoJSON.Geometry;
 }
 
+export interface Minutely15Point {
+  time: string;
+  precipMm: number;
+  rainMm: number;
+  snowCm: number;
+  weatherCode: number;
+}
+
+export interface SavedLocation {
+  id: string;
+  name: string;
+  lat: number;
+  lon: number;
+  savedAtMs: number;
+}
+
+export interface MeasurePoint {
+  lat: number;
+  lon: number;
+}
+
 export interface PointWeather {
   lat: number;
   lon: number;
@@ -177,6 +198,7 @@ export interface PointWeather {
   pressureTrend?: 'rising' | 'falling' | 'steady';
   weatherCode: number;
   isDay: boolean;
+  minutely15?: Minutely15Point[];
   hourly: Array<{
     time: string;
     tempC: number;
