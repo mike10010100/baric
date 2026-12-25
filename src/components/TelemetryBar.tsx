@@ -48,16 +48,30 @@ export function TelemetryBar({ telemetry, units, proMode, winterPrecip }: Teleme
     ? formatPressure(telemetry.pressureHpa!, units)
     : null;
 
-  // Single-site Level II polar readout
+  // Single-site Level II polar readout (supports Dual-Pane side-by-side moments + SRV)
   if (telemetry.stationId && telemetry.rangeKm !== undefined) {
-    const valStr =
-      telemetry.value != null
-        ? `${telemetry.moment === 'VEL' && telemetry.value > 0 ? '+' : ''}${
-            telemetry.moment === 'RHO'
-              ? telemetry.value.toFixed(2)
-              : telemetry.value.toFixed(1)
-          } ${telemetry.unit}`
-        : 'No echo';
+    const fmtMomentVal = (
+      moment: string | undefined,
+      value: number | null | undefined,
+      unit: string | undefined,
+    ) => {
+      if (value == null) return 'No echo';
+      const signed = (moment === 'VEL' || moment === 'SRV') && value > 0 ? '+' : '';
+      const formatted = moment === 'RHO' ? value.toFixed(2) : value.toFixed(1);
+      return `${signed}${formatted} ${unit ?? ''}`.trim();
+    };
+    const m1Label = telemetry.moment === 'RHO' ? 'CC' : telemetry.moment;
+    const valStr = fmtMomentVal(telemetry.moment, telemetry.value, telemetry.unit);
+    const hasSecondary = Boolean(telemetry.secondaryMoment);
+    const m2Label =
+      telemetry.secondaryMoment === 'RHO' ? 'CC' : telemetry.secondaryMoment;
+    const val2Str = hasSecondary
+      ? fmtMomentVal(
+          telemetry.secondaryMoment,
+          telemetry.secondaryValue,
+          telemetry.secondaryUnit,
+        )
+      : null;
     const rangeStr =
       units === 'imperial'
         ? `${(telemetry.rangeKm * 0.621371).toFixed(1)} mi`
@@ -72,7 +86,15 @@ export function TelemetryBar({ telemetry, units, proMode, winterPrecip }: Teleme
         <span className="tel-strong">
           {telemetry.stationId} {telemetry.elevationDeg?.toFixed(1)}°
         </span>
-        <span className="tel-value">{valStr}</span>
+        <span className="tel-value">
+          {hasSecondary && m1Label ? `${m1Label} ` : ''}
+          {valStr}
+        </span>
+        {hasSecondary && val2Str && (
+          <span className="tel-value">
+            {m2Label} {val2Str}
+          </span>
+        )}
         <span>
           {rangeStr} @ {Math.round(telemetry.azimuthDeg ?? 0)}°
         </span>

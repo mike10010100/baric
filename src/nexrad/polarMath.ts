@@ -1,10 +1,32 @@
-import type { Level2MomentSlice, Level2Tilt } from '../types/radar';
+import type {
+  Level2MomentSlice,
+  Level2Tilt,
+  StormMotionVector,
+} from '../types/radar';
 import { readSliceGate } from './level2Parser';
 
 const EARTH_RADIUS_M = 6371000;
 const EFFECTIVE_EARTH_RADIUS_M = (4 / 3) * EARTH_RADIUS_M; // Standard 4/3 atmospheric refraction model
 const DEG2RAD = Math.PI / 180;
 const RAD2DEG = 180 / Math.PI;
+const KT_TO_MS = 0.514444;
+
+/**
+ * Computes Storm-Relative Velocity (m/s) from raw Doppler radial velocity `velMs` at beam
+ * azimuth `azimuthDeg` by subtracting the storm translation component along the radar beam:
+ *   SRV = V_r - S * cos(azimuth - motionTo)
+ * where `motionTo = (fromDeg + 180) % 360`.
+ */
+export function applyStormRelativeVelocity(
+  velMs: number,
+  azimuthDeg: number,
+  stormMotion: StormMotionVector,
+): number {
+  const speedMs = stormMotion.speedKt * KT_TO_MS;
+  const motionToRad = ((stormMotion.fromDeg + 180) % 360) * DEG2RAD;
+  const azRad = azimuthDeg * DEG2RAD;
+  return velMs - speedMs * Math.cos(azRad - motionToRad);
+}
 
 export interface PolarSample {
   rangeKm: number;

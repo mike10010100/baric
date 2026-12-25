@@ -1,15 +1,18 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertDialog } from './components/AlertDialog';
+import { CrossSectionPanel } from './components/CrossSectionPanel';
 import { InstallBanner } from './components/InstallBanner';
 import { LocationDrawer } from './components/LocationDrawer';
 import { MeasureBar } from './components/MeasureBar';
 import { ProDock } from './components/ProDock';
+import { SplitRadarPane, createDualPaneSyncBus } from './components/SplitRadarPane';
 import { StormCellCard } from './components/StormCellCard';
 import { TelemetryBar } from './components/TelemetryBar';
 import { TimelineDock } from './components/TimelineDock';
 import { TopBar } from './components/TopBar';
 import { FALLBACK_STATIONS, loadRadarStations } from './data/stations';
 import { RadarMap, type CameraCommand } from './map/RadarMap';
+import { findStrongestStormBaseline } from './nexrad/crossSection';
 import { getUniqueElevations } from './nexrad/level2Parser';
 import type { WorkerRequest, WorkerResponse } from './nexrad/level2Worker';
 import type { Level2ScanRef } from './nexrad/s3Client';
@@ -48,6 +51,7 @@ import {
 import type {
   ColorSchemePreference,
   CompositeMode,
+  CrossSectionBaseline,
   CursorTelemetry,
   Level2Volume,
   MeasurePoint,
@@ -62,6 +66,7 @@ import type {
   SearchResult,
   SingleSiteProduct,
   StormCellAttribute,
+  StormMotionVector,
   StormTracksBundle,
   TdwrProduct,
   TimelineFrame,
@@ -300,12 +305,29 @@ export function App() {
   const [selectedElevationDeg, setSelectedElevationDeg] = useState<number>(
     initialUrl.tiltDeg ?? 0.5,
   );
+  const [splitView, setSplitView] = useState<boolean>(initialUrl.splitView ?? false);
+  const [secondaryMoment, setSecondaryMoment] = useState<SingleSiteProduct>(
+    initialUrl.secondaryMoment ?? (initialUrl.moment === 'VEL' || initialUrl.moment === 'SRV' ? 'REF' : 'VEL'),
+  );
+  const [stormMotion, setStormMotion] = useState<StormMotionVector>({
+    fromDeg: 245,
+    speedKt: 30,
+    source: 'default',
+  });
+  const [rhiMode, setRhiMode] = useState<boolean>(false);
+  const [rhiPoints, setRhiPoints] = useState<MeasurePoint[]>([]);
+  const [rhiPreview, setRhiPreview] = useState<MeasurePoint | null>(null);
+  const [rhiBaseline, setRhiBaseline] = useState<CrossSectionBaseline | null>(null);
+  const [rhiMoment, setRhiMoment] = useState<SingleSiteProduct>('REF');
+  const [rhiHoverCoord, setRhiHoverCoord] = useState<MeasurePoint | null>(null);
+  const dualPaneSyncBusRef = useRef(createDualPaneSyncBus());
   const [tdwrProduct, setTdwrProduct] = useState<TdwrProduct>(
     initialUrl.tdwrProduct ?? 'bref1',
   );
 
   const isSingleWsr =
     proMode && selectedStation !== null && selectedStation.stationType === 'WSR-88D';
+  const splitViewActive = isSingleWsr && splitView;
 
   const level2Volume = useMemo<Level2Volume | null>(() => {
     const activeScan = level2Scans[level2ActiveIndex];
@@ -779,8 +801,115 @@ export function App() {
     }
   }, [proMode, proPanelOpen]);
 
+  // Auto-seed SRV storm motion vector from nearby live NEXRAD Storm Tracks (unless user manually tuned sliders)
+  useEffect(() => {
+    if (!selectedStation || !stormTracksBundle || stormMotion.source === 'manual') return;
+    const nearby = stormTracksBundle.cells.filter(
+      (c) =>
+        c.speedKt >= 5 &&
+        (c.stationId === selectedStation.id ||
+          (Math.abs(c.lat - selectedStation.lat) < 2.2 &&
+            Math.abs(c.lon - selectedStation.lon) < 2.6)),
+    );
+    if (nearby.length === 0) return;
+    let sumSin = 0;
+    let sumCos = 0;
+    let sumSpd = 0;
+    const sample = nearby.slice(0, 8);
+    for (const c of sample) {
+      const rad = (c.motionFromDeg * Math.PI) / 180;
+      sumSin += Math.sin(rad);
+      sumCos += Math.cos(rad);
+      sumSpd += c.speedKt;
+    }
+    const meanDeg = ((Math.atan2(sumSin, sumCos) * 180) / Math.PI + 360) % 360;
+    const roundedDeg = Math.round(meanDeg / 5) * 5 % 360;
+    const roundedKt = Math.max(4, Math.min(80, Math.round(sumSpd / sample.length)));
+    setStormMotion({
+      fromDeg: roundedDeg,
+      speedKt: roundedKt,
+      source: 'storm-cell',
+    });
+  }, [selectedStation, stormTracksBundle, stormMotion.source]);
+
+  const handleToggleSplitView = useCallback(() => {
+    setSplitView((prev) => {
+      const next = !prev;
+      if (next) {
+        setSecondaryMoment((cur) =>
+          cur === selectedMoment
+            ? selectedMoment === 'REF'
+              ? 'VEL'
+              : 'REF'
+            : cur,
+        );
+        if (isCompactViewport()) setProPanelOpen(false);
+      }
+      return next;
+    });
+  }, [selectedMoment]);
+
+  const handleToggleRhi = useCallback(() => {
+    setRhiMode((prev) => {
+      if (prev) {
+        setRhiPoints([]);
+        setRhiPreview(null);
+        setRhiBaseline(null);
+        setRhiHoverCoord(null);
+        return false;
+      }
+      setMeasureMode(false);
+      setMeasurePoints([]);
+      setMeasurePreview(null);
+      setRhiPoints([]);
+      setRhiPreview(null);
+      setRhiBaseline(null);
+      setRhiHoverCoord(null);
+      setRhiMoment(selectedMoment === 'PHI' || selectedMoment === 'SW' ? 'REF' : selectedMoment);
+      if (isCompactViewport()) setProPanelOpen(false);
+      return true;
+    });
+  }, [selectedMoment]);
+
+  const handleAutoSliceCore = useCallback(() => {
+    if (!selectedStation || !level2Volume) return;
+    const autoBase = findStrongestStormBaseline(selectedStation, level2Volume);
+    if (!autoBase) return;
+    setMeasureMode(false);
+    setMeasurePoints([]);
+    setMeasurePreview(null);
+    setRhiMode(true);
+    setRhiPoints([autoBase.start, autoBase.end]);
+    setRhiPreview(null);
+    setRhiBaseline(autoBase);
+    setRhiHoverCoord(null);
+  }, [selectedStation, level2Volume]);
+
+  const handleRhiClick = useCallback((pt: MeasurePoint) => {
+    setRhiPoints((prev) => {
+      if (prev.length === 0 || prev.length >= 2) {
+        setRhiBaseline(null);
+        setRhiPreview(null);
+        return [pt];
+      }
+      setRhiPreview(null);
+      setRhiBaseline({ start: prev[0], end: pt });
+      return [prev[0], pt];
+    });
+  }, []);
+
+  const handleResetStormMotionAuto = useCallback(() => {
+    setStormMotion({ fromDeg: 245, speedKt: 30, source: 'default' });
+  }, []);
+
   const handleExitPro = useCallback(() => {
     setIsPlaying(false);
+    setSplitView(false);
+    setRhiMode(false);
+    setRhiBaseline(null);
+    setRhiPoints([]);
+    setRhiPreview(null);
+    setRhiHoverCoord(null);
     setProMode(false);
     setProPanelOpen(false);
   }, []);
@@ -864,7 +993,19 @@ export function App() {
         setOverlays((o) => ({ ...o, stormTracks: !o.stormTracks }));
       } else if (e.key.toLowerCase() === 'l' && !e.metaKey && !e.ctrlKey) {
         setOverlays((o) => ({ ...o, lightning: !o.lightning }));
+      } else if (e.key.toLowerCase() === 'x' && !e.metaKey && !e.ctrlKey && isSingleWsr) {
+        handleToggleRhi();
+      } else if (e.key.toLowerCase() === 's' && !e.metaKey && !e.ctrlKey && isSingleWsr) {
+        handleToggleSplitView();
       } else if (e.key === 'Escape') {
+        if (rhiMode) {
+          setRhiMode(false);
+          setRhiPoints([]);
+          setRhiPreview(null);
+          setRhiBaseline(null);
+          setRhiHoverCoord(null);
+          return;
+        }
         if (measureMode) {
           setMeasureMode(false);
           setMeasurePoints([]);
@@ -887,10 +1028,13 @@ export function App() {
     frames.length,
     handleToggleFuture,
     handleTogglePro,
+    handleToggleRhi,
+    handleToggleSplitView,
     isSingleWsr,
     measureMode,
     proMode,
     proPanelOpen,
+    rhiMode,
   ]);
 
   const handleSelectStation = useCallback(
@@ -910,6 +1054,12 @@ export function App() {
         requestIdRef.current++;
         workerRef.current?.postMessage({ type: 'cancel' } satisfies WorkerRequest);
         pendingDeepLinkTiltRef.current = null;
+        setSplitView(false);
+        setRhiMode(false);
+        setRhiPoints([]);
+        setRhiPreview(null);
+        setRhiBaseline(null);
+        setRhiHoverCoord(null);
         setLevel2Volumes({});
         setLevel2Scans([]);
         setLevel2ActiveIndex(0);
@@ -937,6 +1087,14 @@ export function App() {
       }
 
       if (station.stationType === 'WSR-88D') {
+        setRhiMode(false);
+        setRhiPoints([]);
+        setRhiPreview(null);
+        setRhiBaseline(null);
+        setRhiHoverCoord(null);
+        setStormMotion((prev) =>
+          prev.source === 'manual' ? prev : { fromDeg: 245, speedKt: 30, source: 'default' },
+        );
         setLevel2Volumes({});
         setLevel2Scans([]);
         setLevel2ActiveIndex(0);
@@ -948,6 +1106,12 @@ export function App() {
         requestIdRef.current++;
         workerRef.current?.postMessage({ type: 'cancel' } satisfies WorkerRequest);
         pendingDeepLinkTiltRef.current = null;
+        setSplitView(false);
+        setRhiMode(false);
+        setRhiPoints([]);
+        setRhiPreview(null);
+        setRhiBaseline(null);
+        setRhiHoverCoord(null);
         if (options?.tdwrProduct) setTdwrProduct(options.tdwrProduct);
         setLevel2Volumes({});
         setLevel2Scans([]);
@@ -1037,6 +1201,8 @@ export function App() {
         selectedStationType: selectedStation?.stationType ?? null,
         selectedMoment,
         selectedElevationDeg,
+        splitView: splitViewActive,
+        secondaryMoment,
         tdwrProduct,
         selectedPin,
       }),
@@ -1056,6 +1222,8 @@ export function App() {
       selectedStation,
       selectedMoment,
       selectedElevationDeg,
+      splitViewActive,
+      secondaryMoment,
       tdwrProduct,
       selectedPin,
     ],
@@ -1085,6 +1253,8 @@ export function App() {
     selectedStation,
     selectedMoment,
     selectedElevationDeg,
+    splitViewActive,
+    secondaryMoment,
     tdwrProduct,
     selectedPin,
   ]);
@@ -1303,7 +1473,11 @@ export function App() {
         return `${selectedStation.id} · FAA TDWR ${tdwrProduct === 'bvel' ? 'Velocity' : 'Refl'}`;
       }
       if (level2Volume) {
-        return `${selectedStation.id} · L2 ${selectedMoment} ${selectedElevationDeg.toFixed(1)}°`;
+        const mLabel = selectedMoment === 'RHO' ? 'CC' : selectedMoment;
+        const m2Label = secondaryMoment === 'RHO' ? 'CC' : secondaryMoment;
+        return splitViewActive
+          ? `${selectedStation.id} · ${mLabel} | ${m2Label} ${selectedElevationDeg.toFixed(1)}°`
+          : `${selectedStation.id} · L2 ${mLabel} ${selectedElevationDeg.toFixed(1)}°`;
       }
       return `${selectedStation.id} · NEXRAD L2`;
     }
@@ -1325,81 +1499,128 @@ export function App() {
     tdwrProduct,
     level2Volume,
     selectedMoment,
+    secondaryMoment,
+    splitViewActive,
     selectedElevationDeg,
     compositeMode,
   ]);
 
   return (
     <main className="baric-shell">
-      <RadarMap
-        theme={resolvedTheme}
-        initialCenter={initialCamera.center}
-        initialZoom={initialCamera.zoom}
-        compositeMode={compositeMode}
-        winterPrecip={winterPrecip}
-        palette={palette}
-        radarOpacity={radarOpacity}
-        smoothRadar={smoothRadar}
-        frames={frames}
-        activeFrameIndex={activeFrameIndex}
-        liveFrameIndex={liveFrameIndex}
-        isPlaying={isPlaying}
-        speed={speed}
-        loopPrimed={loopPrimed}
-        canadaLoopPrimed={canadaLoopPrimed}
-        futureEnabled={futureEnabled}
-        windEnabled={windEnabled}
-        windAltitude={windAltitude}
-        isobarsEnabled={isobarsEnabled}
-        units={units}
-        liquidFlow={liquidFlow}
-        minDbz={minDbz}
-        stormBloom={stormBloom}
-        proMode={proMode}
-        overlays={overlays}
-        stations={stations}
-        selectedStation={selectedStation}
-        level2Volume={level2Volume}
-        level2Scans={level2Scans}
-        level2Volumes={level2Volumes}
-        level2ActiveIndex={level2ActiveIndex}
-        onLevel2FrameChange={setLevel2ActiveIndex}
-        selectedMoment={selectedMoment}
-        selectedElevationDeg={selectedElevationDeg}
-        tdwrProduct={tdwrProduct}
-        alertsGeoJson={alertsGeoJson}
-        alertsList={alertsList}
-        spcGeoJson={spcGeoJson}
-        lsrGeoJson={lsrGeoJson}
-        stormTracksBundle={stormTracksBundle}
-        selectedStormCellId={selectedStormCell?.id ?? null}
-        lightningBucket={lightningBucket}
-        selectedPin={selectedPin}
-        userLocation={userLocation}
-        measureMode={measureMode}
-        measurePoints={measurePoints}
-        measurePreview={measurePreview}
-        onMeasureClick={handleMeasureClick}
-        onMeasurePreview={setMeasurePreview}
-        onMeasureWindSpeedChange={setMeasureLiveWindKmh}
-        cameraCommand={cameraCommand}
-        onMapClick={(lat, lon) => inspectPoint(lat, lon)}
-        onSelectStation={handleSelectStation}
-        onSelectAlert={setActiveAlert}
-        onSelectStormCell={(cell) => {
-          setSelectedStormCell(cell);
-          if (cell) {
-            setPointWeather(null);
-            setSelectedPin(null);
-            setWeatherError(null);
-          }
-        }}
-        onTelemetryChange={setTelemetry}
-        onFrameReadinessChange={setReadyFrames}
-        onPlaybackFrameChange={setActiveFrameIndex}
-        onQualityChange={setRadarQuality}
-        onCameraChange={handleCameraChange}
-      />
+      <div className={`map-stage ${splitViewActive ? 'is-split' : ''}`}>
+        <RadarMap
+          theme={resolvedTheme}
+          initialCenter={initialCamera.center}
+          initialZoom={initialCamera.zoom}
+          compositeMode={compositeMode}
+          winterPrecip={winterPrecip}
+          palette={palette}
+          radarOpacity={radarOpacity}
+          smoothRadar={smoothRadar}
+          frames={frames}
+          activeFrameIndex={activeFrameIndex}
+          liveFrameIndex={liveFrameIndex}
+          isPlaying={isPlaying}
+          speed={speed}
+          loopPrimed={loopPrimed}
+          canadaLoopPrimed={canadaLoopPrimed}
+          futureEnabled={futureEnabled}
+          windEnabled={windEnabled}
+          windAltitude={windAltitude}
+          isobarsEnabled={isobarsEnabled}
+          units={units}
+          liquidFlow={liquidFlow}
+          minDbz={minDbz}
+          stormBloom={stormBloom}
+          proMode={proMode}
+          overlays={overlays}
+          stations={stations}
+          selectedStation={selectedStation}
+          level2Volume={level2Volume}
+          level2Scans={level2Scans}
+          level2Volumes={level2Volumes}
+          level2ActiveIndex={level2ActiveIndex}
+          onLevel2FrameChange={setLevel2ActiveIndex}
+          selectedMoment={selectedMoment}
+          selectedElevationDeg={selectedElevationDeg}
+          stormMotion={stormMotion}
+          splitView={splitViewActive}
+          secondaryMoment={secondaryMoment}
+          dualPaneSyncBus={dualPaneSyncBusRef.current}
+          rhiMode={rhiMode}
+          rhiPoints={rhiPoints}
+          rhiPreview={rhiPreview}
+          rhiBaseline={rhiBaseline}
+          rhiHoverCoord={rhiHoverCoord}
+          onRhiClick={handleRhiClick}
+          onRhiPreview={setRhiPreview}
+          tdwrProduct={tdwrProduct}
+          alertsGeoJson={alertsGeoJson}
+          alertsList={alertsList}
+          spcGeoJson={spcGeoJson}
+          lsrGeoJson={lsrGeoJson}
+          stormTracksBundle={stormTracksBundle}
+          selectedStormCellId={selectedStormCell?.id ?? null}
+          lightningBucket={lightningBucket}
+          selectedPin={selectedPin}
+          userLocation={userLocation}
+          measureMode={measureMode}
+          measurePoints={measurePoints}
+          measurePreview={measurePreview}
+          onMeasureClick={handleMeasureClick}
+          onMeasurePreview={setMeasurePreview}
+          onMeasureWindSpeedChange={setMeasureLiveWindKmh}
+          cameraCommand={cameraCommand}
+          onMapClick={(lat, lon) => inspectPoint(lat, lon)}
+          onSelectStation={handleSelectStation}
+          onSelectAlert={setActiveAlert}
+          onSelectStormCell={(cell) => {
+            setSelectedStormCell(cell);
+            if (cell) {
+              setPointWeather(null);
+              setSelectedPin(null);
+              setWeatherError(null);
+            }
+          }}
+          onTelemetryChange={setTelemetry}
+          onFrameReadinessChange={setReadyFrames}
+          onPlaybackFrameChange={setActiveFrameIndex}
+          onQualityChange={setRadarQuality}
+          onCameraChange={handleCameraChange}
+        />
+
+        {splitViewActive && selectedStation && (
+          <SplitRadarPane
+            theme={resolvedTheme}
+            initialCenter={cameraViewRef.current.center}
+            initialZoom={cameraViewRef.current.zoom}
+            station={selectedStation}
+            level2Volume={level2Volume}
+            level2Scans={level2Scans}
+            level2Volumes={level2Volumes}
+            level2ActiveIndex={level2ActiveIndex}
+            isPlaying={isPlaying}
+            liquidFlow={liquidFlow}
+            primaryMoment={selectedMoment}
+            secondaryMoment={secondaryMoment}
+            onChangeSecondaryMoment={setSecondaryMoment}
+            onCloseSplit={() => setSplitView(false)}
+            selectedElevationDeg={selectedElevationDeg}
+            stormMotion={stormMotion}
+            palette={palette}
+            radarOpacity={radarOpacity}
+            smoothRadar={smoothRadar}
+            showRangeRings={overlays.rangeRings}
+            rhiMode={rhiMode}
+            rhiPoints={rhiPoints}
+            rhiBaseline={rhiBaseline}
+            rhiHoverCoord={rhiHoverCoord}
+            onRhiClick={handleRhiClick}
+            onTelemetryChange={setTelemetry}
+            syncBus={dualPaneSyncBusRef.current}
+          />
+        )}
+      </div>
 
       <TopBar
         proMode={proMode}
@@ -1485,7 +1706,9 @@ export function App() {
               weatherError ||
               activeAlert ||
               selectedStormCell ||
-              measureMode,
+              measureMode ||
+              splitViewActive ||
+              rhiMode,
           )
         }
         proMode={proMode}
@@ -1563,8 +1786,48 @@ export function App() {
           onSelectMoment={setSelectedMoment}
           selectedElevationDeg={selectedElevationDeg}
           onSelectElevationDeg={setSelectedElevationDeg}
+          splitView={splitViewActive}
+          onToggleSplitView={handleToggleSplitView}
+          secondaryMoment={secondaryMoment}
+          stormMotion={stormMotion}
+          onChangeStormMotion={(patch) =>
+            setStormMotion((prev) => ({ ...prev, ...patch, source: 'manual' }))
+          }
+          onResetStormMotionAuto={handleResetStormMotionAuto}
+          rhiMode={rhiMode}
+          onToggleRhi={handleToggleRhi}
           tdwrProduct={tdwrProduct}
           onSelectTdwrProduct={setTdwrProduct}
+        />
+      )}
+
+      {isSingleWsr && (
+        <CrossSectionPanel
+          active={rhiMode}
+          station={selectedStation}
+          volume={level2Volume}
+          moment={rhiMoment}
+          onChangeMoment={setRhiMoment}
+          palette={palette}
+          units={units}
+          stormMotion={stormMotion}
+          points={rhiPoints}
+          baseline={rhiBaseline}
+          onAutoSliceCore={handleAutoSliceCore}
+          onRedraw={() => {
+            setRhiPoints([]);
+            setRhiPreview(null);
+            setRhiBaseline(null);
+            setRhiHoverCoord(null);
+          }}
+          onClose={() => {
+            setRhiMode(false);
+            setRhiPoints([]);
+            setRhiPreview(null);
+            setRhiBaseline(null);
+            setRhiHoverCoord(null);
+          }}
+          onHoverCoord={setRhiHoverCoord}
         />
       )}
 

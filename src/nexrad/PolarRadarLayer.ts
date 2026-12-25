@@ -5,11 +5,13 @@ import type {
   Level2Tilt,
   PaletteId,
   SingleSiteProduct,
+  StormMotionVector,
 } from '../types/radar';
 
 const EARTH_RADIUS_M = 6371000;
 const DEG2RAD = Math.PI / 180;
 const RAD2DEG = 180 / Math.PI;
+const KT_TO_MS = 0.514444;
 const AZIMUTH_BINS = 720; // 0.5° super-resolution texture rows
 const MAX_CACHED_TEXTURES = 12; // ~15 MB max VRAM with 1-byte LUMINANCE polar textures
 
@@ -34,6 +36,7 @@ uniform vec3 u_gateA;         // (firstGateM, gateSizeM, gateCount)
 uniform vec3 u_gateB;         // (firstGateM, gateSizeM, gateCount)
 uniform float u_opacity;
 uniform float u_mix;          // 0.0 = crisp scan A, (0..1) = smooth A -> B polar blend
+uniform vec2 u_srv;           // (stormSpeedNorm, motionToRad) — non-zero subtracts storm motion for SRV
 uniform sampler2D u_dataTexA; // R channel = normalized value [1/255..1.0], 0.0 = nodata
 uniform sampler2D u_dataTexB; // Next scan polar texture for 60 FPS loop transitions
 uniform sampler2D u_lutTex;   // 256x1 RGBA color lookup table
@@ -41,7 +44,7 @@ uniform sampler2D u_lutTex;   // 256x1 RGBA color lookup table
 const float PI = 3.14159265358979323846;
 const float EARTH_R = 6371000.0;
 
-vec4 sampleSweep(sampler2D tex, vec3 gateParams, float rangeM, float v) {
+vec4 sampleSweep(sampler2D tex, vec3 gateParams, float rangeM, float azRad, float v) {
   float gateFloat = (rangeM - gateParams.x) / gateParams.y;
   if (gateFloat < 0.0 || gateFloat >= gateParams.z) {
     return vec4(0.0);
@@ -52,6 +55,9 @@ vec4 sampleSweep(sampler2D tex, vec3 gateParams, float rangeM, float v) {
     return vec4(0.0);
   }
   float lutX = clamp((sampleVal - (1.0 / 255.0)) / (254.0 / 255.0), 0.0, 1.0);
+  if (u_srv.x > 0.0001) {
+    lutX = clamp(lutX - u_srv.x * cos(azRad - u_srv.y), 0.0, 1.0);
+  }
   vec4 color = texture2D(u_lutTex, vec2(lutX, 0.5));
   float a = color.a;
   return vec4(color.rgb * a, a);
@@ -81,12 +87,12 @@ void main() {
 
   vec4 outCol;
   if (u_mix <= 0.001) {
-    outCol = sampleSweep(u_dataTexA, u_gateA, rangeM, v);
+    outCol = sampleSweep(u_dataTexA, u_gateA, rangeM, az, v);
   } else if (u_mix >= 0.999) {
-    outCol = sampleSweep(u_dataTexB, u_gateB, rangeM, v);
+    outCol = sampleSweep(u_dataTexB, u_gateB, rangeM, az, v);
   } else {
-    vec4 colA = sampleSweep(u_dataTexA, u_gateA, rangeM, v);
-    vec4 colB = sampleSweep(u_dataTexB, u_gateB, rangeM, v);
+    vec4 colA = sampleSweep(u_dataTexA, u_gateA, rangeM, az, v);
+    vec4 colB = sampleSweep(u_dataTexB, u_gateB, rangeM, az, v);
     // Hold briefly on crisp native 250m scan before gliding smoothly to the next scan
     float t = smoothstep(0.14, 0.86, u_mix);
     outCol = mix(colA, colB, t);
@@ -130,6 +136,7 @@ export interface PolarLoopFrameInput {
   stationLat: number;
   stationLon: number;
   moment: SingleSiteProduct;
+  stormMotion?: StormMotionVector;
   sweepA: PolarSweepRef;
   sweepB?: PolarSweepRef | null;
   mix: number;
@@ -151,9 +158,13 @@ interface PolarTexEntry {
  * instant moment/tilt switching, and mobile-safe VRAM footprint (~15 MB max).
  */
 export class PolarRadarLayer implements maplibregl.CustomLayerInterface {
-  readonly id = 'baric-polar-l2';
+  readonly id: string;
   readonly type = 'custom' as const;
   readonly renderingMode = '2d' as const;
+
+  constructor(id = 'baric-polar-l2') {
+    this.id = id;
+  }
 
   private gl: WebGLRenderingContext | null = null;
   private map: maplibregl.Map | null = null;
@@ -172,6 +183,7 @@ export class PolarRadarLayer implements maplibregl.CustomLayerInterface {
   private uGateB: WebGLUniformLocation | null = null;
   private uOpacity: WebGLUniformLocation | null = null;
   private uMix: WebGLUniformLocation | null = null;
+  private uSrv: WebGLUniformLocation | null = null;
   private uDataTexA: WebGLUniformLocation | null = null;
   private uDataTexB: WebGLUniformLocation | null = null;
   private uLutTex: WebGLUniformLocation | null = null;
@@ -236,6 +248,7 @@ export class PolarRadarLayer implements maplibregl.CustomLayerInterface {
     this.uGateB = gl.getUniformLocation(program, 'u_gateB');
     this.uOpacity = gl.getUniformLocation(program, 'u_opacity');
     this.uMix = gl.getUniformLocation(program, 'u_mix');
+    this.uSrv = gl.getUniformLocation(program, 'u_srv');
     this.uDataTexA = gl.getUniformLocation(program, 'u_dataTexA');
     this.uDataTexB = gl.getUniformLocation(program, 'u_dataTexB');
     this.uLutTex = gl.getUniformLocation(program, 'u_lutTex');
@@ -326,7 +339,9 @@ export class PolarRadarLayer implements maplibregl.CustomLayerInterface {
     smooth: boolean,
   ): PolarTexEntry | null {
     const spec = getMomentColorSpec(moment, palette);
-    const cacheKey = `${sweep.scanKey}|${sweep.tilt.elevationNumber}|${moment}|${spec.minVal}:${spec.maxVal}`;
+    // SRV reuses the exact cached VEL luminance texture on the GPU (zero re-upload when adjusting storm motion!)
+    const texMoment = moment === 'SRV' ? 'VEL' : moment;
+    const cacheKey = `${sweep.scanKey}|${sweep.tilt.elevationNumber}|${texMoment}|${spec.minVal}:${spec.maxVal}`;
     const existing = this.texCache.get(cacheKey);
     if (existing) {
       // LRU touch
@@ -526,6 +541,15 @@ export class PolarRadarLayer implements maplibregl.CustomLayerInterface {
     );
     gl.uniform1f(this.uOpacity, input.opacity);
     gl.uniform1f(this.uMix, effectiveMix);
+    if (input.moment === 'SRV' && input.stormMotion && input.stormMotion.speedKt > 0) {
+      const spec = getMomentColorSpec('SRV', input.palette);
+      const span = spec.maxVal - spec.minVal || 110;
+      const speedNorm = (input.stormMotion.speedKt * KT_TO_MS) / span;
+      const motionToRad = ((input.stormMotion.fromDeg + 180) % 360) * DEG2RAD;
+      gl.uniform2f(this.uSrv, speedNorm, motionToRad);
+    } else {
+      gl.uniform2f(this.uSrv, 0.0, 0.0);
+    }
 
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, entryA.tex);

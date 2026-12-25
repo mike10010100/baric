@@ -5,9 +5,14 @@ import 'maplibre-gl/dist/maplibre-gl.css';
 
 maplibregl.setWorkerUrl(maplibreWorkerUrl);
 import { PolarRadarLayer, type PolarSweepRef } from '../nexrad/PolarRadarLayer';
-import { selectSweepForMoment } from '../nexrad/level2Parser';
-import { buildRangeRingsGeoJson, samplePolarTilt } from '../nexrad/polarMath';
+import { resolveRawMoment, selectSweepForMoment } from '../nexrad/level2Parser';
+import {
+  applyStormRelativeVelocity,
+  buildRangeRingsGeoJson,
+  samplePolarTilt,
+} from '../nexrad/polarMath';
 import type { Level2ScanRef } from '../nexrad/s3Client';
+import type { DualPaneSyncBus } from '../components/SplitRadarPane';
 import {
   generateIsobarsFromGrid,
   type IsobarGeoJsonBundle,
@@ -36,6 +41,7 @@ import {
 import { buildGeodesicLine } from '../utils/geoMeasure';
 import type {
   CompositeMode,
+  CrossSectionBaseline,
   CursorTelemetry,
   Level2Volume,
   MeasurePoint,
@@ -46,6 +52,7 @@ import type {
   ResolvedTheme,
   SingleSiteProduct,
   StormCellAttribute,
+  StormMotionVector,
   StormTracksBundle,
   TdwrProduct,
   TimelineFrame,
@@ -99,6 +106,17 @@ interface RadarMapProps {
   onLevel2FrameChange: (index: number) => void;
   selectedMoment: SingleSiteProduct;
   selectedElevationDeg: number;
+  stormMotion: StormMotionVector;
+  splitView: boolean;
+  secondaryMoment: SingleSiteProduct;
+  dualPaneSyncBus: DualPaneSyncBus;
+  rhiMode: boolean;
+  rhiPoints: MeasurePoint[];
+  rhiPreview: MeasurePoint | null;
+  rhiBaseline: CrossSectionBaseline | null;
+  rhiHoverCoord: MeasurePoint | null;
+  onRhiClick?: (pt: MeasurePoint) => void;
+  onRhiPreview?: (pt: MeasurePoint | null) => void;
   tdwrProduct: TdwrProduct;
   alertsGeoJson: GeoJSON.FeatureCollection | null;
   alertsList: WeatherAlertFeature[];
@@ -183,6 +201,14 @@ const MEASURE_LINE_CASING = 'baric-measure-line-casing';
 const MEASURE_LINE_LAYER = 'baric-measure-line';
 const MEASURE_PTS_SOURCE = 'baric-measure-pts-src';
 const MEASURE_PTS_LAYER = 'baric-measure-pts';
+const RHI_LINE_SOURCE = 'baric-rhi-line-src';
+const RHI_LINE_CASING = 'baric-rhi-line-casing';
+const RHI_LINE_LAYER = 'baric-rhi-line';
+const RHI_PTS_SOURCE = 'baric-rhi-pts-src';
+const RHI_PTS_LAYER = 'baric-rhi-pts';
+const RHI_PTS_LABEL = 'baric-rhi-pts-label';
+const RHI_HOVER_SOURCE = 'baric-rhi-hover-src';
+const RHI_HOVER_LAYER = 'baric-rhi-hover';
 
 function computeContiguousLoopRange(
   ready: Set<number>,
@@ -274,6 +300,13 @@ export function RadarMap(props: RadarMapProps) {
     level2ActiveIndex,
     selectedMoment,
     selectedElevationDeg,
+    stormMotion,
+    splitView,
+    rhiMode,
+    rhiPoints,
+    rhiPreview,
+    rhiBaseline,
+    rhiHoverCoord,
     tdwrProduct,
     alertsGeoJson,
     spcGeoJson,
@@ -290,6 +323,7 @@ export function RadarMap(props: RadarMapProps) {
   } = props;
 
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const mirrorCrosshairRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<maplibregl.Map | null>(null);
   const compassNeedleRef = useRef<SVGGElement | null>(null);
   const [isRotated, setIsRotated] = useState(false);
@@ -383,6 +417,33 @@ export function RadarMap(props: RadarMapProps) {
     windLayerRef.current = new WindParticleLayer();
     mapRef.current = map;
 
+    const resizeObserver = new ResizeObserver(() => {
+      map.resize();
+    });
+    resizeObserver.observe(containerRef.current);
+
+    // Register primary side of the Dual-Pane Split View camera & crosshair sync bus
+    const syncBus = latestRef.current.dualPaneSyncBus;
+    syncBus.syncFromSecondary = (cam) => {
+      map.jumpTo({
+        center: cam.center,
+        zoom: cam.zoom,
+        bearing: cam.bearing,
+        pitch: cam.pitch,
+      });
+    };
+    syncBus.setPrimaryMirrorCoord = (pt) => {
+      const el = mirrorCrosshairRef.current;
+      if (!el) return;
+      if (!pt) {
+        el.style.opacity = '0';
+        return;
+      }
+      const projected = map.project([pt.lon, pt.lat]);
+      el.style.transform = `translate(${projected.x.toFixed(1)}px, ${projected.y.toFixed(1)}px)`;
+      el.style.opacity = '1';
+    };
+
     if (typeof Worker !== 'undefined') {
       const isoWorker = new Worker(
         new URL('../providers/isobarWorker.ts', import.meta.url),
@@ -397,9 +458,13 @@ export function RadarMap(props: RadarMapProps) {
       isobarWorkerRef.current = isoWorker;
     }
 
-    // Interactive click handler (measure mode > storm cells > stations > alerts > point weather)
+    // Interactive click handler (RHI slice picker > measure mode > storm cells > stations > alerts > point weather)
     map.on('click', (e) => {
       const cur = latestRef.current;
+      if (cur.rhiMode && !cur.rhiBaseline) {
+        cur.onRhiClick?.({ lat: e.lngLat.lat, lon: e.lngLat.lng });
+        return;
+      }
       if (cur.measureMode) {
         cur.onMeasureClick?.({ lat: e.lngLat.lat, lon: e.lngLat.lng });
         return;
@@ -454,11 +519,17 @@ export function RadarMap(props: RadarMapProps) {
       cur.onMapClick(e.lngLat.lat, e.lngLat.lng);
     });
 
-    // Cursor hover pointer + live Pro telemetry readout
+    // Cursor hover pointer + live Pro telemetry readout + Split-View mirrored crosshair
     let lastMoveTs = 0;
     map.on('mousemove', (e) => {
       const cur = latestRef.current;
-      if (cur.measureMode) {
+      if (cur.splitView) {
+        cur.dualPaneSyncBus.setSecondaryMirrorCoord?.({
+          lat: e.lngLat.lat,
+          lon: e.lngLat.lng,
+        });
+      }
+      if ((cur.rhiMode && !cur.rhiBaseline) || cur.measureMode) {
         map.getCanvas().style.cursor = 'crosshair';
       } else {
         // Pointer styling on interactive features
@@ -483,6 +554,10 @@ export function RadarMap(props: RadarMapProps) {
       const lat = e.lngLat.lat;
       const lon = e.lngLat.lng;
 
+      if (cur.rhiMode && !cur.rhiBaseline && cur.rhiPoints.length === 1) {
+        cur.onRhiPreview?.({ lat, lon });
+      }
+
       if (cur.measureMode && cur.measurePoints.length === 1) {
         cur.onMeasurePreview?.({ lat, lon });
         if (windGridRef.current) {
@@ -495,63 +570,88 @@ export function RadarMap(props: RadarMapProps) {
         }
       }
 
-      // In Pro Single-Site WSR-88D mode, compute exact polar gate & 4/3 beam height AGL!
+      // In Pro Single-Site WSR-88D mode, compute exact polar gate & 4/3 beam height AGL
+      // (plus SRV storm-motion subtraction & dual-pane secondary moment when Split View is on!)
       if (
         cur.proMode &&
         cur.selectedStation &&
         cur.selectedStation.stationType === 'WSR-88D' &&
         cur.level2Volume
       ) {
-        const tilt = selectSweepForMoment(
-          cur.level2Volume,
-          cur.selectedElevationDeg,
-          cur.selectedMoment,
-        );
-        const slice = tilt?.moments[cur.selectedMoment];
-        if (tilt && slice) {
-          const sample = samplePolarTilt(
-            cur.selectedStation.lat,
-            cur.selectedStation.lon,
-            cur.selectedStation.elevationM,
-            tilt,
-            slice,
+        const formatPolarMoment = (momentKey: SingleSiteProduct) => {
+          const rawMoment = resolveRawMoment(momentKey);
+          const t = selectSweepForMoment(
+            cur.level2Volume!,
+            cur.selectedElevationDeg,
+            momentKey,
+          );
+          const s = t?.moments[rawMoment];
+          if (!t || !s) return null;
+          const samp = samplePolarTilt(
+            cur.selectedStation!.lat,
+            cur.selectedStation!.lon,
+            cur.selectedStation!.elevationM,
+            t,
+            s,
             lat,
             lon,
           );
-          if (sample) {
-            const displayVal =
-              sample.value === null
-                ? null
-                : cur.selectedMoment === 'VEL'
-                  ? sample.value * 1.94384 // m/s -> kt
-                  : sample.value;
-            const unit =
-              cur.selectedMoment === 'REF'
-                ? 'dBZ'
-                : cur.selectedMoment === 'VEL'
-                  ? 'kt'
-                  : cur.selectedMoment === 'RHO'
-                    ? 'CC'
-                    : cur.selectedMoment === 'ZDR'
-                      ? 'dB'
-                      : cur.selectedMoment === 'SW'
-                        ? 'm/s'
-                        : '°';
-            cur.onTelemetryChange({
-              lat,
-              lon,
-              stationId: cur.selectedStation.id,
-              rangeKm: sample.rangeKm,
-              azimuthDeg: sample.azimuthDeg,
-              beamHeightFt: sample.beamHeightFt,
-              beamHeightM: sample.beamHeightM,
-              value: displayVal,
-              unit,
-              moment: cur.selectedMoment,
-              elevationDeg: tilt.elevationDeg,
-            });
-            return;
+          if (!samp) return null;
+          let displayVal = samp.value;
+          if (displayVal !== null) {
+            if (momentKey === 'SRV') {
+              displayVal =
+                applyStormRelativeVelocity(
+                  displayVal,
+                  samp.azimuthDeg,
+                  cur.stormMotion,
+                ) * 1.94384;
+            } else if (momentKey === 'VEL') {
+              displayVal = displayVal * 1.94384;
+            }
           }
+          const unit =
+            momentKey === 'REF'
+              ? 'dBZ'
+              : momentKey === 'VEL' || momentKey === 'SRV'
+                ? 'kt'
+                : momentKey === 'RHO'
+                  ? 'CC'
+                  : momentKey === 'ZDR'
+                    ? 'dB'
+                    : momentKey === 'SW'
+                      ? 'm/s'
+                      : '°';
+          return {
+            sample: samp,
+            displayVal,
+            unit,
+            elevationDeg: t.elevationDeg,
+          };
+        };
+
+        const primary = formatPolarMoment(cur.selectedMoment);
+        if (primary) {
+          const secondary = cur.splitView
+            ? formatPolarMoment(cur.secondaryMoment)
+            : null;
+          cur.onTelemetryChange({
+            lat,
+            lon,
+            stationId: cur.selectedStation.id,
+            rangeKm: primary.sample.rangeKm,
+            azimuthDeg: primary.sample.azimuthDeg,
+            beamHeightFt: primary.sample.beamHeightFt,
+            beamHeightM: primary.sample.beamHeightM,
+            value: primary.displayVal,
+            unit: primary.unit,
+            moment: cur.selectedMoment,
+            elevationDeg: primary.elevationDeg,
+            secondaryMoment: secondary ? cur.secondaryMoment : undefined,
+            secondaryValue: secondary ? secondary.displayVal : undefined,
+            secondaryUnit: secondary ? secondary.unit : undefined,
+          });
+          return;
         }
       }
 
@@ -586,6 +686,7 @@ export function RadarMap(props: RadarMapProps) {
     });
 
     map.on('mouseout', () => {
+      latestRef.current.dualPaneSyncBus.setSecondaryMirrorCoord?.(null);
       latestRef.current.onTelemetryChange(null);
     });
 
@@ -952,6 +1053,18 @@ export function RadarMap(props: RadarMapProps) {
     });
     map.on('move', () => {
       scheduleGpuSync();
+      const bus = latestRef.current.dualPaneSyncBus;
+      if (bus.syncFromPrimary && bus.lock !== 'secondary') {
+        bus.lock = 'primary';
+        const c = map.getCenter();
+        bus.syncFromPrimary({
+          center: [c.lng, c.lat],
+          zoom: map.getZoom(),
+          bearing: map.getBearing(),
+          pitch: map.getPitch(),
+        });
+        bus.lock = null;
+      }
     });
     map.on('zoomend', () => {
       if (zoomSettleTimer) window.clearTimeout(zoomSettleTimer);
@@ -1015,6 +1128,9 @@ export function RadarMap(props: RadarMapProps) {
 
     return () => {
       unsubField();
+      resizeObserver.disconnect();
+      syncBus.syncFromSecondary = null;
+      syncBus.setPrimaryMirrorCoord = null;
       if (gpuSyncRaf) cancelAnimationFrame(gpuSyncRaf);
       if (zoomSettleTimer) window.clearTimeout(zoomSettleTimer);
       if (windTimer) window.clearTimeout(windTimer);
@@ -1299,6 +1415,7 @@ export function RadarMap(props: RadarMapProps) {
     liquidFlow,
     selectedMoment,
     selectedElevationDeg,
+    stormMotion,
     tdwrProduct,
     palette,
     radarOpacity,
@@ -1373,6 +1490,7 @@ export function RadarMap(props: RadarMapProps) {
 
           const cur = latestRef.current;
           renderPolarLoopAtPlayhead(polar, cur, l2PlayheadRef.current);
+          cur.dualPaneSyncBus.syncPolarPlayhead?.(l2PlayheadRef.current);
 
           const floorIdx = Math.max(
             0,
@@ -1414,13 +1532,19 @@ export function RadarMap(props: RadarMapProps) {
     measureMode,
     measurePoints,
     measurePreview,
+    rhiMode,
+    rhiPoints,
+    rhiPreview,
+    rhiBaseline,
+    rhiHoverCoord,
   ]);
 
-  // 5b. Keep map canvas crosshair synchronized with Measure Mode
+  // 5b. Keep map canvas crosshair synchronized with Measure Mode & RHI slice picker
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return;
-    map.getCanvas().style.cursor = measureMode ? 'crosshair' : '';
+    const wantCrosshair = (rhiMode && !rhiBaseline) || measureMode;
+    map.getCanvas().style.cursor = wantCrosshair ? 'crosshair' : '';
     if (measureMode && measurePoints.length === 2 && windGridRef.current) {
       const [p0, p1] = measurePoints;
       const af = latestRef.current.frames[latestRef.current.activeFrameIndex];
@@ -1435,7 +1559,7 @@ export function RadarMap(props: RadarMapProps) {
     } else if (!measureMode) {
       latestRef.current.onMeasureWindSpeedChange?.(null);
     }
-  }, [measureMode, measurePoints]);
+  }, [measureMode, measurePoints, rhiMode, rhiBaseline]);
 
   // 6. Camera jump commands (region switch, search result, geolocate)
   useEffect(() => {
@@ -1457,13 +1581,29 @@ export function RadarMap(props: RadarMapProps) {
   };
 
   return (
-    <>
+    <div className="split-pane-primary">
       <div
         ref={containerRef}
         className="baric-map-canvas"
         role="application"
         aria-label="Interactive North America and global weather radar map"
       />
+      {splitView && selectedStation && (
+        <div className="split-primary-badge glass-pill" aria-hidden="true">
+          Pane 1 · {selectedMoment === 'RHO' ? 'CC' : selectedMoment}{' '}
+          {selectedElevationDeg.toFixed(1)}°
+        </div>
+      )}
+      <div
+        ref={mirrorCrosshairRef}
+        className="mirror-crosshair"
+        aria-hidden="true"
+      >
+        <svg viewBox="0 0 28 28" width="28" height="28">
+          <circle cx="14" cy="14" r="6" fill="none" stroke="currentColor" strokeWidth="1.6" />
+          <path d="M14 2V8M14 20V26M2 14H8M20 14H26" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+        </svg>
+      </div>
       <button
         type="button"
         className={`compass-reset-btn glass-pill ${isRotated ? 'is-visible' : ''}`}
@@ -1495,7 +1635,7 @@ export function RadarMap(props: RadarMapProps) {
           </g>
         </svg>
       </button>
-    </>
+    </div>
   );
 }
 
@@ -2167,6 +2307,77 @@ function setupOverlayLayers(
       },
     });
   }
+
+  // Interactive 3D Vertical Cross-Section (RHI) A -> B baseline & live synced hover point
+  if (!map.getSource(RHI_LINE_SOURCE)) {
+    const isDark = theme === 'dark';
+    map.addSource(RHI_LINE_SOURCE, { type: 'geojson', data: emptyFc });
+    map.addLayer({
+      id: RHI_LINE_CASING,
+      type: 'line',
+      source: RHI_LINE_SOURCE,
+      layout: { 'line-cap': 'round', 'line-join': 'round' },
+      paint: {
+        'line-color': isDark ? 'rgba(6, 13, 26, 0.9)' : 'rgba(255, 255, 255, 0.92)',
+        'line-width': 5.5,
+      },
+    });
+    map.addLayer({
+      id: RHI_LINE_LAYER,
+      type: 'line',
+      source: RHI_LINE_SOURCE,
+      layout: { 'line-cap': 'round', 'line-join': 'round' },
+      paint: {
+        'line-color': '#f59e0b',
+        'line-width': 2.6,
+        'line-dasharray': [2.5, 2],
+      },
+    });
+  }
+
+  if (!map.getSource(RHI_PTS_SOURCE)) {
+    map.addSource(RHI_PTS_SOURCE, { type: 'geojson', data: emptyFc });
+    map.addLayer({
+      id: RHI_PTS_LAYER,
+      type: 'circle',
+      source: RHI_PTS_SOURCE,
+      paint: {
+        'circle-radius': 7,
+        'circle-color': '#f59e0b',
+        'circle-stroke-color': '#060d1a',
+        'circle-stroke-width': 2,
+      },
+    });
+    map.addLayer({
+      id: RHI_PTS_LABEL,
+      type: 'symbol',
+      source: RHI_PTS_SOURCE,
+      layout: {
+        'text-field': ['get', 'label'],
+        'text-font': ['Noto Sans Bold'],
+        'text-size': 10,
+        'text-allow-overlap': true,
+      },
+      paint: {
+        'text-color': '#060d1a',
+      },
+    });
+  }
+
+  if (!map.getSource(RHI_HOVER_SOURCE)) {
+    map.addSource(RHI_HOVER_SOURCE, { type: 'geojson', data: emptyFc });
+    map.addLayer({
+      id: RHI_HOVER_LAYER,
+      type: 'circle',
+      source: RHI_HOVER_SOURCE,
+      paint: {
+        'circle-radius': 5.5,
+        'circle-color': '#38bdf8',
+        'circle-stroke-color': '#ffffff',
+        'circle-stroke-width': 2.2,
+      },
+    });
+  }
 }
 
 interface CompositeRefs {
@@ -2479,8 +2690,9 @@ function resolvePolarSweep(
   moment: SingleSiteProduct,
 ): PolarSweepRef | null {
   if (!volume) return null;
+  const rawMoment = resolveRawMoment(moment);
   const tilt = selectSweepForMoment(volume, elevationDeg, moment);
-  const slice = tilt?.moments[moment];
+  const slice = tilt?.moments[rawMoment];
   if (!tilt || !slice) return null;
   return { scanKey: volume.scanKey, tilt, slice };
 }
@@ -2498,6 +2710,7 @@ function renderPolarLoopAtPlayhead(
     level2Volumes,
     selectedMoment,
     selectedElevationDeg,
+    stormMotion,
     palette,
     radarOpacity,
     smoothRadar,
@@ -2540,6 +2753,7 @@ function renderPolarLoopAtPlayhead(
     stationLat: selectedStation.lat,
     stationLon: selectedStation.lon,
     moment: selectedMoment,
+    stormMotion,
     sweepA,
     sweepB,
     mix,
@@ -2658,6 +2872,11 @@ function syncOverlaysAndVectors(
     measureMode,
     measurePoints,
     measurePreview,
+    rhiMode,
+    rhiPoints,
+    rhiPreview,
+    rhiBaseline,
+    rhiHoverCoord,
   } = props;
 
   // GOES-19 / GOES-18 GLM Lightning Flash Extent Density (above radar, below city labels & alerts)
@@ -2874,6 +3093,68 @@ function syncOverlaysAndVectors(
                 geometry: {
                   type: 'LineString',
                   coordinates: buildGeodesicLine(startPt, endPt),
+                },
+                properties: {},
+              },
+            ],
+          }
+        : { type: 'FeatureCollection', features: [] },
+    );
+  }
+
+  // Interactive 3D Vertical Cross-Section (RHI) A -> B baseline & live synced hover point
+  const rhiLineSrc = map.getSource(RHI_LINE_SOURCE) as maplibregl.GeoJSONSource | undefined;
+  const rhiPtsSrc = map.getSource(RHI_PTS_SOURCE) as maplibregl.GeoJSONSource | undefined;
+  const rhiHoverSrc = map.getSource(RHI_HOVER_SOURCE) as maplibregl.GeoJSONSource | undefined;
+  if (rhiLineSrc && rhiPtsSrc) {
+    const rStart = rhiMode ? (rhiBaseline?.start ?? rhiPoints[0]) : undefined;
+    const rEnd = rhiMode ? (rhiBaseline?.end ?? rhiPoints[1] ?? rhiPreview ?? undefined) : undefined;
+    const rPts: GeoJSON.Feature[] = [];
+    if (rStart) {
+      rPts.push({
+        type: 'Feature',
+        geometry: { type: 'Point', coordinates: [rStart.lon, rStart.lat] },
+        properties: { label: 'A' },
+      });
+    }
+    if (rEnd) {
+      rPts.push({
+        type: 'Feature',
+        geometry: { type: 'Point', coordinates: [rEnd.lon, rEnd.lat] },
+        properties: { label: 'B' },
+      });
+    }
+    rhiPtsSrc.setData({ type: 'FeatureCollection', features: rPts });
+    rhiLineSrc.setData(
+      rStart && rEnd
+        ? {
+            type: 'FeatureCollection',
+            features: [
+              {
+                type: 'Feature',
+                geometry: {
+                  type: 'LineString',
+                  coordinates: buildGeodesicLine(rStart, rEnd, 48),
+                },
+                properties: {},
+              },
+            ],
+          }
+        : { type: 'FeatureCollection', features: [] },
+    );
+  }
+
+  if (rhiHoverSrc) {
+    rhiHoverSrc.setData(
+      rhiMode && rhiHoverCoord
+        ? {
+            type: 'FeatureCollection',
+            features: [
+              {
+                type: 'Feature',
+                geometry: {
+                  type: 'Point',
+                  coordinates: [rhiHoverCoord.lon, rhiHoverCoord.lat],
                 },
                 properties: {},
               },
