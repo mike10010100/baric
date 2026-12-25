@@ -64,6 +64,7 @@ import type {
 import { GpuRadarLayer } from './GpuRadarLayer';
 import { WindParticleLayer } from './WindParticleLayer';
 import { findRadarAnchorLayer, loadBasemapStyle } from './basemap';
+import { apply3DWorldState } from './terrain3d';
 
 export interface CameraCommand {
   center: [number, number];
@@ -75,6 +76,11 @@ interface RadarMapProps {
   theme: ResolvedTheme;
   initialCenter: [number, number];
   initialZoom: number;
+  initialBearing?: number;
+  initialPitch?: number;
+  view3D: boolean;
+  terrainExaggeration: number;
+  buildings3D: boolean;
   compositeMode: CompositeMode;
   winterPrecip: boolean;
   palette: PaletteId;
@@ -145,6 +151,8 @@ interface RadarMapProps {
   onCameraChange?: (view: {
     center: [number, number];
     zoom: number;
+    bearing: number;
+    pitch: number;
     userInitiated: boolean;
   }) => void;
 }
@@ -271,6 +279,11 @@ export function RadarMap(props: RadarMapProps) {
     theme,
     initialCenter,
     initialZoom,
+    initialBearing = 0,
+    initialPitch = 0,
+    view3D,
+    terrainExaggeration,
+    buildings3D,
     compositeMode,
     winterPrecip,
     palette,
@@ -327,6 +340,9 @@ export function RadarMap(props: RadarMapProps) {
   const mapRef = useRef<maplibregl.Map | null>(null);
   const compassNeedleRef = useRef<SVGGElement | null>(null);
   const [isRotated, setIsRotated] = useState(false);
+  const [isPitched, setIsPitched] = useState(false);
+  const prevView3DRef = useRef(view3D);
+  const pitchLockTimerRef = useRef<number | null>(null);
   const styleReadyRef = useRef(false);
   const anchorLayerRef = useRef<string | undefined>(undefined);
   const polarLayerRef = useRef<PolarRadarLayer | null>(null);
@@ -392,17 +408,24 @@ export function RadarMap(props: RadarMapProps) {
       },
       center: initialCenter,
       zoom: initialZoom,
-      minZoom: 2,
-      maxZoom: 14,
-      pitchWithRotate: false,
+      bearing: initialBearing,
+      pitch: view3D ? initialPitch : 0,
+      minZoom: 1.6,
+      maxZoom: 15,
+      maxPitch: view3D ? 75 : 0,
+      pitchWithRotate: true,
       attributionControl: false,
     });
+
+    if (!view3D) {
+      map.touchPitch.disable();
+    }
 
     map.addControl(
       new maplibregl.AttributionControl({
         compact: true,
         customAttribution:
-          'NOAA NEXRAD · GOES GLM · CMORPH2 (UW SSEC) · ECCC · DWD · KNMI · FMI · JMA · MET Norway · IEM · NWS · Open-Meteo (CC BY 4.0) · OpenFreeMap',
+          'NOAA NEXRAD · GOES GLM · CMORPH2 (UW SSEC) · ECCC · DWD · KNMI · FMI · JMA · MET Norway · IEM · NWS · Open-Meteo (CC BY 4.0) · OpenFreeMap · Mapterhorn (3D Terrain)',
       }),
       'bottom-right',
     );
@@ -1097,13 +1120,19 @@ export function RadarMap(props: RadarMapProps) {
 
     const syncCompass = () => {
       const bearing = map.getBearing();
+      const pitch = map.getPitch();
       if (compassNeedleRef.current) {
-        compassNeedleRef.current.style.transform = `rotate(${-bearing}deg)`;
+        const tiltDeg = Math.min(58, pitch * 0.72);
+        compassNeedleRef.current.style.transform = `perspective(120px) rotateX(${tiltDeg.toFixed(1)}deg) rotate(${(-bearing).toFixed(1)}deg)`;
       }
       const rotatedNow = Math.abs(bearing) >= 0.5;
+      const pitchedNow = pitch >= 1.5;
       setIsRotated((prev) => (prev === rotatedNow ? prev : rotatedNow));
+      setIsPitched((prev) => (prev === pitchedNow ? prev : pitchedNow));
     };
     map.on('rotate', syncCompass);
+    map.on('pitch', syncCompass);
+    syncCompass();
 
     map.on('moveend', (ev) => {
       syncCompass();
@@ -1113,6 +1142,8 @@ export function RadarMap(props: RadarMapProps) {
       latestRef.current.onCameraChange?.({
         center: [c.lng, c.lat],
         zoom: map.getZoom(),
+        bearing: map.getBearing(),
+        pitch: map.getPitch(),
         userInitiated: Boolean((ev as { originalEvent?: unknown }).originalEvent),
       });
       if (latestRef.current.windEnabled || latestRef.current.isobarsEnabled) {
@@ -1134,6 +1165,10 @@ export function RadarMap(props: RadarMapProps) {
       if (gpuSyncRaf) cancelAnimationFrame(gpuSyncRaf);
       if (zoomSettleTimer) window.clearTimeout(zoomSettleTimer);
       if (windTimer) window.clearTimeout(windTimer);
+      if (pitchLockTimerRef.current !== null) {
+        window.clearTimeout(pitchLockTimerRef.current);
+        pitchLockTimerRef.current = null;
+      }
       windAbortRef.current?.abort();
       isobarWorkerRef.current?.terminate();
       isobarWorkerRef.current = null;
@@ -1177,6 +1212,13 @@ export function RadarMap(props: RadarMapProps) {
             latestRef.current.theme,
             latestRef.current.units,
           );
+          apply3DWorldState(map, {
+            enabled: latestRef.current.view3D,
+            theme: latestRef.current.theme,
+            exaggeration: latestRef.current.terrainExaggeration,
+            buildings3D: latestRef.current.buildings3D,
+            anchorLayerId: anchor,
+          });
           if (isobarBundleRef.current && latestRef.current.isobarsEnabled) {
             applyIsobarBundleToMap(map, isobarBundleRef.current, true);
           }
@@ -1206,6 +1248,61 @@ export function RadarMap(props: RadarMapProps) {
       cancelled = true;
     };
   }, [theme]);
+
+  // 2b. Synchronize 3D Terrain, Hillshade, 3D Buildings, Pitch interaction & smooth camera tilt
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+
+    if (pitchLockTimerRef.current !== null) {
+      window.clearTimeout(pitchLockTimerRef.current);
+      pitchLockTimerRef.current = null;
+    }
+
+    const toggled = prevView3DRef.current !== view3D;
+    prevView3DRef.current = view3D;
+    const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    const dur = reduced ? 0 : 520;
+
+    if (view3D) {
+      map.setMaxPitch(75);
+      map.touchPitch.enable();
+      if (styleReadyRef.current) {
+        apply3DWorldState(map, {
+          enabled: true,
+          theme,
+          exaggeration: terrainExaggeration,
+          buildings3D,
+          anchorLayerId: anchorLayerRef.current,
+        });
+      }
+      if (toggled && map.getPitch() < 10) {
+        map.easeTo({ pitch: 52, duration: dur, essential: true });
+      }
+    } else {
+      if (styleReadyRef.current) {
+        apply3DWorldState(map, {
+          enabled: false,
+          theme,
+          exaggeration: terrainExaggeration,
+          buildings3D,
+          anchorLayerId: anchorLayerRef.current,
+        });
+      }
+      map.touchPitch.disable();
+      if (toggled && map.getPitch() > 0.5) {
+        map.easeTo({ pitch: 0, duration: reduced ? 0 : 420, essential: true });
+        pitchLockTimerRef.current = window.setTimeout(() => {
+          pitchLockTimerRef.current = null;
+          if (!latestRef.current.view3D && mapRef.current) {
+            mapRef.current.setMaxPitch(0);
+          }
+        }, reduced ? 0 : 450);
+      } else {
+        map.setMaxPitch(0);
+      }
+    }
+  }, [view3D, theme, terrainExaggeration, buildings3D]);
 
   // 3. Synchronize composite frames, progressive hi-res layer, Canada companion, palette, opacity
   useEffect(() => {
@@ -1573,12 +1670,22 @@ export function RadarMap(props: RadarMapProps) {
     });
   }, [cameraCommand]);
 
-  const handleResetNorth = () => {
+  const handleResetOrientation = () => {
     const map = mapRef.current;
     if (!map) return;
     const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-    map.resetNorth({ duration: reduced ? 0 : 420 });
+    const dur = reduced ? 0 : 420;
+    const bearing = map.getBearing();
+    if (Math.abs(bearing) >= 0.5) {
+      map.easeTo({ bearing: 0, duration: dur, essential: true });
+    } else if (map.getPitch() >= 1.5) {
+      map.easeTo({ pitch: 0, duration: dur, essential: true });
+    }
   };
+  const showCompass = isRotated || isPitched;
+  const compassLabel = isRotated
+    ? 'Reset map orientation to true north'
+    : 'Flatten 3D camera pitch';
 
   return (
     <div className="split-pane-primary">
@@ -1606,12 +1713,12 @@ export function RadarMap(props: RadarMapProps) {
       </div>
       <button
         type="button"
-        className={`compass-reset-btn glass-pill ${isRotated ? 'is-visible' : ''}`}
-        onClick={handleResetNorth}
-        aria-label="Reset map orientation to true north"
-        aria-hidden={!isRotated}
-        tabIndex={isRotated ? 0 : -1}
-        title="Reset to true north"
+        className={`compass-reset-btn glass-pill ${showCompass ? 'is-visible' : ''}`}
+        onClick={handleResetOrientation}
+        aria-label={compassLabel}
+        aria-hidden={!showCompass}
+        tabIndex={showCompass ? 0 : -1}
+        title={compassLabel}
       >
         <svg viewBox="0 0 32 32" fill="none" aria-hidden="true">
           <circle

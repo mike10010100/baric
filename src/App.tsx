@@ -173,6 +173,11 @@ export function App() {
   });
 
   // Core UI & Radar State
+  const [view3D, setView3D] = useState<boolean>(initialUrl.view3D ?? false);
+  const [terrainExaggeration, setTerrainExaggeration] = useState<number>(
+    initialUrl.terrainExaggeration ?? 1.35,
+  );
+  const [buildings3D, setBuildings3D] = useState<boolean>(initialUrl.buildings3D ?? true);
   const [proMode, setProMode] = useState<boolean>(initialUrl.proMode ?? false);
   const [proPanelOpen, setProPanelOpen] = useState<boolean>(() => {
     if (!(initialUrl.proMode ?? false)) return false;
@@ -605,6 +610,11 @@ export function App() {
     });
   }, [observedFrames.length]);
 
+  const handleCycleTerrainExaggeration = useCallback(() => {
+    setView3D(true);
+    setTerrainExaggeration((cur) => (cur < 1.2 ? 1.35 : cur < 1.9 ? 2.2 : 1.0));
+  }, []);
+
   const handleCycleWindAltitude = useCallback(() => {
     setWindAltitude((cur) =>
       cur === '10m' ? '850hPa' : cur === '850hPa' ? '250hPa' : '10m',
@@ -973,6 +983,8 @@ export function App() {
           setCanadaLoopPrimed(true);
           setActiveFrameIndex((idx) => (idx >= frames.length - 1 ? 0 : idx + 1));
         }
+      } else if (e.key === '3' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        setView3D((v) => !v);
       } else if (e.key.toLowerCase() === 'p' && !e.metaKey && !e.ctrlKey) {
         handleTogglePro();
       } else if (e.key.toLowerCase() === 'w' && !e.metaKey && !e.ctrlKey) {
@@ -1169,8 +1181,19 @@ export function App() {
   }, [initialUrl.pin, inspectPoint]);
 
   const handleCameraChange = useCallback(
-    (view: { center: [number, number]; zoom: number; userInitiated: boolean }) => {
-      const next: CameraView = { center: view.center, zoom: view.zoom };
+    (view: {
+      center: [number, number];
+      zoom: number;
+      bearing: number;
+      pitch: number;
+      userInitiated: boolean;
+    }) => {
+      const next: CameraView = {
+        center: view.center,
+        zoom: view.zoom,
+        bearing: view.bearing,
+        pitch: view.pitch,
+      };
       cameraViewRef.current = next;
       if (view.userInitiated) {
         userInteractedCameraRef.current = true;
@@ -1185,6 +1208,9 @@ export function App() {
     () =>
       serializeUrlHash({
         camera: cameraViewRef.current,
+        view3D,
+        terrainExaggeration,
+        buildings3D,
         proMode,
         windEnabled,
         windAltitude,
@@ -1207,6 +1233,9 @@ export function App() {
         selectedPin,
       }),
     [
+      view3D,
+      terrainExaggeration,
+      buildings3D,
       proMode,
       windEnabled,
       windAltitude,
@@ -1238,6 +1267,9 @@ export function App() {
     }
     urlDirtyRef.current = true;
   }, [
+    view3D,
+    terrainExaggeration,
+    buildings3D,
     proMode,
     windEnabled,
     windAltitude,
@@ -1512,6 +1544,11 @@ export function App() {
           theme={resolvedTheme}
           initialCenter={initialCamera.center}
           initialZoom={initialCamera.zoom}
+          initialBearing={initialCamera.bearing}
+          initialPitch={initialCamera.pitch}
+          view3D={view3D}
+          terrainExaggeration={terrainExaggeration}
+          buildings3D={buildings3D}
           compositeMode={compositeMode}
           winterPrecip={winterPrecip}
           palette={palette}
@@ -1594,6 +1631,11 @@ export function App() {
             theme={resolvedTheme}
             initialCenter={cameraViewRef.current.center}
             initialZoom={cameraViewRef.current.zoom}
+            initialBearing={cameraViewRef.current.bearing}
+            initialPitch={cameraViewRef.current.pitch}
+            view3D={view3D}
+            terrainExaggeration={terrainExaggeration}
+            buildings3D={buildings3D}
             station={selectedStation}
             level2Volume={level2Volume}
             level2Scans={level2Scans}
@@ -1623,6 +1665,12 @@ export function App() {
       </div>
 
       <TopBar
+        view3D={view3D}
+        onToggle3D={() => setView3D((v) => !v)}
+        terrainExaggeration={terrainExaggeration}
+        onCycleTerrainExaggeration={handleCycleTerrainExaggeration}
+        buildings3D={buildings3D}
+        onToggleBuildings3D={() => setBuildings3D((v) => !v)}
         proMode={proMode}
         onTogglePro={handleTogglePro}
         onShareView={handleShareView}

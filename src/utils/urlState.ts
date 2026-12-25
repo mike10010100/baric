@@ -11,12 +11,17 @@ import type {
 export interface CameraView {
   center: [number, number]; // [lon, lat]
   zoom: number;
+  bearing?: number;
+  pitch?: number;
 }
 
 export interface ParsedUrlState {
   hasAnyParam: boolean;
   hasCameraOverride: boolean;
   map?: CameraView;
+  view3D?: boolean;
+  terrainExaggeration?: number;
+  buildings3D?: boolean;
   proMode?: boolean;
   windEnabled?: boolean;
   windAltitude?: WindAltitude;
@@ -47,6 +52,9 @@ export interface ParsedUrlState {
 
 export interface ShareableAppState {
   camera: CameraView;
+  view3D: boolean;
+  terrainExaggeration: number;
+  buildings3D: boolean;
   proMode: boolean;
   windEnabled: boolean;
   windAltitude: WindAltitude;
@@ -145,6 +153,56 @@ export function parseUrlHash(hash: string): ParsedUrlState {
         out.hasCameraOverride = true;
       }
     }
+  }
+
+  const view3DVal = parseBoolParam(params.get('3d'));
+  if (view3DVal !== undefined) {
+    out.view3D = view3DVal;
+    out.hasAnyParam = true;
+  }
+
+  const pitchRaw = params.get('p');
+  if (pitchRaw !== null) {
+    const p = Number(pitchRaw);
+    if (Number.isFinite(p)) {
+      const clampedP = Math.round(clamp(p, 0, 75));
+      if (!out.map) {
+        out.map = { center: [-96.5, 42.5], zoom: 3.7, pitch: clampedP };
+      } else {
+        out.map.pitch = clampedP;
+      }
+      if (clampedP >= 5 && out.view3D === undefined) {
+        out.view3D = true;
+      }
+      out.hasAnyParam = true;
+    }
+  }
+
+  const bearingRaw = params.get('b');
+  if (bearingRaw !== null) {
+    const b = Number(bearingRaw);
+    if (Number.isFinite(b)) {
+      const normB = Math.round((((b + 180) % 360) + 360) % 360 - 180);
+      if (out.map) {
+        out.map.bearing = normB;
+      }
+      out.hasAnyParam = true;
+    }
+  }
+
+  const exagRaw = params.get('exag');
+  if (exagRaw !== null) {
+    const ex = Number(exagRaw);
+    if (Number.isFinite(ex)) {
+      out.terrainExaggeration = Math.round(clamp(ex, 0.5, 3) * 100) / 100;
+      out.hasAnyParam = true;
+    }
+  }
+
+  const bldgVal = parseBoolParam(params.get('bldg'));
+  if (bldgVal !== undefined) {
+    out.buildings3D = bldgVal;
+    out.hasAnyParam = true;
   }
 
   const proVal = parseBoolParam(params.get('pro'));
@@ -343,6 +401,16 @@ export function serializeUrlHash(state: ShareableAppState): string {
   const lat = clamp(state.camera.center[1], -85, 85).toFixed(precision);
   const lon = clamp(state.camera.center[0], -180, 180).toFixed(precision);
   parts.push(`map=${z.toFixed(2)}/${lat}/${lon}`);
+
+  if (state.view3D) parts.push('3d=1');
+  const pitch = Math.round(clamp(state.camera.pitch ?? 0, 0, 75));
+  if (state.view3D && pitch >= 2) parts.push(`p=${pitch}`);
+  const bearing = Math.round(state.camera.bearing ?? 0);
+  if (Math.abs(bearing) >= 2) parts.push(`b=${bearing}`);
+  if (state.view3D && Math.abs(state.terrainExaggeration - 1.35) > 0.05) {
+    parts.push(`exag=${state.terrainExaggeration.toFixed(2)}`);
+  }
+  if (state.view3D && !state.buildings3D) parts.push('bldg=0');
 
   if (state.proMode) parts.push('pro=1');
   if (state.windEnabled) parts.push(`wind=${state.windAltitude}`);

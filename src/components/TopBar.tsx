@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Box,
   Check,
   Compass,
   Crosshair,
@@ -37,6 +38,12 @@ import type {
 } from '../types/radar';
 
 interface TopBarProps {
+  view3D: boolean;
+  onToggle3D: () => void;
+  terrainExaggeration: number;
+  onCycleTerrainExaggeration: () => void;
+  buildings3D: boolean;
+  onToggleBuildings3D: () => void;
   proMode: boolean;
   onTogglePro: () => void;
   onShareView: () => Promise<boolean>;
@@ -91,6 +98,12 @@ interface TopBarProps {
 
 export function TopBar(props: TopBarProps) {
   const {
+    view3D,
+    onToggle3D,
+    terrainExaggeration,
+    onCycleTerrainExaggeration,
+    buildings3D,
+    onToggleBuildings3D,
     proMode,
     onTogglePro,
     onShareView,
@@ -547,6 +560,18 @@ export function TopBar(props: TopBarProps) {
           {alertsCount > 0 && <span className="count-chip">{alertsCount}</span>}
         </button>
 
+        {/* 3D Terrain & Camera Pitch Toggle */}
+        <button
+          type="button"
+          className={`action-btn view3d-btn ${view3D ? 'is-on' : ''}`}
+          onClick={onToggle3D}
+          aria-pressed={view3D}
+          title="Toggle 3D Terrain, Camera Pitch & 3D Buildings (3)"
+        >
+          <Box size={15} aria-hidden="true" />
+          <span>3D</span>
+        </button>
+
         {/* Pro Mode Toggle */}
         <button
           type="button"
@@ -692,6 +717,29 @@ export function TopBar(props: TopBarProps) {
         </div>
 
         <div className="setting-group">
+          <div className="setting-label-row">
+            <span className="setting-label">3D Terrain Relief</span>
+            <button
+              type="button"
+              className={`chip-toggle ${view3D ? 'is-on' : ''}`}
+              onClick={onCycleTerrainExaggeration}
+              title="Cycle 3D mountain height exaggeration (1.0×, 1.35×, 2.2×)"
+            >
+              {terrainExaggeration.toFixed(terrainExaggeration % 1 === 0 ? 0 : 2)}× Relief
+            </button>
+          </div>
+          <div className="setting-label-row">
+            <span className="setting-label">3D City Buildings</span>
+            <button
+              type="button"
+              className={`chip-toggle ${buildings3D ? 'is-on' : ''}`}
+              onClick={onToggleBuildings3D}
+              aria-pressed={buildings3D}
+              title="Show subtle translucent 3D building skylines at city zoom when 3D is active"
+            >
+              {buildings3D ? 'On (3D)' : 'Off'}
+            </button>
+          </div>
           <div className="setting-label-row">
             <span className="setting-label">Winter Precip Type</span>
             <button
@@ -845,8 +893,8 @@ export function TopBar(props: TopBarProps) {
             ))}
           </ul>
           <p className="sources-note">
-            100% browser-direct open government &amp; academic feeds — zero backend, zero
-            tracking, zero API paywalls.
+            100% browser-direct open government &amp; academic feeds (plus Mapterhorn 3D
+            terrain DEM) — zero backend, zero tracking, zero API paywalls.
           </p>
         </details>
       </div>

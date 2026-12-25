@@ -1,5 +1,12 @@
 import * as maplibregl from 'maplibre-gl';
 import { WIND_ALTITUDES, sampleWindAt } from '../providers/wind';
+import {
+  buildProjectionVertexSource,
+  getProjectionUniformLocations,
+  linkProgramStrict,
+  uploadProjectionUniforms,
+  type ProjectionUniformLocations,
+} from './projectionUniforms';
 import type { ResolvedTheme, WindGrid } from '../types/radar';
 
 const PARTICLE_COUNT = 2300;
@@ -11,29 +18,70 @@ const TOTAL_VERTS = PARTICLE_COUNT * SEGMENTS * VERTS_PER_SEG;
 
 const EARTH_CIRCUMFERENCE_M = 40075016.686;
 
-const VERTEX_SHADER = `
-attribute vec2 a_pos;
-attribute vec2 a_other;
-attribute float a_side;
-attribute float a_progress;
-attribute float a_speed;
-attribute float a_life;
+const WIND_VERTEX_BODY = `
+in vec2 a_pos;
+in vec2 a_other;
+in float a_side;
+in float a_progress;
+in float a_speed;
+in float a_life;
 
-uniform mat4 u_matrix;
 uniform vec2 u_resolution;
 uniform float u_dpr;
+uniform float u_elevationM;
+uniform float u_elevationMerc;
 
-varying float v_edge;
-varying float v_progress;
-varying float v_speed;
-varying float v_life;
+out float v_edge;
+out float v_progress;
+out float v_speed;
+out float v_life;
+
+vec4 projectWindPoint(vec2 p) {
+#ifdef GLOBE
+  vec3 spherePos = projectToSphereOffset(p, p);
+  vec3 elevatedPos =
+    spherePos * (1.0 + u_elevationM / GLOBE_RADIUS) +
+    globeTileOrigin() * (u_elevationM / GLOBE_RADIUS);
+  vec4 globePos = u_projection_matrix * vec4(elevatedPos, 1.0);
+  globePos.z = globeComputeClippingZ(elevatedPos) * globePos.w;
+  if (u_projection_transition > 0.999) {
+    return globePos;
+  }
+  vec4 flatPos = u_projection_fallback_matrix * vec4(p, u_elevationMerc, 1.0);
+  vec4 res = globePos;
+  res.z = mix(
+    flatPos.z,
+    globePos.z,
+    clamp((u_projection_transition - 0.2) / 0.8, 0.0, 1.0)
+  );
+  res.xyw = mix(flatPos.xyw, globePos.xyw, u_projection_transition);
+  return res;
+#else
+  return u_projection_matrix * vec4(p, u_elevationMerc, 1.0);
+#endif
+}
 
 void main() {
-  vec4 clipPos = u_matrix * vec4(a_pos, 0.0, 1.0);
-  vec4 clipOther = u_matrix * vec4(a_other, 0.0, 1.0);
+  vec4 clipPos = projectWindPoint(a_pos);
+  vec4 clipOther = projectWindPoint(a_other);
 
-  vec2 ndcPos = clipPos.xy / max(clipPos.w, 0.00001);
-  vec2 ndcOther = clipOther.xy / max(clipOther.w, 0.00001);
+  // Clip ribbons behind the camera or past the spherical 3D Globe horizon
+  if (
+    clipPos.w <= 0.0001 ||
+    clipOther.w <= 0.0001 ||
+    clipPos.z > clipPos.w ||
+    clipOther.z > clipOther.w
+  ) {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    v_edge = 0.0;
+    v_progress = 0.0;
+    v_speed = 0.0;
+    v_life = 0.0;
+    return;
+  }
+
+  vec2 ndcPos = clipPos.xy / clipPos.w;
+  vec2 ndcOther = clipOther.xy / clipOther.w;
 
   vec2 screenDir = (ndcOther - ndcPos) * u_resolution;
   float len = length(screenDir);
@@ -52,16 +100,18 @@ void main() {
 }
 `;
 
-const FRAGMENT_SHADER = `
+const FRAGMENT_SHADER_300 = `#version 300 es
 precision mediump float;
 
 uniform float u_isDark;
 uniform float u_opacity;
 
-varying float v_edge;
-varying float v_progress;
-varying float v_speed;
-varying float v_life;
+in float v_edge;
+in float v_progress;
+in float v_speed;
+in float v_life;
+
+out vec4 fragColor;
 
 vec3 windColorDark(float s) {
   vec3 c0 = vec3(0.76, 0.88, 0.98); // calm ice-white
@@ -99,25 +149,54 @@ void main() {
   float alpha = edgeFeather * tailFade * v_life * speedBoost * u_opacity;
   if (alpha < 0.012) discard;
 
-  gl_FragColor = vec4(color * alpha, alpha);
+  fragColor = vec4(color * alpha, alpha);
 }
 `;
 
-function compileShader(
-  gl: WebGLRenderingContext,
-  type: number,
-  source: string,
-): WebGLShader {
-  const sh = gl.createShader(type);
-  if (!sh) throw new Error('Unable to create wind shader');
-  gl.shaderSource(sh, source);
-  gl.compileShader(sh);
-  if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
-    const info = gl.getShaderInfoLog(sh);
-    gl.deleteShader(sh);
-    throw new Error(`Wind shader error: ${info}`);
-  }
-  return sh;
+interface WindProgramBundle {
+  program: WebGLProgram;
+  projLocs: ProjectionUniformLocations;
+  aPos: number;
+  aOther: number;
+  aSide: number;
+  aProgress: number;
+  aSpeed: number;
+  aLife: number;
+  uResolution: WebGLUniformLocation | null;
+  uDpr: WebGLUniformLocation | null;
+  uElevationM: WebGLUniformLocation | null;
+  uElevationMerc: WebGLUniformLocation | null;
+  uIsDark: WebGLUniformLocation | null;
+  uOpacity: WebGLUniformLocation | null;
+}
+
+function buildWindProgramBundle(
+  gl: WebGL2RenderingContext,
+  shaderData: maplibregl.CustomRenderMethodInput['shaderData'],
+): WindProgramBundle {
+  const vs = buildProjectionVertexSource(shaderData, WIND_VERTEX_BODY);
+  const program = linkProgramStrict(
+    gl,
+    vs,
+    FRAGMENT_SHADER_300,
+    `WindParticle:${shaderData.variantName}`,
+  );
+  return {
+    program,
+    projLocs: getProjectionUniformLocations(gl, program),
+    aPos: gl.getAttribLocation(program, 'a_pos'),
+    aOther: gl.getAttribLocation(program, 'a_other'),
+    aSide: gl.getAttribLocation(program, 'a_side'),
+    aProgress: gl.getAttribLocation(program, 'a_progress'),
+    aSpeed: gl.getAttribLocation(program, 'a_speed'),
+    aLife: gl.getAttribLocation(program, 'a_life'),
+    uResolution: gl.getUniformLocation(program, 'u_resolution'),
+    uDpr: gl.getUniformLocation(program, 'u_dpr'),
+    uElevationM: gl.getUniformLocation(program, 'u_elevationM'),
+    uElevationMerc: gl.getUniformLocation(program, 'u_elevationMerc'),
+    uIsDark: gl.getUniformLocation(program, 'u_isDark'),
+    uOpacity: gl.getUniformLocation(program, 'u_opacity'),
+  };
 }
 
 function lngLatToMercator(lon: number, lat: number): [number, number] {
@@ -146,20 +225,8 @@ export class WindParticleLayer implements maplibregl.CustomLayerInterface {
   readonly renderingMode = '2d' as const;
 
   private map: maplibregl.Map | null = null;
-  private program: WebGLProgram | null = null;
+  private programs = new Map<string, WindProgramBundle>();
   private vbo: WebGLBuffer | null = null;
-
-  private aPos = -1;
-  private aOther = -1;
-  private aSide = -1;
-  private aProgress = -1;
-  private aSpeed = -1;
-  private aLife = -1;
-  private uMatrix: WebGLUniformLocation | null = null;
-  private uResolution: WebGLUniformLocation | null = null;
-  private uDpr: WebGLUniformLocation | null = null;
-  private uIsDark: WebGLUniformLocation | null = null;
-  private uOpacity: WebGLUniformLocation | null = null;
 
   private enabled = false;
   private theme: ResolvedTheme = 'dark';
@@ -203,34 +270,9 @@ export class WindParticleLayer implements maplibregl.CustomLayerInterface {
     this.map?.triggerRepaint();
   }
 
-  onAdd(map: maplibregl.Map, gl: WebGLRenderingContext): void {
+  onAdd(map: maplibregl.Map, gl: WebGL2RenderingContext): void {
     this.map = map;
-
-    const vs = compileShader(gl, gl.VERTEX_SHADER, VERTEX_SHADER);
-    const fs = compileShader(gl, gl.FRAGMENT_SHADER, FRAGMENT_SHADER);
-    const prog = gl.createProgram();
-    if (!prog) throw new Error('Unable to create WindParticleLayer program');
-    gl.attachShader(prog, vs);
-    gl.attachShader(prog, fs);
-    gl.linkProgram(prog);
-    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
-      throw new Error(`WindParticleLayer link error: ${gl.getProgramInfoLog(prog)}`);
-    }
-    gl.deleteShader(vs);
-    gl.deleteShader(fs);
-
-    this.program = prog;
-    this.aPos = gl.getAttribLocation(prog, 'a_pos');
-    this.aOther = gl.getAttribLocation(prog, 'a_other');
-    this.aSide = gl.getAttribLocation(prog, 'a_side');
-    this.aProgress = gl.getAttribLocation(prog, 'a_progress');
-    this.aSpeed = gl.getAttribLocation(prog, 'a_speed');
-    this.aLife = gl.getAttribLocation(prog, 'a_life');
-    this.uMatrix = gl.getUniformLocation(prog, 'u_matrix');
-    this.uResolution = gl.getUniformLocation(prog, 'u_resolution');
-    this.uDpr = gl.getUniformLocation(prog, 'u_dpr');
-    this.uIsDark = gl.getUniformLocation(prog, 'u_isDark');
-    this.uOpacity = gl.getUniformLocation(prog, 'u_opacity');
+    this.programs.clear();
 
     this.vbo = gl.createBuffer();
     gl.bindBuffer(gl.ARRAY_BUFFER, this.vbo);
@@ -241,26 +283,52 @@ export class WindParticleLayer implements maplibregl.CustomLayerInterface {
     }
   }
 
-  onRemove(_map: maplibregl.Map, gl: WebGLRenderingContext): void {
-    if (this.program) gl.deleteProgram(this.program);
+  onRemove(_map: maplibregl.Map, gl: WebGL2RenderingContext): void {
+    for (const bundle of this.programs.values()) {
+      gl.deleteProgram(bundle.program);
+    }
+    this.programs.clear();
     if (this.vbo) gl.deleteBuffer(this.vbo);
-    this.program = null;
     this.vbo = null;
     this.map = null;
+  }
+
+  private getOrCompileProgram(
+    gl: WebGL2RenderingContext,
+    shaderData: maplibregl.CustomRenderMethodInput['shaderData'],
+  ): WindProgramBundle {
+    const existing = this.programs.get(shaderData.variantName);
+    if (existing) return existing;
+    const bundle = buildWindProgramBundle(gl, shaderData);
+    this.programs.set(shaderData.variantName, bundle);
+    return bundle;
   }
 
   private getSpawnMercatorBounds(): [number, number, number, number] {
     if (!this.map) return [0.15, 0.28, 0.38, 0.45];
     const b = this.map.getBounds();
-    const nw = lngLatToMercator(b.getWest(), Math.min(82, b.getNorth()));
-    const se = lngLatToMercator(b.getEast(), Math.max(-82, b.getSouth()));
-    const spanX = Math.max(0.002, se[0] - nw[0]);
+    const rawWest = b.getWest();
+    const rawEast = b.getEast();
+    const nw = lngLatToMercator(
+      Math.max(-179.9, Math.min(179.9, rawWest)),
+      Math.min(82, b.getNorth()),
+    );
+    const se = lngLatToMercator(
+      Math.max(-179.9, Math.min(179.9, rawEast)),
+      Math.max(-82, b.getSouth()),
+    );
     const spanY = Math.max(0.002, se[1] - nw[1]);
+    const minY = Math.max(0.02, nw[1] - spanY * 0.14);
+    const maxY = Math.min(0.98, se[1] + spanY * 0.14);
+    if (rawEast - rawWest >= 350 || se[0] <= nw[0]) {
+      return [0.002, minY, 0.998, maxY];
+    }
+    const spanX = Math.max(0.002, se[0] - nw[0]);
     return [
       Math.max(0.001, nw[0] - spanX * 0.14),
-      Math.max(0.001, nw[1] - spanY * 0.14),
+      minY,
       Math.min(0.999, se[0] + spanX * 0.14),
-      Math.min(0.999, se[1] + spanY * 0.14),
+      maxY,
     ];
   }
 
@@ -442,10 +510,10 @@ export class WindParticleLayer implements maplibregl.CustomLayerInterface {
   }
 
   render(
-    gl: WebGLRenderingContext,
+    gl: WebGL2RenderingContext,
     args: maplibregl.CustomRenderMethodInput,
   ): void {
-    if (!this.enabled || !this.grid || !this.program || !this.vbo || !this.map) {
+    if (!this.enabled || !this.grid || !this.vbo || !this.map) {
       return;
     }
 
@@ -465,25 +533,44 @@ export class WindParticleLayer implements maplibregl.CustomLayerInterface {
       return;
     }
 
-    const matrix =
-      args.defaultProjectionData?.mainMatrix ?? args.modelViewProjectionMatrix;
-    if (!matrix) return;
+    const proj = args.defaultProjectionData;
+    if (!proj) return;
 
+    const bundle = this.getOrCompileProgram(gl, args.shaderData);
     const canvas = gl.canvas as HTMLCanvasElement;
     const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
 
-    gl.useProgram(this.program);
+    // Lift wind streamlines cleanly above 3D mountains according to selected altitude layer
+    const terrainSpec = this.map.getTerrain();
+    const terrainExag = terrainSpec?.exaggeration ?? 1;
+    let elevationM = 0;
+    if (terrainSpec) {
+      const baseM =
+        this.grid.altitude === '250hPa'
+          ? 10500
+          : this.grid.altitude === '850hPa'
+            ? 4500
+            : 2800;
+      elevationM = baseM * Math.max(1, terrainExag);
+    }
+    const centerLatRad = (this.map.getCenter().lat * Math.PI) / 180;
+    const elevationMerc =
+      elevationM / (EARTH_CIRCUMFERENCE_M * Math.max(0.2, Math.cos(centerLatRad)));
+
+    gl.useProgram(bundle.program);
     gl.disable(gl.DEPTH_TEST);
     gl.disable(gl.STENCIL_TEST);
     gl.colorMask(true, true, true, true);
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
 
-    gl.uniformMatrix4fv(this.uMatrix, false, matrix as Float32List);
-    gl.uniform2f(this.uResolution, canvas.width || 1, canvas.height || 1);
-    gl.uniform1f(this.uDpr, dpr);
-    gl.uniform1f(this.uIsDark, this.theme === 'dark' ? 1.0 : 0.0);
-    gl.uniform1f(this.uOpacity, this.theme === 'dark' ? 0.86 : 0.78);
+    uploadProjectionUniforms(gl, bundle.projLocs, proj);
+    gl.uniform2f(bundle.uResolution, canvas.width || 1, canvas.height || 1);
+    gl.uniform1f(bundle.uDpr, dpr);
+    gl.uniform1f(bundle.uElevationM, elevationM);
+    gl.uniform1f(bundle.uElevationMerc, elevationMerc);
+    gl.uniform1f(bundle.uIsDark, this.theme === 'dark' ? 1.0 : 0.0);
+    gl.uniform1f(bundle.uOpacity, this.theme === 'dark' ? 0.86 : 0.78);
 
     gl.bindBuffer(gl.ARRAY_BUFFER, this.vbo);
     gl.bufferSubData(
@@ -493,27 +580,27 @@ export class WindParticleLayer implements maplibregl.CustomLayerInterface {
     );
 
     const stride = FLOATS_PER_VERTEX * 4;
-    gl.enableVertexAttribArray(this.aPos);
-    gl.vertexAttribPointer(this.aPos, 2, gl.FLOAT, false, stride, 0);
-    gl.enableVertexAttribArray(this.aOther);
-    gl.vertexAttribPointer(this.aOther, 2, gl.FLOAT, false, stride, 8);
-    gl.enableVertexAttribArray(this.aSide);
-    gl.vertexAttribPointer(this.aSide, 1, gl.FLOAT, false, stride, 16);
-    gl.enableVertexAttribArray(this.aProgress);
-    gl.vertexAttribPointer(this.aProgress, 1, gl.FLOAT, false, stride, 20);
-    gl.enableVertexAttribArray(this.aSpeed);
-    gl.vertexAttribPointer(this.aSpeed, 1, gl.FLOAT, false, stride, 24);
-    gl.enableVertexAttribArray(this.aLife);
-    gl.vertexAttribPointer(this.aLife, 1, gl.FLOAT, false, stride, 28);
+    gl.enableVertexAttribArray(bundle.aPos);
+    gl.vertexAttribPointer(bundle.aPos, 2, gl.FLOAT, false, stride, 0);
+    gl.enableVertexAttribArray(bundle.aOther);
+    gl.vertexAttribPointer(bundle.aOther, 2, gl.FLOAT, false, stride, 8);
+    gl.enableVertexAttribArray(bundle.aSide);
+    gl.vertexAttribPointer(bundle.aSide, 1, gl.FLOAT, false, stride, 16);
+    gl.enableVertexAttribArray(bundle.aProgress);
+    gl.vertexAttribPointer(bundle.aProgress, 1, gl.FLOAT, false, stride, 20);
+    gl.enableVertexAttribArray(bundle.aSpeed);
+    gl.vertexAttribPointer(bundle.aSpeed, 1, gl.FLOAT, false, stride, 24);
+    gl.enableVertexAttribArray(bundle.aLife);
+    gl.vertexAttribPointer(bundle.aLife, 1, gl.FLOAT, false, stride, 28);
 
     gl.drawArrays(gl.TRIANGLES, 0, vertCount);
 
     // Disable extra vertex attrib slots cleanly so MapLibre internal passes stay unaffected
-    gl.disableVertexAttribArray(this.aOther);
-    gl.disableVertexAttribArray(this.aSide);
-    gl.disableVertexAttribArray(this.aProgress);
-    gl.disableVertexAttribArray(this.aSpeed);
-    gl.disableVertexAttribArray(this.aLife);
+    gl.disableVertexAttribArray(bundle.aOther);
+    gl.disableVertexAttribArray(bundle.aSide);
+    gl.disableVertexAttribArray(bundle.aProgress);
+    gl.disableVertexAttribArray(bundle.aSpeed);
+    gl.disableVertexAttribArray(bundle.aLife);
 
     // Continuous 60 FPS animation while tab is visible
     if (!document.hidden) {

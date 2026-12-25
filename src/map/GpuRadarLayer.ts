@@ -16,6 +16,14 @@ import {
   getNeighborTileFields,
   requestFlowRgbaAsync,
 } from '../providers/tileHarmonizer';
+import {
+  buildProjectionVertexSource,
+  buildUnitGridMesh,
+  getProjectionUniformLocations,
+  linkProgramStrict,
+  uploadProjectionUniforms,
+  type ProjectionUniformLocations,
+} from './projectionUniforms';
 import type {
   CompositeMode,
   PaletteId,
@@ -23,23 +31,40 @@ import type {
   TimelineFrame,
 } from '../types/radar';
 
-const VERTEX_SHADER = `
-attribute vec2 a_mercator;
-attribute vec2 a_uv;
+const TILE_GRID_DIVS = 8; // 8x8 subdivided grid per tile curves smoothly around 3D Globe
 
-uniform mat4 u_matrix;
-varying vec2 v_uv;
+const PROJECTION_VERTEX_BODY = `
+in vec2 a_uv;
+uniform vec4 u_tileRect; // (mx0, my0, spanX, spanY)
+out vec2 v_uv;
 
 void main() {
   v_uv = a_uv;
-  gl_Position = u_matrix * vec4(a_mercator, 0.0, 1.0);
+  vec2 merc = u_tileRect.xy + a_uv * u_tileRect.zw;
+  gl_Position = projectTile(merc);
 }
 `;
 
-const FRAGMENT_SHADER = `
+const TERRAIN_TILE_VERTEX_SOURCE = `#version 300 es
+precision highp float;
+in vec2 a_uv;
+uniform vec4 u_tileRect;    // radar tile (mx0, my0, spanX, spanY) in Mercator [0..1]
+uniform vec4 u_terrainRect; // terrain tile (tMx0, tMy0, tSpanX, tSpanY) in Mercator [0..1]
+out vec2 v_uv;
+
+void main() {
+  v_uv = a_uv;
+  vec2 merc = u_tileRect.xy + a_uv * u_tileRect.zw;
+  vec2 rel = (merc - u_terrainRect.xy) / u_terrainRect.zw;
+  gl_Position = vec4(rel.x * 2.0 - 1.0, 1.0 - rel.y * 2.0, 0.0, 1.0);
+}
+`;
+
+const FRAGMENT_SHADER_300 = `#version 300 es
 precision mediump float;
 
-varying vec2 v_uv;
+in vec2 v_uv;
+out vec4 fragColor;
 
 uniform sampler2D u_texA;
 uniform sampler2D u_texB;
@@ -64,21 +89,21 @@ vec2 tileUvToPadded(vec2 uv) {
 // Dividing G/B/A by intensity eliminates rain-color fringe along clear-sky snow/mix/ice borders!
 vec4 sampleAdvected(vec2 uv) {
   if (u_blendT <= 0.001) {
-    return texture2D(u_texA, tileUvToPadded(uv));
+    return texture(u_texA, tileUvToPadded(uv));
   }
   if (u_blendT >= 0.999) {
-    return texture2D(u_texB, tileUvToPadded(uv));
+    return texture(u_texB, tileUvToPadded(uv));
   }
   vec2 flow = vec2(0.0);
   if (u_hasFlow > 0.5) {
     // Align tile uv [0..1] cleanly onto 9x9 world-aligned corner vertices (0.5/9 .. 8.5/9)
     vec2 flowUv = (uv * 8.0 + 0.5) / 9.0;
-    flow = (texture2D(u_flowTex, flowUv).rg - 0.50196) * 2.0 * u_maxFlowUv;
+    flow = (texture(u_flowTex, flowUv).rg - 0.50196) * 2.0 * u_maxFlowUv;
   }
   vec2 uvA = clamp(tileUvToPadded(uv - flow * u_blendT), 0.0, 1.0);
   vec2 uvB = clamp(tileUvToPadded(uv + flow * (1.0 - u_blendT)), 0.0, 1.0);
-  vec4 sA = texture2D(u_texA, uvA);
-  vec4 sB = texture2D(u_texB, uvB);
+  vec4 sA = texture(u_texA, uvA);
+  vec4 sB = texture(u_texB, uvB);
   return mix(sA, sB, u_blendT);
 }
 
@@ -103,7 +128,7 @@ void main() {
     acc += max(0.0, sampleAdvected(clamp(v_uv + vec2(-r2, -r2), 0.0, 1.0)).r - 0.62) * 0.65;
     bloomGlow = clamp(acc * 0.55, 0.0, 0.52);
     if (bloomGlow > 0.004) {
-      bloomTint = texture2D(u_precipLut, vec2(0.84, 0.125)).rgb;
+      bloomTint = texture(u_precipLut, vec2(0.84, 0.125)).rgb;
     }
   }
 
@@ -119,10 +144,10 @@ void main() {
   float wSum  = max(0.001, rainW + snowW + mixW + iceW);
 
   float u = clamp(intensity, 0.0, 1.0);
-  vec4 rainCol = texture2D(u_precipLut, vec2(u, 0.125));
-  vec4 snowCol = texture2D(u_precipLut, vec2(u, 0.375));
-  vec4 mixCol  = texture2D(u_precipLut, vec2(u, 0.625));
-  vec4 iceCol  = texture2D(u_precipLut, vec2(u, 0.875));
+  vec4 rainCol = texture(u_precipLut, vec2(u, 0.125));
+  vec4 snowCol = texture(u_precipLut, vec2(u, 0.375));
+  vec4 mixCol  = texture(u_precipLut, vec2(u, 0.625));
+  vec4 iceCol  = texture(u_precipLut, vec2(u, 0.875));
   vec4 color = (rainCol * rainW + snowCol * snowW + mixCol * mixW + iceCol * iceW) / wSum;
 
   // Real-time GPU dBZ core isolation filter (smoothly peels away light stratiform rain!)
@@ -140,25 +165,55 @@ void main() {
   }
 
   vec3 premul = color.rgb * baseAlpha + bloomTint * glowAlpha * (1.0 - baseAlpha * 0.5);
-  gl_FragColor = vec4(premul, finalAlpha);
+  fragColor = vec4(premul, finalAlpha);
 }
 `;
 
-function compileShader(
-  gl: WebGLRenderingContext,
-  type: number,
-  source: string,
-): WebGLShader {
-  const sh = gl.createShader(type);
-  if (!sh) throw new Error('Unable to create GPU radar shader');
-  gl.shaderSource(sh, source);
-  gl.compileShader(sh);
-  if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
-    const log = gl.getShaderInfoLog(sh);
-    gl.deleteShader(sh);
-    throw new Error(`GPU radar shader error: ${log}`);
-  }
-  return sh;
+interface GpuProgramBundle {
+  program: WebGLProgram;
+  aUv: number;
+  projLocs: ProjectionUniformLocations;
+  uTileRect: WebGLUniformLocation | null;
+  uTerrainRect: WebGLUniformLocation | null;
+  uTexA: WebGLUniformLocation | null;
+  uTexB: WebGLUniformLocation | null;
+  uFlowTex: WebGLUniformLocation | null;
+  uPrecipLut: WebGLUniformLocation | null;
+  uBlendT: WebGLUniformLocation | null;
+  uHasFlow: WebGLUniformLocation | null;
+  uMaxFlowUv: WebGLUniformLocation | null;
+  uOpacity: WebGLUniformLocation | null;
+  uMinDbzNorm: WebGLUniformLocation | null;
+  uBloom: WebGLUniformLocation | null;
+  uTexelSize: WebGLUniformLocation | null;
+  uPadFrac: WebGLUniformLocation | null;
+}
+
+function buildProgramBundle(
+  gl: WebGL2RenderingContext,
+  vertexSource: string,
+  label: string,
+): GpuProgramBundle {
+  const program = linkProgramStrict(gl, vertexSource, FRAGMENT_SHADER_300, label);
+  return {
+    program,
+    aUv: gl.getAttribLocation(program, 'a_uv'),
+    projLocs: getProjectionUniformLocations(gl, program),
+    uTileRect: gl.getUniformLocation(program, 'u_tileRect'),
+    uTerrainRect: gl.getUniformLocation(program, 'u_terrainRect'),
+    uTexA: gl.getUniformLocation(program, 'u_texA'),
+    uTexB: gl.getUniformLocation(program, 'u_texB'),
+    uFlowTex: gl.getUniformLocation(program, 'u_flowTex'),
+    uPrecipLut: gl.getUniformLocation(program, 'u_precipLut'),
+    uBlendT: gl.getUniformLocation(program, 'u_blendT'),
+    uHasFlow: gl.getUniformLocation(program, 'u_hasFlow'),
+    uMaxFlowUv: gl.getUniformLocation(program, 'u_maxFlowUv'),
+    uOpacity: gl.getUniformLocation(program, 'u_opacity'),
+    uMinDbzNorm: gl.getUniformLocation(program, 'u_minDbzNorm'),
+    uBloom: gl.getUniformLocation(program, 'u_bloom'),
+    uTexelSize: gl.getUniformLocation(program, 'u_texelSize'),
+    uPadFrac: gl.getUniformLocation(program, 'u_padFrac'),
+  };
 }
 
 interface GpuTexEntry {
@@ -214,34 +269,21 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
   readonly id = 'baric-gpu-composite';
   readonly type = 'custom' as const;
   readonly renderingMode = '2d' as const;
+  terrainTileRevision = 0;
 
   private map: maplibregl.Map | null = null;
-  private gl: WebGLRenderingContext | null = null;
-  private program: WebGLProgram | null = null;
-  private quadBuf: WebGLBuffer | null = null;
+  private gl: WebGL2RenderingContext | null = null;
+  private programs = new Map<string, GpuProgramBundle>();
+  private terrainProgram: GpuProgramBundle | null = null;
+  private unitGridBuf: WebGLBuffer | null = null;
+  private unitGridVertCount = 0;
+  private terrainQuadBuf: WebGLBuffer | null = null;
   private precipLutTex: WebGLTexture | null = null;
   private neutralFlowTex: WebGLTexture | null = null;
-
-  private aMercator = -1;
-  private aUv = -1;
-  private uMatrix: WebGLUniformLocation | null = null;
-  private uTexA: WebGLUniformLocation | null = null;
-  private uTexB: WebGLUniformLocation | null = null;
-  private uFlowTex: WebGLUniformLocation | null = null;
-  private uPrecipLut: WebGLUniformLocation | null = null;
-  private uBlendT: WebGLUniformLocation | null = null;
-  private uHasFlow: WebGLUniformLocation | null = null;
-  private uMaxFlowUv: WebGLUniformLocation | null = null;
-  private uOpacity: WebGLUniformLocation | null = null;
-  private uMinDbzNorm: WebGLUniformLocation | null = null;
-  private uBloom: WebGLUniformLocation | null = null;
-  private uTexelSize: WebGLUniformLocation | null = null;
-  private uPadFrac: WebGLUniformLocation | null = null;
 
   private fieldTextures = new Map<string, GpuTexEntry>();
   private flowTextures = new Map<string, GpuTexEntry>();
   private useCounter = 0;
-  private quadVerts = new Float32Array(24);
   private packScratch = new Uint8Array(560 * 560 * 4);
   private interacting = false;
   private lastGoodZoom: number | null = null;
@@ -284,12 +326,14 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
         this.gl.texParameteri(this.gl.TEXTURE_2D, this.gl.TEXTURE_MAG_FILTER, filter);
       }
     }
+    this.terrainTileRevision++;
     this.map?.triggerRepaint();
   }
 
   /** Fast playhead update driven strictly by the single 60 FPS clock (or paused scrubber seek) */
   setPlayhead(playhead: number): void {
     this.playhead = playhead;
+    this.terrainTileRevision++;
     this.map?.triggerRepaint();
   }
 
@@ -307,6 +351,7 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
   setInteracting(active: boolean): void {
     this.interacting = active;
     if (!active) {
+      this.terrainTileRevision++;
       this.map?.triggerRepaint();
     }
   }
@@ -362,7 +407,7 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
   ): boolean {
     if (frameIdx < 0 || frameIdx >= this.config.frames.length) return false;
     const grid = this.getViewportTileGrid(z);
-    if (grid.total === 0 || grid.total > 48) return false;
+    if (grid.total === 0 || grid.total > 72) return false;
 
     const frame = this.config.frames[frameIdx];
     const mode = this.config.compositeMode;
@@ -444,41 +489,25 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
     return false;
   }
 
-  onAdd(map: maplibregl.Map, gl: WebGLRenderingContext): void {
+  onAdd(map: maplibregl.Map, gl: WebGL2RenderingContext): void {
     this.map = map;
     this.gl = gl;
+    this.programs.clear();
+    this.terrainProgram = null;
 
-    const vs = compileShader(gl, gl.VERTEX_SHADER, VERTEX_SHADER);
-    const fs = compileShader(gl, gl.FRAGMENT_SHADER, FRAGMENT_SHADER);
-    const prog = gl.createProgram();
-    if (!prog) throw new Error('Unable to create GpuRadarLayer program');
-    gl.attachShader(prog, vs);
-    gl.attachShader(prog, fs);
-    gl.linkProgram(prog);
-    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
-      throw new Error(`GpuRadarLayer link error: ${gl.getProgramInfoLog(prog)}`);
-    }
-    gl.deleteShader(vs);
-    gl.deleteShader(fs);
+    // Static subdivided 8x8 mesh curves seamlessly around MapLibre's 3D Globe
+    const gridMesh = buildUnitGridMesh(TILE_GRID_DIVS, TILE_GRID_DIVS);
+    this.unitGridVertCount = gridMesh.length / 2;
+    this.unitGridBuf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.unitGridBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, gridMesh, gl.STATIC_DRAW);
 
-    this.program = prog;
-    this.aMercator = gl.getAttribLocation(prog, 'a_mercator');
-    this.aUv = gl.getAttribLocation(prog, 'a_uv');
-    this.uMatrix = gl.getUniformLocation(prog, 'u_matrix');
-    this.uTexA = gl.getUniformLocation(prog, 'u_texA');
-    this.uTexB = gl.getUniformLocation(prog, 'u_texB');
-    this.uFlowTex = gl.getUniformLocation(prog, 'u_flowTex');
-    this.uPrecipLut = gl.getUniformLocation(prog, 'u_precipLut');
-    this.uBlendT = gl.getUniformLocation(prog, 'u_blendT');
-    this.uHasFlow = gl.getUniformLocation(prog, 'u_hasFlow');
-    this.uMaxFlowUv = gl.getUniformLocation(prog, 'u_maxFlowUv');
-    this.uOpacity = gl.getUniformLocation(prog, 'u_opacity');
-    this.uMinDbzNorm = gl.getUniformLocation(prog, 'u_minDbzNorm');
-    this.uBloom = gl.getUniformLocation(prog, 'u_bloom');
-    this.uTexelSize = gl.getUniformLocation(prog, 'u_texelSize');
-    this.uPadFrac = gl.getUniformLocation(prog, 'u_padFrac');
+    // Lightweight 2-triangle quad for terrain-tile FBO draping
+    const quadMesh = buildUnitGridMesh(1, 1);
+    this.terrainQuadBuf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.terrainQuadBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, quadMesh, gl.STATIC_DRAW);
 
-    this.quadBuf = gl.createBuffer();
     this.precipLutTex = gl.createTexture();
     this.neutralFlowTex = gl.createTexture();
 
@@ -504,18 +533,45 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
     this.uploadedPalette = null;
   }
 
-  onRemove(_map: maplibregl.Map, gl: WebGLRenderingContext): void {
-    if (this.program) gl.deleteProgram(this.program);
-    if (this.quadBuf) gl.deleteBuffer(this.quadBuf);
+  onRemove(_map: maplibregl.Map, gl: WebGL2RenderingContext): void {
+    for (const bundle of this.programs.values()) gl.deleteProgram(bundle.program);
+    this.programs.clear();
+    if (this.terrainProgram) gl.deleteProgram(this.terrainProgram.program);
+    this.terrainProgram = null;
+    if (this.unitGridBuf) gl.deleteBuffer(this.unitGridBuf);
+    if (this.terrainQuadBuf) gl.deleteBuffer(this.terrainQuadBuf);
     if (this.precipLutTex) gl.deleteTexture(this.precipLutTex);
     if (this.neutralFlowTex) gl.deleteTexture(this.neutralFlowTex);
     for (const e of this.fieldTextures.values()) gl.deleteTexture(e.tex);
     for (const e of this.flowTextures.values()) gl.deleteTexture(e.tex);
     this.fieldTextures.clear();
     this.flowTextures.clear();
-    this.program = null;
+    this.unitGridBuf = null;
+    this.terrainQuadBuf = null;
     this.gl = null;
     this.map = null;
+  }
+
+  private getOrCompileProjectionProgram(
+    gl: WebGL2RenderingContext,
+    shaderData: maplibregl.CustomRenderMethodInput['shaderData'],
+  ): GpuProgramBundle {
+    const existing = this.programs.get(shaderData.variantName);
+    if (existing) return existing;
+    const vs = buildProjectionVertexSource(shaderData, PROJECTION_VERTEX_BODY);
+    const bundle = buildProgramBundle(gl, vs, `GpuRadar:${shaderData.variantName}`);
+    this.programs.set(shaderData.variantName, bundle);
+    return bundle;
+  }
+
+  private getOrCompileTerrainProgram(gl: WebGL2RenderingContext): GpuProgramBundle {
+    if (this.terrainProgram) return this.terrainProgram;
+    this.terrainProgram = buildProgramBundle(
+      gl,
+      TERRAIN_TILE_VERTEX_SOURCE,
+      'GpuRadar:terrain-tile',
+    );
+    return this.terrainProgram;
   }
 
   private uploadLuts(gl: WebGLRenderingContext, palette: PaletteId): void {
@@ -696,6 +752,7 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
     if (!cached) {
       if (!this.interacting) {
         requestFlowRgbaAsync(flowKey, ringA, ringB, resPx, () => {
+          this.terrainTileRevision++;
           this.map?.triggerRepaint();
         });
       }
@@ -797,70 +854,23 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
     return null;
   }
 
-  render(
-    gl: WebGLRenderingContext,
-    args: maplibregl.CustomRenderMethodInput,
+  private drawRadarTileRange(
+    gl: WebGL2RenderingContext,
+    bundle: GpuProgramBundle,
+    vertCount: number,
+    z: number,
+    xMin: number,
+    xMax: number,
+    yMin: number,
+    yMax: number,
+    idxA: number,
+    idxB: number,
+    rawFrac: number,
+    isMorphing: boolean,
   ): void {
     const cfg = this.config;
-    if (
-      !cfg.enabled ||
-      cfg.compositeMode === 'us-ptype' ||
-      cfg.frames.length === 0 ||
-      !this.program ||
-      !this.quadBuf ||
-      !this.map
-    ) {
-      return;
-    }
-
-    const grid = this.pickCoveringZoom();
-    if (!grid) return;
-
-    const matrix =
-      args.defaultProjectionData?.mainMatrix ?? args.modelViewProjectionMatrix;
-    if (!matrix) return;
-
-    this.uploadLuts(gl, cfg.palette);
-
-    const { z, xMin, xMax, yMin, yMax } = grid;
-    const maxIdx = cfg.frames.length - 1;
-    const clampedPlayhead = Math.max(0, Math.min(maxIdx, this.playhead));
-    const idxA = Math.floor(clampedPlayhead);
-    const idxB = Math.min(maxIdx, idxA + 1);
-    const rawFrac = clampedPlayhead - idxA;
     const frameA = cfg.frames[idxA];
     const frameB = cfg.frames[idxB];
-
-    // STRICT atomic morphing: ONLY morph `frameA -> frameB` when 100% of visible tiles at zoom `z`
-    // exist for BOTH `frameA` AND `frameB` (never morph half the map while freezing the other half!).
-    const isMorphing =
-      cfg.isPlaying &&
-      idxA !== idxB &&
-      rawFrac > 0.002 &&
-      this.isFrameFullyCachedAtZoom(idxB, z, false);
-
-    gl.useProgram(this.program);
-    gl.disable(gl.DEPTH_TEST);
-    gl.disable(gl.STENCIL_TEST);
-    gl.colorMask(true, true, true, true);
-    gl.enable(gl.BLEND);
-    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-
-    gl.uniformMatrix4fv(this.uMatrix, false, matrix as Float32List);
-    gl.uniform1f(this.uMaxFlowUv, MAX_FLOW_UV);
-    gl.uniform1f(this.uOpacity, cfg.opacity);
-    gl.uniform1f(this.uMinDbzNorm, Math.max(0, Math.min(0.85, cfg.minDbz / 75)));
-    gl.uniform1f(this.uBloom, cfg.stormBloom && cfg.theme === 'dark' ? 1.0 : 0.0);
-
-    gl.activeTexture(gl.TEXTURE3);
-    gl.activeTexture(gl.TEXTURE3);
-    gl.bindTexture(gl.TEXTURE_2D, this.precipLutTex);
-    gl.uniform1i(this.uPrecipLut, 3);
-
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.quadBuf);
-    gl.enableVertexAttribArray(this.aMercator);
-    gl.enableVertexAttribArray(this.aUv);
-
     const n = 2 ** z;
     const mode = cfg.compositeMode;
     const winter = cfg.winterPrecip;
@@ -1030,46 +1040,112 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
           }
         }
 
-        const mx0 = x / n;
-        const mx1 = (x + 1) / n;
-        const my0 = y / n;
-        const my1 = (y + 1) / n;
-
-        const q = this.quadVerts;
-        q[0] = mx0; q[1] = my0; q[2] = 0; q[3] = 0;
-        q[4] = mx1; q[5] = my0; q[6] = 1; q[7] = 0;
-        q[8] = mx0; q[9] = my1; q[10] = 0; q[11] = 1;
-        q[12] = mx0; q[13] = my1; q[14] = 0; q[15] = 1;
-        q[16] = mx1; q[17] = my0; q[18] = 1; q[19] = 0;
-        q[20] = mx1; q[21] = my1; q[22] = 1; q[23] = 1;
-        gl.bufferData(gl.ARRAY_BUFFER, q, gl.STREAM_DRAW);
-        gl.vertexAttribPointer(this.aMercator, 2, gl.FLOAT, false, 16, 0);
-        gl.vertexAttribPointer(this.aUv, 2, gl.FLOAT, false, 16, 8);
-
-        gl.uniform1f(this.uBlendT, blendT);
-        gl.uniform1f(this.uHasFlow, hasFlow);
-        gl.uniform1f(this.uTexelSize, 1 / Math.max(128, texEntryA.resPx + 2 * texEntryA.padPx));
-        gl.uniform1f(this.uPadFrac, texEntryA.padPx / (texEntryA.resPx + 2 * texEntryA.padPx));
+        const span = 1 / n;
+        gl.uniform4f(bundle.uTileRect, x * span, y * span, span, span);
+        gl.uniform1f(bundle.uBlendT, blendT);
+        gl.uniform1f(bundle.uHasFlow, hasFlow);
+        gl.uniform1f(
+          bundle.uTexelSize,
+          1 / Math.max(128, texEntryA.resPx + 2 * texEntryA.padPx),
+        );
+        gl.uniform1f(
+          bundle.uPadFrac,
+          texEntryA.padPx / (texEntryA.resPx + 2 * texEntryA.padPx),
+        );
 
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, texEntryA.tex);
-        gl.uniform1i(this.uTexA, 0);
+        gl.uniform1i(bundle.uTexA, 0);
 
         gl.activeTexture(gl.TEXTURE1);
         gl.bindTexture(gl.TEXTURE_2D, texB);
-        gl.uniform1i(this.uTexB, 1);
+        gl.uniform1i(bundle.uTexB, 1);
 
         gl.activeTexture(gl.TEXTURE2);
         gl.bindTexture(gl.TEXTURE_2D, flowTex);
-        gl.uniform1i(this.uFlowTex, 2);
+        gl.uniform1i(bundle.uFlowTex, 2);
 
         gl.activeTexture(gl.TEXTURE3);
         gl.bindTexture(gl.TEXTURE_2D, this.precipLutTex);
-        gl.uniform1i(this.uPrecipLut, 3);
+        gl.uniform1i(bundle.uPrecipLut, 3);
 
-        gl.drawArrays(gl.TRIANGLES, 0, 6);
+        gl.drawArrays(gl.TRIANGLES, 0, vertCount);
       }
     }
+  }
+
+  render(
+    gl: WebGL2RenderingContext,
+    args: maplibregl.CustomRenderMethodInput,
+  ): void {
+    const cfg = this.config;
+    if (
+      !cfg.enabled ||
+      cfg.compositeMode === 'us-ptype' ||
+      cfg.frames.length === 0 ||
+      !this.unitGridBuf ||
+      !this.map
+    ) {
+      return;
+    }
+
+    const grid = this.pickCoveringZoom();
+    if (!grid) return;
+
+    const proj = args.defaultProjectionData;
+    if (!proj) return;
+
+    const bundle = this.getOrCompileProjectionProgram(gl, args.shaderData);
+    this.uploadLuts(gl, cfg.palette);
+
+    const { z, xMin, xMax, yMin, yMax } = grid;
+    const maxIdx = cfg.frames.length - 1;
+    const clampedPlayhead = Math.max(0, Math.min(maxIdx, this.playhead));
+    const idxA = Math.floor(clampedPlayhead);
+    const idxB = Math.min(maxIdx, idxA + 1);
+    const rawFrac = clampedPlayhead - idxA;
+
+    const isMorphing =
+      cfg.isPlaying &&
+      idxA !== idxB &&
+      rawFrac > 0.002 &&
+      this.isFrameFullyCachedAtZoom(idxB, z, false);
+
+    gl.useProgram(bundle.program);
+    gl.disable(gl.DEPTH_TEST);
+    gl.disable(gl.STENCIL_TEST);
+    gl.colorMask(true, true, true, true);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+
+    uploadProjectionUniforms(gl, bundle.projLocs, proj);
+    gl.uniform1f(bundle.uMaxFlowUv, MAX_FLOW_UV);
+    gl.uniform1f(bundle.uOpacity, cfg.opacity);
+    gl.uniform1f(bundle.uMinDbzNorm, Math.max(0, Math.min(0.85, cfg.minDbz / 75)));
+    gl.uniform1f(bundle.uBloom, cfg.stormBloom && cfg.theme === 'dark' ? 1.0 : 0.0);
+
+    gl.activeTexture(gl.TEXTURE3);
+    gl.bindTexture(gl.TEXTURE_2D, this.precipLutTex);
+    gl.uniform1i(bundle.uPrecipLut, 3);
+
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.unitGridBuf);
+    gl.enableVertexAttribArray(bundle.aUv);
+    gl.vertexAttribPointer(bundle.aUv, 2, gl.FLOAT, false, 0, 0);
+
+    this.drawRadarTileRange(
+      gl,
+      bundle,
+      this.unitGridVertCount,
+      z,
+      xMin,
+      xMax,
+      yMin,
+      yMax,
+      idxA,
+      idxB,
+      rawFrac,
+      isMorphing,
+    );
 
     // Lookahead optical-flow pre-warming so Loop #1 has motion vectors ready before the playhead
     // enters each frame transition (eliminates mid-transition crossfade -> advection pops).
@@ -1086,7 +1162,103 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
     }
 
     gl.activeTexture(gl.TEXTURE0);
-    gl.disableVertexAttribArray(this.aUv);
+    gl.disableVertexAttribArray(bundle.aUv);
+  }
+
+  /**
+   * Drapes the 60 FPS GPU Liquid Flow radar layer directly onto MapLibre v6 3D terrain tiles
+   * underneath borders, highways, and city labels with zero z-fighting or mountain parallax drift.
+   */
+  renderToTerrainTile(
+    gl: WebGL2RenderingContext,
+    options: maplibregl.CustomTerrainRenderInput,
+  ): void {
+    const cfg = this.config;
+    if (
+      !cfg.enabled ||
+      cfg.compositeMode === 'us-ptype' ||
+      cfg.frames.length === 0 ||
+      !this.terrainQuadBuf ||
+      !this.map
+    ) {
+      return;
+    }
+
+    const grid = this.pickCoveringZoom();
+    if (!grid) return;
+
+    const { z: tz, x: tx, y: ty } = options.tileID.canonical;
+    const tn = 2 ** tz;
+    const tSpan = 1 / tn;
+    const tMx0 = tx * tSpan;
+    const tMy0 = ty * tSpan;
+    const tMx1 = tMx0 + tSpan;
+    const tMy1 = tMy0 + tSpan;
+
+    const rz = grid.z;
+    const rn = 2 ** rz;
+    const rxMin = Math.max(0, Math.floor((tMx0 + 1e-9) * rn));
+    const rxMax = Math.min(rn - 1, Math.floor((tMx1 - 1e-9) * rn));
+    const ryMin = Math.max(0, Math.floor((tMy0 + 1e-9) * rn));
+    const ryMax = Math.min(rn - 1, Math.floor((tMy1 - 1e-9) * rn));
+    if (rxMax < rxMin || ryMax < ryMin) return;
+
+    const bundle = this.getOrCompileTerrainProgram(gl);
+    this.uploadLuts(gl, cfg.palette);
+
+    const maxIdx = cfg.frames.length - 1;
+    const clampedPlayhead = Math.max(0, Math.min(maxIdx, this.playhead));
+    const idxA = Math.floor(clampedPlayhead);
+    const idxB = Math.min(maxIdx, idxA + 1);
+    const rawFrac = clampedPlayhead - idxA;
+
+    const isMorphing =
+      cfg.isPlaying &&
+      idxA !== idxB &&
+      rawFrac > 0.002 &&
+      this.isFrameFullyCachedAtZoom(idxB, rz, false);
+
+    gl.useProgram(bundle.program);
+    gl.uniform4f(bundle.uTerrainRect, tMx0, tMy0, tSpan, tSpan);
+    gl.uniform1f(bundle.uMaxFlowUv, MAX_FLOW_UV);
+    gl.uniform1f(bundle.uOpacity, cfg.opacity);
+    gl.uniform1f(bundle.uMinDbzNorm, Math.max(0, Math.min(0.85, cfg.minDbz / 75)));
+    gl.uniform1f(bundle.uBloom, cfg.stormBloom && cfg.theme === 'dark' ? 1.0 : 0.0);
+
+    gl.activeTexture(gl.TEXTURE3);
+    gl.bindTexture(gl.TEXTURE_2D, this.precipLutTex);
+    gl.uniform1i(bundle.uPrecipLut, 3);
+
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.terrainQuadBuf);
+    gl.enableVertexAttribArray(bundle.aUv);
+    gl.vertexAttribPointer(bundle.aUv, 2, gl.FLOAT, false, 0, 0);
+
+    this.drawRadarTileRange(
+      gl,
+      bundle,
+      6,
+      rz,
+      rxMin,
+      rxMax,
+      ryMin,
+      ryMax,
+      idxA,
+      idxB,
+      rawFrac,
+      isMorphing,
+    );
+
+    if (cfg.isPlaying && !this.interacting) {
+      if (idxA !== idxB) {
+        this.prewarmFlowForPair(rz, rxMin, rxMax, ryMin, ryMax, idxA, idxB);
+      }
+      if (idxB < maxIdx) {
+        this.prewarmFlowForPair(rz, rxMin, rxMax, ryMin, ryMax, idxB, idxB + 1);
+      }
+    }
+
+    gl.activeTexture(gl.TEXTURE0);
+    gl.disableVertexAttribArray(bundle.aUv);
   }
 
   /** Pre-dispatches async optical-flow worker jobs for an upcoming frame pair when both frames are cached. */
@@ -1169,6 +1341,7 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
         if (!ringTo.some(Boolean)) continue;
 
         requestFlowRgbaAsync(fKey, ringFrom, ringTo, resFrom, () => {
+          this.terrainTileRevision++;
           this.map?.triggerRepaint();
         });
       }
