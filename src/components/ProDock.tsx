@@ -6,9 +6,11 @@ import {
   Flame,
   Layers,
   Loader2,
+  PanelLeftClose,
   Radio,
   Radar,
   Ruler,
+  SlidersHorizontal,
   Sparkles,
   Target,
   Wind,
@@ -31,6 +33,9 @@ import type {
 } from '../types/radar';
 
 interface ProDockProps {
+  isOpen: boolean;
+  onToggleOpen: () => void;
+  onExitPro: () => void;
   compositeMode: CompositeMode;
   onChangeCompositeMode: (m: CompositeMode) => void;
   palette: PaletteId;
@@ -82,9 +87,13 @@ const COMPOSITE_OPTIONS: Array<{ id: CompositeMode; label: string; sub: string }
 const QUICK_DOMES = ['KLOT', 'KTLX', 'KOKX', 'KBOX', 'KHGX', 'TORD'];
 
 const ALL_MOMENTS: SingleSiteProduct[] = ['REF', 'VEL', 'RHO', 'ZDR', 'SW', 'PHI'];
+const COMPACT_MOMENTS: SingleSiteProduct[] = ['REF', 'VEL', 'RHO'];
 
 export function ProDock(props: ProDockProps) {
   const {
+    isOpen,
+    onToggleOpen,
+    onExitPro,
     compositeMode,
     onChangeCompositeMode,
     palette,
@@ -141,8 +150,153 @@ export function ProDock(props: ProDockProps) {
     }
   }
 
+  if (!isOpen) {
+    return (
+      <div
+        className={`pro-collapsed-bar glass-pill ${measureMode ? 'has-measure-bar' : ''}`}
+        role="region"
+        aria-label="Pro radar quick controls"
+      >
+        {selectedStation ? (
+          <>
+            <button
+              type="button"
+              className="pro-pill-station"
+              onClick={onToggleOpen}
+              title="Open Pro controls panel (tilts, scans, overlays)"
+              aria-label={`Open Pro controls for ${selectedStation.id}`}
+            >
+              {level2Status ? (
+                <Loader2 size={13} className="spin accent" aria-hidden="true" />
+              ) : (
+                <Radio size={13} className="accent" aria-hidden="true" />
+              )}
+              <strong>{selectedStation.id}</strong>
+              {selectedStation.stationType === 'WSR-88D' && !level2Status && (
+                <span className="pro-pill-tilt">{selectedElevationDeg.toFixed(1)}°</span>
+              )}
+            </button>
+
+            <span className="pro-pill-divider" aria-hidden="true" />
+
+            {selectedStation.stationType === 'WSR-88D' ? (
+              <div className="pro-pill-moments" role="group" aria-label="Quick radar moment">
+                {COMPACT_MOMENTS.map((m) => {
+                  const spec = getMomentColorSpec(m, palette);
+                  const available = !level2Volume || volumeMoments.has(m);
+                  return (
+                    <button
+                      key={m}
+                      type="button"
+                      disabled={!available}
+                      className={`pro-pill-moment ${selectedMoment === m ? 'is-active' : ''}`}
+                      onClick={() => onSelectMoment(m)}
+                      aria-pressed={selectedMoment === m}
+                      title={spec.description}
+                    >
+                      {spec.shortLabel}
+                    </button>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="pro-pill-moments" role="group" aria-label="Quick TDWR product">
+                <button
+                  type="button"
+                  className={`pro-pill-moment ${tdwrProduct === 'bref1' ? 'is-active' : ''}`}
+                  onClick={() => onSelectTdwrProduct('bref1')}
+                  aria-pressed={tdwrProduct === 'bref1'}
+                >
+                  REF
+                </button>
+                <button
+                  type="button"
+                  className={`pro-pill-moment ${tdwrProduct === 'bvel' ? 'is-active' : ''}`}
+                  onClick={() => onSelectTdwrProduct('bvel')}
+                  aria-pressed={tdwrProduct === 'bvel'}
+                >
+                  VEL
+                </button>
+              </div>
+            )}
+
+            <button
+              type="button"
+              className="pro-pill-expand"
+              onClick={onToggleOpen}
+              aria-label="Open full Pro controls panel"
+              title="Open Pro controls (tilts, scans, overlays)"
+            >
+              <SlidersHorizontal size={13} aria-hidden="true" />
+              <span className="pro-pill-expand-lbl">Controls</span>
+            </button>
+
+            <button
+              type="button"
+              className="pro-pill-close"
+              onClick={() => onSelectStation(null)}
+              aria-label={`Exit ${selectedStation.id} single-site view`}
+              title="Exit single-site dome"
+            >
+              <X size={13} aria-hidden="true" />
+            </button>
+          </>
+        ) : (
+          <>
+            <button
+              type="button"
+              className="pro-pill-expand is-standalone"
+              onClick={onToggleOpen}
+              aria-label="Open Pro controls panel"
+            >
+              <SlidersHorizontal size={13} aria-hidden="true" />
+              <span>Pro Controls</span>
+            </button>
+            <button
+              type="button"
+              className="pro-pill-close"
+              onClick={onExitPro}
+              aria-label="Exit Pro Mode"
+              title="Exit Pro Mode"
+            >
+              <X size={13} aria-hidden="true" />
+            </button>
+          </>
+        )}
+      </div>
+    );
+  }
+
   return (
     <aside className="pro-dock glass-surface" aria-label="Pro meteorology controls">
+      <div className="pro-dock-header">
+        <span className="pro-dock-heading">
+          <SlidersHorizontal size={13} aria-hidden="true" />
+          <span>Pro Controls</span>
+        </span>
+        <div className="pro-dock-header-actions">
+          <button
+            type="button"
+            className="pro-hide-btn"
+            onClick={onToggleOpen}
+            aria-label="Hide Pro controls panel to view full map"
+            title="Hide panel (keeps single-site radar & Pro layers active)"
+          >
+            <PanelLeftClose size={13} aria-hidden="true" />
+            <span>Hide</span>
+          </button>
+          <button
+            type="button"
+            className="icon-mini-btn"
+            onClick={onExitPro}
+            aria-label="Exit Pro Mode"
+            title="Exit Pro Mode"
+          >
+            <X size={14} aria-hidden="true" />
+          </button>
+        </div>
+      </div>
+
       <div className="pro-section">
         <div className="pro-section-head">
           <span className="pro-section-title">

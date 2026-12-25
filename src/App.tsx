@@ -127,6 +127,10 @@ function getSystemPrefersDark(): boolean {
   return window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? true;
 }
 
+function isCompactViewport(): boolean {
+  return window.matchMedia?.('(max-width: 820px)').matches ?? false;
+}
+
 export function App() {
   // Appearance & theme (per modern-web-guidance/dark-mode-toggle)
   const [colorSchemePref, setColorSchemePref] = useState<ColorSchemePreference>(
@@ -165,6 +169,12 @@ export function App() {
 
   // Core UI & Radar State
   const [proMode, setProMode] = useState<boolean>(initialUrl.proMode ?? false);
+  const [proPanelOpen, setProPanelOpen] = useState<boolean>(() => {
+    if (!(initialUrl.proMode ?? false)) return false;
+    // On phones, deep-linked single-site views show the unobstructed radar immediately with the quick pill
+    if (initialUrl.domeId && isCompactViewport()) return false;
+    return true;
+  });
   const [units, setUnits] = useState<UnitsSystem>('imperial');
   const [compositeMode, setCompositeMode] = useState<CompositeMode>(
     initialUrl.compositeMode ?? 'unified',
@@ -660,6 +670,23 @@ export function App() {
     setCanadaLoopPrimed(true);
   }, [isPlaying, frames.length]);
 
+  const handleTogglePro = useCallback(() => {
+    if (!proMode) {
+      setProMode(true);
+      setProPanelOpen(true);
+    } else if (!proPanelOpen) {
+      setProPanelOpen(true);
+    } else {
+      setProMode(false);
+      setProPanelOpen(false);
+    }
+  }, [proMode, proPanelOpen]);
+
+  const handleExitPro = useCallback(() => {
+    setProMode(false);
+    setProPanelOpen(false);
+  }, []);
+
   // Global keyboard shortcuts (Space = play/pause, Arrows = step, P = Pro, Esc = dismiss drawer)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -684,7 +711,7 @@ export function App() {
         setCanadaLoopPrimed(true);
         setActiveFrameIndex((idx) => (idx >= frames.length - 1 ? 0 : idx + 1));
       } else if (e.key.toLowerCase() === 'p' && !e.metaKey && !e.ctrlKey) {
-        setProMode((v) => !v);
+        handleTogglePro();
       } else if (e.key.toLowerCase() === 'w' && !e.metaKey && !e.ctrlKey) {
         setWindEnabled((v) => !v);
       } else if (e.key.toLowerCase() === 'i' && !e.metaKey && !e.ctrlKey) {
@@ -710,6 +737,10 @@ export function App() {
           setMeasurePreview(null);
           return;
         }
+        if (proMode && proPanelOpen && isCompactViewport()) {
+          setProPanelOpen(false);
+          return;
+        }
         setSelectedStormCell(null);
         setPointWeather(null);
         setSelectedPin(null);
@@ -718,7 +749,7 @@ export function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [frames.length, handleToggleFuture, measureMode]);
+  }, [frames.length, handleToggleFuture, handleTogglePro, measureMode, proMode, proPanelOpen]);
 
   const handleSelectStation = useCallback(
     (
@@ -744,6 +775,13 @@ export function App() {
 
       userInteractedCameraRef.current = true;
       setProMode(true);
+      // On phones/tablets, tuck the Pro drawer into its compact quick-bar once a dome is picked
+      // so the single-site Level II sweep fills the screen unobstructed.
+      if (isCompactViewport()) {
+        setProPanelOpen(false);
+      } else {
+        setProPanelOpen(true);
+      }
       setIsPlaying(false);
       if (!options?.preserveCamera) {
         setCameraCommand({
@@ -1211,7 +1249,7 @@ export function App() {
 
       <TopBar
         proMode={proMode}
-        onTogglePro={() => setProMode((v) => !v)}
+        onTogglePro={handleTogglePro}
         onShareView={handleShareView}
         statusLabel={statusLabel}
         isLoading={timelineLoading || Boolean(level2Status) || radarQuality === 'loading'}
@@ -1302,6 +1340,9 @@ export function App() {
 
       {proMode && (
         <ProDock
+          isOpen={proPanelOpen}
+          onToggleOpen={() => setProPanelOpen((v) => !v)}
+          onExitPro={handleExitPro}
           compositeMode={compositeMode}
           onChangeCompositeMode={(m) => {
             setCompositeMode(m);
