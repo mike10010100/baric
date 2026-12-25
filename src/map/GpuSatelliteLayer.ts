@@ -280,6 +280,7 @@ export class GpuSatelliteLayer implements maplibregl.CustomLayerInterface {
     refreshBucket: 0,
   };
   private playhead = 0;
+  private lastTerrainPlayheadBucket = -1;
   private interacting = false;
   private lastViewportSig = '';
 
@@ -304,7 +305,19 @@ export class GpuSatelliteLayer implements maplibregl.CustomLayerInterface {
     if (Math.abs(playhead - this.playhead) < 0.0005) return;
     this.playhead = playhead;
     if (this.config.mode !== 'off') {
-      this.terrainTileRevision++;
+      const hasTerrain = Boolean(this.map?.getTerrain());
+      if (hasTerrain && this.config.isPlaying) {
+        const pitch = this.map?.getPitch() ?? 0;
+        const stepsPerFrame = pitch >= 50 ? 2 : pitch >= 30 ? 4 : 6;
+        const bucket = Math.round(playhead * stepsPerFrame);
+        if (bucket !== this.lastTerrainPlayheadBucket) {
+          this.lastTerrainPlayheadBucket = bucket;
+          this.terrainTileRevision++;
+        }
+      } else {
+        this.lastTerrainPlayheadBucket = -1;
+        this.terrainTileRevision++;
+      }
       this.map?.triggerRepaint();
     }
   }
