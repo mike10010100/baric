@@ -32,7 +32,7 @@ export interface CrossSectionBaseline {
 
 export type TdwrProduct = 'bref1' | 'bvel';
 
-export type SatelliteMode = 'off' | 'ir' | 'vis' | 'wv';
+export type SatelliteMode = 'off' | 'clouds' | 'ir' | 'geocolor' | 'vis' | 'wv';
 
 export type UnitsSystem = 'imperial' | 'metric';
 

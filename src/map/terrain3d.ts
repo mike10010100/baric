@@ -31,9 +31,9 @@ export function buildSkySpecification(theme: ResolvedTheme): maplibregl.SkySpeci
       'sky-color': '#030816',
       'horizon-color': '#152b4f',
       'fog-color': '#0b182e',
-      'sky-horizon-blend': 0.48,
-      'horizon-fog-blend': 0.62,
-      'fog-ground-blend': 0.68,
+      'sky-horizon-blend': 0.38,
+      'horizon-fog-blend': 0.3,
+      'fog-ground-blend': 0.16,
       'atmosphere-blend': ['interpolate', ['linear'], ['zoom'], 0, 1, 5, 0.85, 7, 0],
     };
   }
@@ -41,22 +41,33 @@ export function buildSkySpecification(theme: ResolvedTheme): maplibregl.SkySpeci
     'sky-color': '#78b8f2',
     'horizon-color': '#dceaf7',
     'fog-color': '#e9f2fb',
-    'sky-horizon-blend': 0.52,
-    'horizon-fog-blend': 0.68,
-    'fog-ground-blend': 0.72,
+    'sky-horizon-blend': 0.4,
+    'horizon-fog-blend': 0.28,
+    'fog-ground-blend': 0.14,
     'atmosphere-blend': ['interpolate', ['linear'], ['zoom'], 0, 1, 5, 0.78, 7, 0],
   };
 }
 
 /**
  * Finds the best insertion anchor for subtle terrain hillshade — above base land/water
- * and strictly underneath radar, coastline highlights, highways, and labels.
+ * and strictly underneath satellite clouds, radar, coastline highlights, highways, and labels.
  */
 function findHillshadeAnchor(map: maplibregl.Map, radarAnchor?: string): string | undefined {
-  if (map.getLayer('baric-gpu-composite')) return 'baric-gpu-composite';
-  if (map.getLayer('baric-polar-l2')) return 'baric-polar-l2';
-  if (map.getLayer('baric-polar-l2-split')) return 'baric-polar-l2-split';
-  if (map.getLayer('baric-coastline')) return 'baric-coastline';
+  if (map.getLayer('baric-satellite-layer')) return 'baric-satellite-layer';
+  const layers = map.getStyle()?.layers ?? [];
+  for (const l of layers) {
+    if (
+      l.id.startsWith('baric-comp-frame-') ||
+      l.id.startsWith('baric-ca-frame-') ||
+      l.id === 'baric-comp-hires' ||
+      l.id === 'baric-gpu-composite' ||
+      l.id === 'baric-polar-l2' ||
+      l.id === 'baric-polar-l2-split' ||
+      l.id === 'baric-coastline'
+    ) {
+      return l.id;
+    }
+  }
   return radarAnchor;
 }
 

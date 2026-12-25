@@ -26,6 +26,7 @@ import {
 import { RADAR_PALETTES, buildGradientCss, getMomentColorSpec } from '../data/palettes';
 import { getUniqueElevations } from '../nexrad/level2Parser';
 import type { Level2ScanRef } from '../nexrad/s3Client';
+import { SATELLITE_LAYERS } from '../providers/satellite';
 import type {
   CompositeMode,
   Level2Volume,
@@ -563,13 +564,13 @@ export function ProDock(props: ProDockProps) {
                           type="range"
                           className="baric-range"
                           min={40}
-                          max={140}
+                          max={160}
                           step={5}
                           value={Math.round(volDensity * 100)}
                           style={
                             {
                               '--attr-min': 40,
-                              '--attr-max': 140,
+                              '--attr-max': 160,
                               '--control-value': Math.round(volDensity * 100),
                             } as React.CSSProperties
                           }
@@ -936,33 +937,44 @@ export function ProDock(props: ProDockProps) {
         />
       </div>
 
-      {/* GOES Satellite */}
+      {/* Global & GOES Satellite */}
       <div className="pro-section">
         <div className="pro-section-head">
           <span className="pro-section-title">
             <Cloud size={14} aria-hidden="true" />
-            GOES-19 Satellite
+            Global &amp; GOES Satellite
           </span>
+          {overlays.satellite !== 'off' && (
+            <span className="micro-badge">{SATELLITE_LAYERS[overlays.satellite].chipLabel}</span>
+          )}
         </div>
-        <div className="segmented-4">
+        <div className="sat-mode-grid" role="radiogroup" aria-label="Satellite cloud band">
           {(
             [
               ['off', 'Off'],
-              ['ir', 'IR'],
-              ['vis', 'Vis'],
-              ['wv', 'WV'],
+              ['clouds', 'Clouds'],
+              ['ir', 'Enh IR'],
+              ['geocolor', 'GeoColor'],
+              ['vis', 'Visible'],
+              ['wv', 'Water Vapor'],
             ] as Array<[SatelliteMode, string]>
           ).map(([val, lbl]) => (
             <button
               key={val}
               type="button"
+              role="radio"
+              aria-checked={overlays.satellite === val}
               className={`seg-btn ${overlays.satellite === val ? 'is-active' : ''}`}
+              title={val === 'off' ? 'Hide satellite clouds' : SATELLITE_LAYERS[val].description}
               onClick={() => onUpdateOverlays({ satellite: val })}
             >
               {lbl}
             </button>
           ))}
         </div>
+        {overlays.satellite !== 'off' && (
+          <p className="sat-mode-desc">{SATELLITE_LAYERS[overlays.satellite].description}</p>
+        )}
       </div>
 
       {/* Severe & Station Overlays */}

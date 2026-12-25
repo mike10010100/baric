@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Box,
   Check,
+  Cloud,
   Compass,
   Crosshair,
   Download,
@@ -23,6 +24,7 @@ import {
 import { RADAR_PALETTES, buildGradientCss } from '../data/palettes';
 import { REGION_PRESETS } from '../data/regions';
 import { RADAR_PROVIDERS } from '../providers/registry';
+import { SATELLITE_LAYERS } from '../providers/satellite';
 import { searchLocations } from '../providers/weather';
 import { WIND_ALTITUDES } from '../providers/wind';
 import type {
@@ -31,6 +33,7 @@ import type {
   RadarStation,
   RegionPreset,
   ResolvedTheme,
+  SatelliteMode,
   SavedLocation,
   SearchResult,
   UnitsSystem,
@@ -70,6 +73,10 @@ interface TopBarProps {
   windAltitude: WindAltitude;
   onToggleWind: () => void;
   onCycleWindAltitude: () => void;
+  satelliteMode: SatelliteMode;
+  onToggleClouds: () => void;
+  onCycleSatelliteMode: () => void;
+  onChangeSatelliteMode: (mode: SatelliteMode) => void;
   isobarsEnabled: boolean;
   onToggleIsobars: () => void;
   colorSchemePref: ColorSchemePreference;
@@ -134,6 +141,10 @@ export function TopBar(props: TopBarProps) {
     windAltitude,
     onToggleWind,
     onCycleWindAltitude,
+    satelliteMode,
+    onToggleClouds,
+    onCycleSatelliteMode,
+    onChangeSatelliteMode,
     isobarsEnabled,
     onToggleIsobars,
     colorSchemePref,
@@ -491,6 +502,35 @@ export function TopBar(props: TopBarProps) {
           )}
         </div>
 
+        {/* Global Cloud Coverage & Satellite Overlay toggle + Band quick-cycle */}
+        <div className={`sat-btn-group ${satelliteMode !== 'off' ? 'is-on' : ''}`}>
+          <button
+            type="button"
+            className={`action-btn sat-btn ${satelliteMode !== 'off' ? 'is-on' : ''}`}
+            onClick={onToggleClouds}
+            aria-pressed={satelliteMode !== 'off'}
+            title={
+              satelliteMode !== 'off'
+                ? `Cloud/Satellite active: ${SATELLITE_LAYERS[satelliteMode].label} — click to hide (C)`
+                : 'Toggle live Global Cloud Coverage & GOES Satellite overlay (C)'
+            }
+          >
+            <Cloud size={15} aria-hidden="true" />
+            <span className="hide-sm">Clouds</span>
+          </button>
+          {satelliteMode !== 'off' && (
+            <button
+              type="button"
+              className="sat-mode-chip"
+              onClick={onCycleSatelliteMode}
+              title={`${SATELLITE_LAYERS[satelliteMode].label}: ${SATELLITE_LAYERS[satelliteMode].description} — click to cycle bands`}
+              aria-label={`Cycle satellite band, current ${SATELLITE_LAYERS[satelliteMode].label}`}
+            >
+              {SATELLITE_LAYERS[satelliteMode].chipLabel}
+            </button>
+          )}
+        </div>
+
         {/* Animated GPU Wind Streamlines toggle + Altitude quick-cycle */}
         <div className={`wind-btn-group ${windEnabled ? 'is-on' : ''}`}>
           <button
@@ -722,6 +762,42 @@ export function TopBar(props: TopBarProps) {
             aria-valuetext={`${Math.round(radarOpacity * 100)} percent`}
             onChange={(e) => onChangeOpacity(Number(e.target.value) / 100)}
           />
+        </div>
+
+        <div className="setting-group">
+          <div className="setting-label-row">
+            <span className="setting-label">Cloud &amp; Satellite Overlay</span>
+            <span className="mono-val">
+              {satelliteMode === 'off' ? 'Off' : SATELLITE_LAYERS[satelliteMode].shortLabel}
+            </span>
+          </div>
+          <div className="sat-mode-grid" role="radiogroup" aria-label="Cloud and satellite band">
+            {(
+              [
+                ['off', 'Off'],
+                ['clouds', 'Clouds'],
+                ['ir', 'Enh IR'],
+                ['geocolor', 'GeoColor'],
+                ['vis', 'Visible'],
+                ['wv', 'Water Vapor'],
+              ] as Array<[SatelliteMode, string]>
+            ).map(([val, lbl]) => (
+              <button
+                key={val}
+                type="button"
+                role="radio"
+                aria-checked={satelliteMode === val}
+                className={`seg-btn ${satelliteMode === val ? 'is-active' : ''}`}
+                title={val === 'off' ? 'Hide satellite clouds' : SATELLITE_LAYERS[val].description}
+                onClick={() => onChangeSatelliteMode(val)}
+              >
+                {lbl}
+              </button>
+            ))}
+          </div>
+          {satelliteMode !== 'off' && (
+            <p className="sat-mode-desc">{SATELLITE_LAYERS[satelliteMode].description}</p>
+          )}
         </div>
 
         <div className="setting-group">
