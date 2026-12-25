@@ -136,17 +136,26 @@ export function getCachedTileField(
   );
 }
 
+export interface CachedTilePresence {
+  z: number;
+  x: number;
+  y: number;
+  empty: boolean;
+}
+
 /**
  * Returns every cached (z, x, y) tile coordinate currently resident in RAM for the given
- * frame across ALL zoom levels (matching MapLibre's pitched 3D multi-zoom perspective LOD).
+ * frame across ALL zoom levels — including verified-empty (`empty: true`) tiles — so 3D
+ * quadtree LOD selection can mathematically distinguish fetched clear sky from genuinely
+ * missing tiles and never discard a coarser parent over partial children.
  */
-export function getCachedTileCoordsForFrame(
+export function getCachedTilePresenceForFrame(
   mode: CompositeMode,
   timeIso: string,
   iemOffset: string,
   winterPrecip = true,
   includeCanada = false,
-): Array<{ z: number; x: number; y: number }> {
+): CachedTilePresence[] {
   const wFlag = winterPrecip ? 'w1' : 'w0';
   const tTag = `${timeIso || 'live'}/${iemOffset || 'now'}/`;
   const prefixes = [
@@ -157,10 +166,10 @@ export function getCachedTileCoordsForFrame(
     prefixes.push(`canada-eccc/${wFlag}/256/${tTag}`);
   }
 
-  const seen = new Set<string>();
-  const out: Array<{ z: number; x: number; y: number }> = [];
+  // Track best state per coord: if EITHER primary (256/512) OR canada has echoes, empty = false.
+  const byCoord = new Map<string, CachedTilePresence>();
   for (const [key, entry] of fieldCache.entries()) {
-    if (!entry || entry.empty || !entry.packedField) continue;
+    if (!entry) continue;
     let matchedPrefix: string | null = null;
     for (let i = 0; i < prefixes.length; i++) {
       if (key.startsWith(prefixes[i])) {
@@ -170,18 +179,44 @@ export function getCachedTileCoordsForFrame(
     }
     if (!matchedPrefix) continue;
     const rest = key.slice(matchedPrefix.length);
-    if (seen.has(rest)) continue;
+    const hasEcho = !entry.empty && Boolean(entry.packedField);
+    const existing = byCoord.get(rest);
+    if (existing) {
+      if (hasEcho) existing.empty = false;
+      continue;
+    }
     const parts = rest.split('/');
     if (parts.length !== 3) continue;
     const z = Number(parts[0]);
     const x = Number(parts[1]);
     const y = Number(parts[2]);
     if (Number.isInteger(z) && Number.isInteger(x) && Number.isInteger(y)) {
-      seen.add(rest);
-      out.push({ z, x, y });
+      byCoord.set(rest, { z, x, y, empty: !hasEcho });
     }
   }
-  return out;
+  return Array.from(byCoord.values());
+}
+
+/**
+ * Returns every non-empty cached (z, x, y) tile coordinate currently resident in RAM for the given
+ * frame across ALL zoom levels (matching MapLibre's pitched 3D multi-zoom perspective LOD).
+ */
+export function getCachedTileCoordsForFrame(
+  mode: CompositeMode,
+  timeIso: string,
+  iemOffset: string,
+  winterPrecip = true,
+  includeCanada = false,
+): Array<{ z: number; x: number; y: number }> {
+  return getCachedTilePresenceForFrame(
+    mode,
+    timeIso,
+    iemOffset,
+    winterPrecip,
+    includeCanada,
+  )
+    .filter((t) => !t.empty)
+    .map(({ z, x, y }) => ({ z, x, y }));
 }
 
 export function getNeighborTileFields(

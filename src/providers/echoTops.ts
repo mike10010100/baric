@@ -139,12 +139,25 @@ export function buildEchoTopsUrls(
   return urls;
 }
 
-// Bounded LRU cache (400 tiles * 16 KB = ~6.4 MB RAM ceiling)
-const MAX_ECHO_TOP_TILES = 400;
+// Bounded LRU cache (720 tiles * 16 KB = ~11.5 MB RAM ceiling)
+const MAX_ECHO_TOP_TILES = 720;
 const echoTopCache = new Map<string, CachedEchoTopTile>();
 const inflightEchoTops = new Set<string>();
 const echoTopListeners = new Set<() => void>();
-const MAX_CONCURRENT_ECHO_TOP_FETCHES = 8;
+const MAX_CONCURRENT_ECHO_TOP_FETCHES = 12;
+const MAX_QUEUED_ECHO_TOP_FETCHES = 64;
+
+interface QueuedEchoTopJob {
+  key: string;
+  timeKey: string;
+  z: number;
+  x: number;
+  y: number;
+  priority: 'high' | 'low';
+}
+
+const queuedEchoTops = new Map<string, QueuedEchoTopJob>();
+const failedRetryUntil = new Map<string, number>();
 
 function lruGet(key: string): CachedEchoTopTile | undefined {
   const v = echoTopCache.get(key);
@@ -275,31 +288,17 @@ async function decodeEchoTopsOnMainThread(
   };
 }
 
-/**
- * Lazily fetches & decodes a NOAA `neet_v18` Echo Tops tile completely off the main thread
- * using Baric's shared 4-worker pool. Strictly gated by concurrency cap so rapid panning
- * never floods NOAA OpenGeo. NEVER called when 2D flat mode is active.
- */
-export function requestEchoTopTileAsync(
-  timeIso: string,
-  z: number,
-  x: number,
-  y: number,
-): void {
-  const timeKey = resolveEchoTopsTimeKey(timeIso);
-  if (!timeKey) return;
-  const clampedZ = Math.max(1, Math.min(7, z));
-  const scaleDiff = z - clampedZ;
-  const tx = scaleDiff > 0 ? x >> scaleDiff : x;
-  const ty = scaleDiff > 0 ? y >> scaleDiff : y;
+function startEchoTopFetch(job: QueuedEchoTopJob): void {
+  const { key, timeKey, z, x, y } = job;
+  if (echoTopCache.has(key) || inflightEchoTops.has(key)) {
+    drainEchoTopQueue();
+    return;
+  }
 
-  const key = buildEchoTopCacheKey(timeKey, clampedZ, tx, ty);
-  if (echoTopCache.has(key) || inflightEchoTops.has(key)) return;
-  if (inflightEchoTops.size >= MAX_CONCURRENT_ECHO_TOP_FETCHES) return;
-
-  const urls = buildEchoTopsUrls(clampedZ, tx, ty, timeKey, ECHO_TOP_TILE_RES);
+  const urls = buildEchoTopsUrls(z, x, y, timeKey, ECHO_TOP_TILE_RES);
   if (urls.length === 0) {
     lruSet(key, { empty: true, resPx: ECHO_TOP_TILE_RES });
+    drainEchoTopQueue();
     return;
   }
 
@@ -307,6 +306,7 @@ export function requestEchoTopTileAsync(
 
   const handleResult = (res: { empty: boolean; cacheable: boolean; heightField?: Uint8Array }) => {
     if (!res.empty && res.heightField) {
+      failedRetryUntil.delete(key);
       lruSet(key, {
         empty: false,
         resPx: ECHO_TOP_TILE_RES,
@@ -314,8 +314,12 @@ export function requestEchoTopTileAsync(
       });
       notifyEchoTopListeners();
     } else if (res.cacheable) {
+      failedRetryUntil.delete(key);
       lruSet(key, { empty: true, resPx: ECHO_TOP_TILE_RES });
       notifyEchoTopListeners();
+    } else {
+      // Transient error: brief backoff so we never hammer NOAA, but keep tile eligible for retry
+      failedRetryUntil.set(key, Date.now() + 2500);
     }
   };
 
@@ -333,11 +337,94 @@ export function requestEchoTopTileAsync(
       return undefined;
     })
     .catch(() => {
-      // Transient fetch abort/failure; stays uncached so next settled render can retry
+      failedRetryUntil.set(key, Date.now() + 2500);
     })
     .finally(() => {
       inflightEchoTops.delete(key);
+      drainEchoTopQueue();
     });
+}
+
+function drainEchoTopQueue(): void {
+  while (
+    inflightEchoTops.size < MAX_CONCURRENT_ECHO_TOP_FETCHES &&
+    queuedEchoTops.size > 0
+  ) {
+    // Always prioritize visible on-screen ('high') tiles ahead of neighbor/lookahead ('low') tiles
+    let nextJob: QueuedEchoTopJob | undefined;
+    for (const job of queuedEchoTops.values()) {
+      if (job.priority === 'high') {
+        nextJob = job;
+        break;
+      }
+      if (!nextJob) nextJob = job;
+    }
+    if (!nextJob) break;
+    queuedEchoTops.delete(nextJob.key);
+    if (echoTopCache.has(nextJob.key) || inflightEchoTops.has(nextJob.key)) {
+      continue;
+    }
+    startEchoTopFetch(nextJob);
+  }
+}
+
+/**
+ * Lazily fetches & decodes a NOAA `neet_v18` Echo Tops tile completely off the main thread
+ * using Baric's shared 4-worker pool. Uses a 2-tier priority queue so visible on-screen
+ * tiles are never dropped or starved by neighbor padding or lookahead prefetch.
+ * NEVER called when 2D flat mode is active.
+ */
+export function requestEchoTopTileAsync(
+  timeIso: string,
+  z: number,
+  x: number,
+  y: number,
+  priority: 'high' | 'low' = 'high',
+): void {
+  const timeKey = resolveEchoTopsTimeKey(timeIso);
+  if (!timeKey) return;
+  const clampedZ = Math.max(1, Math.min(7, z));
+  const scaleDiff = z - clampedZ;
+  const tx = scaleDiff > 0 ? x >> scaleDiff : x;
+  const ty = scaleDiff > 0 ? y >> scaleDiff : y;
+
+  const key = buildEchoTopCacheKey(timeKey, clampedZ, tx, ty);
+  if (echoTopCache.has(key) || inflightEchoTops.has(key)) return;
+
+  const retryAfter = failedRetryUntil.get(key);
+  if (retryAfter !== undefined && Date.now() < retryAfter) return;
+
+  const existingQueued = queuedEchoTops.get(key);
+  if (existingQueued) {
+    if (priority === 'high' && existingQueued.priority === 'low') {
+      existingQueued.priority = 'high';
+    }
+    return;
+  }
+
+  const job: QueuedEchoTopJob = { key, timeKey, z: clampedZ, x: tx, y: ty, priority };
+
+  if (inflightEchoTops.size < MAX_CONCURRENT_ECHO_TOP_FETCHES) {
+    startEchoTopFetch(job);
+    return;
+  }
+
+  // Enqueue instead of silently dropping; if queue is full, evict oldest 'low' job to make room for 'high'
+  if (queuedEchoTops.size >= MAX_QUEUED_ECHO_TOP_FETCHES) {
+    if (priority === 'low') return;
+    let evictKey: string | undefined;
+    for (const [qk, qv] of queuedEchoTops.entries()) {
+      if (qv.priority === 'low') {
+        evictKey = qk;
+        break;
+      }
+    }
+    if (!evictKey) {
+      evictKey = queuedEchoTops.keys().next().value;
+    }
+    if (evictKey) queuedEchoTops.delete(evictKey);
+  }
+  queuedEchoTops.set(key, job);
 }
 
 /**
@@ -432,5 +519,7 @@ export function estimateEchoTopKftFromDbz(dbz: number): number {
 
 export function clearEchoTopsCache(): void {
   echoTopCache.clear();
+  queuedEchoTops.clear();
+  failedRetryUntil.clear();
   notifyEchoTopListeners();
 }

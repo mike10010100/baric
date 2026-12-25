@@ -20,8 +20,8 @@ import {
 } from '../providers/opticalFlow';
 import {
   getCachedFlowRgba,
-  getCachedTileCoordsForFrame,
   getCachedTileField,
+  getCachedTilePresenceForFrame,
   getNeighborTileFields,
   requestFlowRgbaAsync,
 } from '../providers/tileHarmonizer';
@@ -707,10 +707,13 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
   }
 
   /**
-   * Builds a non-overlapping multi-zoom LOD tile list covering the entire pitched 3D frustum
-   * (foreground z+1 tiles, midground z tiles, and far-horizon z-1/z-2 tiles simultaneously!)
+   * Builds a non-overlapping, hole-free multi-zoom LOD tile list covering the entire pitched 3D
+   * frustum (foreground z+1 tiles, midground z tiles, and far-horizon z-1/z-2 tiles simultaneously!)
    * straight from the exact tiles MapLibre fetched into RAM for the active frame.
-   * Eliminates foreground/horizon flat-2D tile cutoffs and high-pitch tile-count dropouts.
+   *
+   * Uses exact recursive subtree coverage (counting both non-empty and verified-empty tiles)
+   * so a coarser parent tile is NEVER discarded in favor of partial descendants — eliminating
+   * missing rectangular 3D chunks after heavy panning, zooming, and pitching!
    */
   private collectViewportLodTiles(frameIdx: number): LodTileCoord[] {
     if (!this.map || frameIdx < 0 || frameIdx >= this.config.frames.length) return [];
@@ -719,7 +722,7 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
     const mode = this.config.compositeMode;
     const winter = this.config.winterPrecip;
     const includeCanada = mode === 'unified' && frame.kind !== 'hrrr';
-    const cached = getCachedTileCoordsForFrame(
+    const cached = getCachedTilePresenceForFrame(
       mode,
       frame.isoTime,
       frame.iemOffset,
@@ -728,14 +731,21 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
     );
     if (cached.length === 0) return [];
 
+    const zoom = this.map.getZoom();
+    const pitch = this.map.getPitch();
     const bounds = this.map.getBounds();
     const rawWest = bounds.getWest();
     const rawEast = bounds.getEast();
-    const fullWrap = rawEast - rawWest >= 358;
-    const north = Math.min(84.8, bounds.getNorth() + 1.5);
-    const south = Math.max(-84.8, bounds.getSouth() - 1.5);
-    const west = fullWrap ? -180 : Math.max(-180, rawWest - 1.5);
-    const east = fullWrap ? 180 : Math.min(180, rawEast + 1.5);
+    const fullWrap = rawEast - rawWest >= 355;
+    // Generous pitch/zoom-adaptive margin prevents high-pitch Globe corner getBounds() clipping
+    const degMargin = Math.max(
+      2.2,
+      (360 / 2 ** Math.max(2, Math.floor(zoom))) * (pitch > 42 ? 0.55 : 0.3),
+    );
+    const north = Math.min(84.8, bounds.getNorth() + degMargin);
+    const south = Math.max(-84.8, bounds.getSouth() - degMargin);
+    const west = fullWrap ? -180 : Math.max(-180, rawWest - degMargin);
+    const east = fullWrap ? 180 : Math.min(180, rawEast + degMargin);
 
     const tileIntersectsViewport = (z: number, x: number, y: number): boolean => {
       const n = 2 ** z;
@@ -748,12 +758,12 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
       return tEast >= west && tWest <= east;
     };
 
-    const zoom = this.map.getZoom();
     const maxAllowedZ = Math.max(2, Math.min(9, Math.ceil(zoom) + 1));
     const minAllowedZ = Math.max(1, Math.floor(zoom) - 4);
 
     const tileKey = (z: number, x: number, y: number) => `${z}/${x}/${y}`;
-    const present = new Map<string, LodTileCoord>();
+    const known = new Set<string>(); // fetched tiles (both non-empty and verified empty)
+    const nonEmpty = new Map<string, LodTileCoord>();
     const hasDescendant = new Set<string>();
     let minZ = 99;
 
@@ -762,7 +772,10 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
       if (t.z > maxAllowedZ || t.z < minAllowedZ) continue;
       if (!tileIntersectsViewport(t.z, t.x, t.y)) continue;
       const k = tileKey(t.z, t.x, t.y);
-      present.set(k, t);
+      known.add(k);
+      if (!t.empty) {
+        nonEmpty.set(k, { z: t.z, x: t.x, y: t.y });
+      }
       if (t.z < minZ) minZ = t.z;
 
       // Mark all strict ancestors down to minAllowedZ so quadtree traversal reaches every LOD leaf
@@ -778,11 +791,47 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
       }
     }
 
-    if (present.size === 0 || minZ > 20) return [];
+    if (nonEmpty.size === 0 || minZ > 20) return [];
+
+    // Exact recursive coverage check: a subtree is 100% covered iff it is itself fetched (`known`)
+    // OR every viewport-visible child recursively has 100% coverage. Never drops a coarser parent
+    // over partially cached grandchildren!
+    const fullCovMemo = new Map<string, boolean>();
+    const isSubtreeFullyCovered = (z: number, x: number, y: number): boolean => {
+      const k = tileKey(z, x, y);
+      const memo = fullCovMemo.get(k);
+      if (memo !== undefined) return memo;
+      if (known.has(k)) {
+        fullCovMemo.set(k, true);
+        return true;
+      }
+      if (!hasDescendant.has(k)) {
+        fullCovMemo.set(k, false);
+        return false;
+      }
+      const cz = z + 1;
+      const cx0 = x * 2;
+      const cy0 = y * 2;
+      let anyVisible = false;
+      for (let dy = 0; dy <= 1; dy++) {
+        for (let dx = 0; dx <= 1; dx++) {
+          const cx = cx0 + dx;
+          const cy = cy0 + dy;
+          if (!tileIntersectsViewport(cz, cx, cy)) continue;
+          anyVisible = true;
+          if (!isSubtreeFullyCovered(cz, cx, cy)) {
+            fullCovMemo.set(k, false);
+            return false;
+          }
+        }
+      }
+      fullCovMemo.set(k, anyVisible);
+      return anyVisible;
+    };
 
     // Collect roots at minZ (every tile present at minZ or with cached higher-detail descendants)
     const rootKeys = new Set<string>();
-    for (const k of present.keys()) {
+    for (const k of known) {
       if (k.startsWith(`${minZ}/`)) rootKeys.add(k);
     }
     for (const k of hasDescendant) {
@@ -792,7 +841,7 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
     const result: LodTileCoord[] = [];
     const emitSubtree = (z: number, x: number, y: number) => {
       const k = tileKey(z, x, y);
-      const isSelfCached = present.has(k);
+      const isSelfKnown = known.has(k);
       const hasChild = hasDescendant.has(k);
 
       if (hasChild) {
@@ -800,7 +849,7 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
         const cx0 = x * 2;
         const cy0 = y * 2;
         const visibleChildren: LodTileCoord[] = [];
-        let coveredVisible = 0;
+        let allVisibleFullyCovered = true;
 
         for (let dy = 0; dy <= 1; dy++) {
           for (let dx = 0; dx <= 1; dx++) {
@@ -808,19 +857,19 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
             const cy = cy0 + dy;
             if (!tileIntersectsViewport(cz, cx, cy)) continue;
             visibleChildren.push({ z: cz, x: cx, y: cy });
-            const ck = tileKey(cz, cx, cy);
-            if (present.has(ck) || hasDescendant.has(ck)) {
-              coveredVisible++;
+            if (!isSubtreeFullyCovered(cz, cx, cy)) {
+              allVisibleFullyCovered = false;
             }
           }
         }
 
-        // Prefer finer LOD children whenever they cover this tile cleanly (or if parent isn't cached)
-        if (!isSelfCached || (visibleChildren.length > 0 && coveredVisible === visibleChildren.length)) {
+        // Only replace a cached parent with finer children when EVERY visible child subtree is
+        // 100% covered (or if no parent tile is cached at all).
+        if (!isSelfKnown || (visibleChildren.length > 0 && allVisibleFullyCovered)) {
           for (let i = 0; i < visibleChildren.length; i++) {
             const c = visibleChildren[i];
             const ck = tileKey(c.z, c.x, c.y);
-            if (present.has(ck) || hasDescendant.has(ck)) {
+            if (known.has(ck) || hasDescendant.has(ck)) {
               emitSubtree(c.z, c.x, c.y);
             }
           }
@@ -828,7 +877,7 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
         }
       }
 
-      if (isSelfCached) {
+      if (nonEmpty.has(k)) {
         result.push({ z, x, y });
       }
     };
@@ -838,20 +887,21 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
       emitSubtree(z, x, y);
     }
 
-    // Prioritize tiles closest to viewport center if a very wide high-pitch frustum exceeds 80 tiles
-    if (result.length > 80) {
-      const center = this.map.getCenter();
-      const cMercX = (center.lng + 180) / 360;
-      const sinLat = Math.sin((Math.max(-85, Math.min(85, center.lat)) * Math.PI) / 180);
-      const cMercY = 0.5 - (0.25 * Math.log((1 + sinLat) / (1 - sinLat))) / Math.PI;
-      result.sort((a, b) => {
-        const sa = 1 / 2 ** a.z;
-        const sb = 1 / 2 ** b.z;
-        const da = Math.hypot((a.x + 0.5) * sa - cMercX, (a.y + 0.5) * sa - cMercY);
-        const db = Math.hypot((b.x + 0.5) * sb - cMercX, (b.y + 0.5) * sb - cMercY);
-        return da - db;
-      });
-      result.length = 80;
+    // Always sort nearest-to-viewport-center first so center/foreground storm chunks always get
+    // priority in both Echo Tops queue scheduling and rendering!
+    const center = this.map.getCenter();
+    const cMercX = (center.lng + 180) / 360;
+    const sinLat = Math.sin((Math.max(-85, Math.min(85, center.lat)) * Math.PI) / 180);
+    const cMercY = 0.5 - (0.25 * Math.log((1 + sinLat) / (1 - sinLat))) / Math.PI;
+    result.sort((a, b) => {
+      const sa = 1 / 2 ** a.z;
+      const sb = 1 / 2 ** b.z;
+      const da = Math.hypot((a.x + 0.5) * sa - cMercX, (a.y + 0.5) * sa - cMercY);
+      const db = Math.hypot((b.x + 0.5) * sb - cMercX, (b.y + 0.5) * sb - cMercY);
+      return da - db;
+    });
+    if (result.length > 96) {
+      result.length = 96;
     }
 
     return result;
@@ -1120,6 +1170,7 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
       wantMorph && frameA.kind !== 'hrrr' && frameB.kind !== 'hrrr';
 
     const tilesToDraw: PreparedReliefTile[] = [];
+    const deferredNeighborRequests: Array<{ iso: string; z: number; x: number; y: number }> = [];
 
     for (let ti = 0; ti < lodTiles.length; ti++) {
       const { z, x, y } = lodTiles[ti];
@@ -1174,7 +1225,9 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
 
       // Echo Tops tile zoom is clamped to <= 7 (128px @ z=7 is ~2.4 km/px, ideal for smooth 3D relief).
       // If the exact z Echo Tops tile is still loading during a pitch/zoom move, immediately display
-      // an already-cached parent Echo Tops tile via u_heightSubRect so 3D never flashes flat!
+      // an already-cached ancestor Echo Tops tile via u_heightSubRect — and if even ancestors are
+      // cold (e.g. after heavy panning/eviction), smoothly render reflectivity-estimated 3D relief
+      // (`heightMode = 2`) while the measured heightfield streams so a 3D storm chunk NEVER disappears!
       const idealHZ = Math.max(1, Math.min(7, z));
       const idealHX = x >> (z - idealHZ);
       const idealHY = y >> (z - idealHZ);
@@ -1194,13 +1247,13 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
       if (inNoaaDomain) {
         let cachedH = getCachedEchoTopTile(frameA.isoTime, idealHZ, idealHX, idealHY);
         if (!cachedH) {
-          // Lazily stream exact NOAA Echo Tops off-thread while checking parent cache for instant display
-          requestEchoTopTileAsync(frameA.isoTime, idealHZ, idealHX, idealHY);
-          for (let pz = idealHZ - 1; pz >= Math.max(3, idealHZ - 2); pz--) {
+          // High-priority fetch for visible on-screen tile; check ancestors down to z=2 for instant display
+          requestEchoTopTileAsync(frameA.isoTime, idealHZ, idealHX, idealHY, 'high');
+          for (let pz = idealHZ - 1; pz >= Math.max(2, idealHZ - 4); pz--) {
             const px = x >> (z - pz);
             const py = y >> (z - pz);
             const parentH = getCachedEchoTopTile(frameA.isoTime, pz, px, py);
-            if (parentH) {
+            if (parentH && !parentH.empty && parentH.heightField) {
               cachedH = parentH;
               usedHZ = pz;
               usedHX = px;
@@ -1208,9 +1261,12 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
               break;
             }
           }
-          if (!cachedH) continue;
         }
-        if (cachedH.empty || !cachedH.heightField) {
+        if (!cachedH) {
+          // Never leave a blank 3D hole while NOAA Echo Tops streams: render smooth estimated relief
+          // temporarily and upgrade automatically to measured Echo Tops when the worker completes!
+          heightMode = 2;
+        } else if (cachedH.empty || !cachedH.heightField) {
           if (!cfg.estimatedOutsideConus) continue;
           heightMode = 2;
         } else {
@@ -1219,16 +1275,16 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
           if (!this.interacting) {
             const hn = 2 ** usedHZ;
             if (usedHX > 0 && !hRingA[3]) {
-              requestEchoTopTileAsync(frameA.isoTime, usedHZ, usedHX - 1, usedHY);
+              deferredNeighborRequests.push({ iso: frameA.isoTime, z: usedHZ, x: usedHX - 1, y: usedHY });
             }
             if (usedHX < hn - 1 && !hRingA[5]) {
-              requestEchoTopTileAsync(frameA.isoTime, usedHZ, usedHX + 1, usedHY);
+              deferredNeighborRequests.push({ iso: frameA.isoTime, z: usedHZ, x: usedHX + 1, y: usedHY });
             }
             if (usedHY > 0 && !hRingA[1]) {
-              requestEchoTopTileAsync(frameA.isoTime, usedHZ, usedHX, usedHY - 1);
+              deferredNeighborRequests.push({ iso: frameA.isoTime, z: usedHZ, x: usedHX, y: usedHY - 1 });
             }
             if (usedHY < hn - 1 && !hRingA[7]) {
-              requestEchoTopTileAsync(frameA.isoTime, usedHZ, usedHX, usedHY + 1);
+              deferredNeighborRequests.push({ iso: frameA.isoTime, z: usedHZ, x: usedHX, y: usedHY + 1 });
             }
           }
           const hKeyA = `h:${frameA.isoTime || 'live'}/${usedHZ}/${usedHX}/${usedHY}`;
@@ -1241,7 +1297,7 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
           if (tileMorphing && frameB.kind !== 'hrrr') {
             const cachedHB = getCachedEchoTopTile(frameB.isoTime, usedHZ, usedHX, usedHY);
             if (!cachedHB) {
-              requestEchoTopTileAsync(frameB.isoTime, usedHZ, usedHX, usedHY);
+              requestEchoTopTileAsync(frameB.isoTime, usedHZ, usedHX, usedHY, 'high');
             } else if (!cachedHB.empty && cachedHB.heightField) {
               const hRingB = getNeighborEchoTopFields(frameB.isoTime, usedHZ, usedHX, usedHY);
               const hKeyB = `h:${frameB.isoTime || 'live'}/${usedHZ}/${usedHX}/${usedHY}`;
@@ -1375,6 +1431,13 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
       });
     }
 
+    // Queue low-priority neighbor padding & next-frame lookahead strictly AFTER all visible
+    // on-screen tiles have queued their high-priority requests so padding never starves center tiles!
+    for (let i = 0; i < deferredNeighborRequests.length; i++) {
+      const r = deferredNeighborRequests[i];
+      requestEchoTopTileAsync(r.iso, r.z, r.x, r.y, 'low');
+    }
+
     // Lookahead Echo Tops prefetch for next playback frame so looping storms stay smoothly elevated
     if (cfg.isPlaying && !this.interacting && idxB < maxIdx) {
       const nextFrame = cfg.frames[idxB + 1];
@@ -1389,7 +1452,7 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
           if (seen.has(hk)) continue;
           seen.add(hk);
           if (tileIntersectsNoaaEchoTops(hZ, hx, hy)) {
-            requestEchoTopTileAsync(nextFrame.isoTime, hZ, hx, hy);
+            requestEchoTopTileAsync(nextFrame.isoTime, hZ, hx, hy, 'low');
           }
         }
       }
