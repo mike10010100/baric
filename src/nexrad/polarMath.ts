@@ -1,4 +1,5 @@
 import type { Level2MomentSlice, Level2Tilt } from '../types/radar';
+import { readSliceGate } from './level2Parser';
 
 const EARTH_RADIUS_M = 6371000;
 const EFFECTIVE_EARTH_RADIUS_M = (4 / 3) * EARTH_RADIUS_M; // Standard 4/3 atmospheric refraction model
@@ -111,7 +112,7 @@ export function samplePolarTilt(
   const diffPrev = angularDiffDeg(az[prev], azimuthDeg);
   const bestRadial = diffPrev < diffLo ? prev : lo;
 
-  const rawVal = slice.values[bestRadial * slice.gateCount + gateIdx];
+  const rawVal = readSliceGate(slice, bestRadial * slice.gateCount + gateIdx);
   const value = Number.isNaN(rawVal) ? null : rawVal;
 
   return {

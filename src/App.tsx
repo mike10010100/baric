@@ -286,10 +286,12 @@ export function App() {
     Math.floor(Date.now() / 120_000),
   );
 
-  // Pro Single-Site State (WSR-88D Level II Web Worker + FAA TDWR)
+  // Pro Single-Site State (WSR-88D Level II Progressive Loop Worker + FAA TDWR)
   const [selectedStation, setSelectedStation] = useState<RadarStation | null>(null);
-  const [level2Volume, setLevel2Volume] = useState<Level2Volume | null>(null);
   const [level2Scans, setLevel2Scans] = useState<Level2ScanRef[]>([]);
+  const [level2Volumes, setLevel2Volumes] = useState<Record<string, Level2Volume>>({});
+  const [level2ActiveIndex, setLevel2ActiveIndex] = useState<number>(0);
+  const [level2LoadingScanKey, setLevel2LoadingScanKey] = useState<string | null>(null);
   const [level2Status, setLevel2Status] = useState<string | null>(null);
   const [level2Error, setLevel2Error] = useState<string | null>(null);
   const [selectedMoment, setSelectedMoment] = useState<SingleSiteProduct>(
@@ -301,6 +303,29 @@ export function App() {
   const [tdwrProduct, setTdwrProduct] = useState<TdwrProduct>(
     initialUrl.tdwrProduct ?? 'bref1',
   );
+
+  const isSingleWsr =
+    proMode && selectedStation !== null && selectedStation.stationType === 'WSR-88D';
+
+  const level2Volume = useMemo<Level2Volume | null>(() => {
+    const activeScan = level2Scans[level2ActiveIndex];
+    if (activeScan && level2Volumes[activeScan.key]) {
+      return level2Volumes[activeScan.key];
+    }
+    for (let i = level2Scans.length - 1; i >= 0; i--) {
+      const vol = level2Volumes[level2Scans[i].key];
+      if (vol) return vol;
+    }
+    return null;
+  }, [level2Scans, level2ActiveIndex, level2Volumes]);
+
+  const level2ReadyIndices = useMemo<number[]>(() => {
+    const ready: number[] = [];
+    for (let i = 0; i < level2Scans.length; i++) {
+      if (level2Volumes[level2Scans[i].key]) ready.push(i);
+    }
+    return ready;
+  }, [level2Scans, level2Volumes]);
 
   // Interactive Location Drawer, Saved Places, Measure Tool, Alert Dialog, Cursor Telemetry
   const [selectedPin, setSelectedPin] = useState<{ lat: number; lon: number } | null>(
@@ -325,7 +350,14 @@ export function App() {
 
   const workerRef = useRef<Worker | null>(null);
   const requestIdRef = useRef(0);
+  const level2InitialScanKeyRef = useRef<string | undefined>(undefined);
+  const level2ScansRef = useRef<Level2ScanRef[]>([]);
+  level2ScansRef.current = level2Scans;
+  const level2VolumesRef = useRef<Record<string, Level2Volume>>({});
+  level2VolumesRef.current = level2Volumes;
   const pageVisibleRef = useRef(true);
+  const proModeRef = useRef(proMode);
+  proModeRef.current = proMode;
   const futureEnabledRef = useRef(futureEnabled);
   futureEnabledRef.current = futureEnabled;
   const stormTracksEnabledRef = useRef(overlays.stormTracks);
@@ -413,10 +445,21 @@ export function App() {
   useEffect(() => {
     const onVis = () => {
       pageVisibleRef.current = !document.hidden;
+      workerRef.current?.postMessage({
+        type: 'set-paused',
+        paused: document.hidden || !proModeRef.current,
+      } satisfies WorkerRequest);
     };
     document.addEventListener('visibilitychange', onVis);
     return () => document.removeEventListener('visibilitychange', onVis);
   }, []);
+
+  useEffect(() => {
+    workerRef.current?.postMessage({
+      type: 'set-paused',
+      paused: document.hidden || !proMode,
+    } satisfies WorkerRequest);
+  }, [proMode]);
 
   // Load timeline + live radar stations + live NWS alerts
   const refreshLiveFeeds = useCallback(async (clearCache = false) => {
@@ -596,7 +639,7 @@ export function App() {
     return () => window.clearInterval(timer);
   }, [overlays.lightning]);
 
-  // Dedicated NEXRAD Level II Web Worker
+  // Dedicated NEXRAD Level II Progressive Multi-Scan Loop Web Worker
   useEffect(() => {
     const worker = new Worker(
       new URL('./nexrad/level2Worker.ts', import.meta.url),
@@ -610,26 +653,52 @@ export function App() {
         setLevel2Status(msg.stage);
         setLevel2Error(null);
         if (msg.scans) setLevel2Scans(msg.scans);
-      } else if (msg.type === 'volume') {
-        setLevel2Volume(msg.volume);
+      } else if (msg.type === 'scans') {
         setLevel2Scans(msg.scans);
-        setLevel2Status(null);
+        const validKeys = new Set(msg.scans.map((s) => s.key));
+        setLevel2Volumes((prev) => {
+          const next: Record<string, Level2Volume> = {};
+          for (const [k, v] of Object.entries(prev)) {
+            if (validKeys.has(k)) next[k] = v;
+          }
+          return next;
+        });
+        const reqKey = level2InitialScanKeyRef.current;
+        const initIdx = reqKey
+          ? msg.scans.findIndex((s) => s.key === reqKey)
+          : -1;
+        setLevel2ActiveIndex(initIdx >= 0 ? initIdx : Math.max(0, msg.scans.length - 1));
+      } else if (msg.type === 'scan-loading') {
+        setLevel2LoadingScanKey(msg.scanKey);
+      } else if (msg.type === 'volume') {
+        setLevel2Volumes((prev) => ({ ...prev, [msg.scanKey]: msg.volume }));
+        setLevel2Scans(msg.scans);
         setLevel2Error(null);
-        const elevs = getUniqueElevations(msg.volume);
-        if (elevs.length > 0) {
-          const desiredTilt = pendingDeepLinkTiltRef.current;
-          pendingDeepLinkTiltRef.current = null;
-          if (desiredTilt !== null) {
-            const closest = elevs.reduce((best, cur) =>
-              Math.abs(cur - desiredTilt) < Math.abs(best - desiredTilt) ? cur : best,
-            );
-            setSelectedElevationDeg(closest);
-          } else {
-            setSelectedElevationDeg(elevs[0]);
+        setLevel2LoadingScanKey((cur) => (cur === msg.scanKey ? null : cur));
+        if (msg.isInitial) {
+          setLevel2Status(null);
+          const elevs = getUniqueElevations(msg.volume);
+          if (elevs.length > 0) {
+            const desiredTilt = pendingDeepLinkTiltRef.current;
+            pendingDeepLinkTiltRef.current = null;
+            if (desiredTilt !== null) {
+              const closest = elevs.reduce((best, cur) =>
+                Math.abs(cur - desiredTilt) < Math.abs(best - desiredTilt) ? cur : best,
+              );
+              setSelectedElevationDeg(closest);
+            } else {
+              setSelectedElevationDeg(elevs[0]);
+            }
           }
         }
+      } else if (msg.type === 'scan-error') {
+        setLevel2LoadingScanKey((cur) => (cur === msg.scanKey ? null : cur));
+      } else if (msg.type === 'loop-complete') {
+        setLevel2LoadingScanKey(null);
+        setLevel2Status(null);
       } else if (msg.type === 'error') {
         setLevel2Status(null);
+        setLevel2LoadingScanKey(null);
         setLevel2Error(msg.message);
       }
     };
@@ -640,35 +709,62 @@ export function App() {
     };
   }, []);
 
-  const triggerLevel2Load = useCallback((stationId: string, scanKey?: string) => {
-    if (!workerRef.current) return;
-    const reqId = ++requestIdRef.current;
-    setLevel2Status(`Connecting to NOAA S3 (${stationId})…`);
-    setLevel2Error(null);
-    const req: WorkerRequest = {
-      type: 'load-station',
-      requestId: reqId,
-      stationId,
-      scanKey,
-    };
-    workerRef.current.postMessage(req);
+  const triggerLevel2Load = useCallback(
+    (stationId: string, initialScanKey?: string, cachedKeys?: string[]) => {
+      if (!workerRef.current) return;
+      const reqId = ++requestIdRef.current;
+      level2InitialScanKeyRef.current = initialScanKey;
+      const compactMobile = isCompactViewport();
+      const maxScans = compactMobile ? 6 : 8;
+      if (!cachedKeys || cachedKeys.length === 0) {
+        setLevel2Status(`Connecting to NOAA S3 (${stationId})…`);
+      }
+      setLevel2Error(null);
+      const req: WorkerRequest = {
+        type: 'load-station',
+        requestId: reqId,
+        stationId,
+        maxScans,
+        compactMobile,
+        initialScanKey,
+        cachedKeys,
+      };
+      workerRef.current.postMessage(req);
+    },
+    [],
+  );
+
+  const handleSelectLevel2Index = useCallback((idx: number) => {
+    const scans = level2ScansRef.current;
+    if (scans.length === 0) return;
+    const clamped = Math.max(0, Math.min(scans.length - 1, idx));
+    setIsPlaying(false);
+    setLevel2ActiveIndex(clamped);
+    const targetScan = scans[clamped];
+    if (targetScan && !level2VolumesRef.current[targetScan.key] && workerRef.current) {
+      workerRef.current.postMessage({
+        type: 'prioritize-scan',
+        requestId: requestIdRef.current,
+        scanKey: targetScan.key,
+      } satisfies WorkerRequest);
+    }
   }, []);
 
   // Good-neighbor loop priming: never fetch 10 historical WMS frames for passive visitors
   // who only view live radar. Instead, warm the loop on playback intent (hover/focus/click
   // on Play or scrubber, keyboard shortcuts, or toggling +6h Future Radar).
   const handlePrimeLoop = useCallback(() => {
-    if (loopPrimed || frames.length <= 1) return;
+    if (isSingleWsr || loopPrimed || frames.length <= 1) return;
     setLoopPrimed(true);
-  }, [loopPrimed, frames.length]);
+  }, [isSingleWsr, loopPrimed, frames.length]);
 
-  // Prime all loop sources immediately whenever playback starts (frame advancement is driven
-  // by RadarMap's unified 60 FPS contiguous-ready playhead clock with zero timer drift!).
+  // Prime all composite loop sources immediately whenever composite playback starts
+  // (skipped in single-site WSR-88D mode so composite WMS never downloads behind a polar loop).
   useEffect(() => {
-    if (!isPlaying || frames.length <= 1) return;
+    if (!isPlaying || isSingleWsr || frames.length <= 1) return;
     setLoopPrimed(true);
     setCanadaLoopPrimed(true);
-  }, [isPlaying, frames.length]);
+  }, [isPlaying, isSingleWsr, frames.length]);
 
   const handleTogglePro = useCallback(() => {
     if (!proMode) {
@@ -677,12 +773,14 @@ export function App() {
     } else if (!proPanelOpen) {
       setProPanelOpen(true);
     } else {
+      setIsPlaying(false);
       setProMode(false);
       setProPanelOpen(false);
     }
   }, [proMode, proPanelOpen]);
 
   const handleExitPro = useCallback(() => {
+    setIsPlaying(false);
     setProMode(false);
     setProPanelOpen(false);
   }, []);
@@ -695,21 +793,57 @@ export function App() {
 
       if (e.code === 'Space') {
         e.preventDefault();
-        setLoopPrimed(true);
-        setCanadaLoopPrimed(true);
+        if (!isSingleWsr) {
+          setLoopPrimed(true);
+          setCanadaLoopPrimed(true);
+        }
         setIsPlaying((p) => !p);
       } else if (e.key === 'ArrowLeft') {
         e.preventDefault();
-        setIsPlaying(false);
-        setLoopPrimed(true);
-        setCanadaLoopPrimed(true);
-        setActiveFrameIndex((idx) => (idx <= 0 ? Math.max(0, frames.length - 1) : idx - 1));
+        if (isSingleWsr && level2ScansRef.current.length > 0) {
+          const len = level2ScansRef.current.length;
+          setLevel2ActiveIndex((idx) => {
+            const next = idx <= 0 ? len - 1 : idx - 1;
+            const sc = level2ScansRef.current[next];
+            if (sc && !level2VolumesRef.current[sc.key] && workerRef.current) {
+              workerRef.current.postMessage({
+                type: 'prioritize-scan',
+                requestId: requestIdRef.current,
+                scanKey: sc.key,
+              } satisfies WorkerRequest);
+            }
+            return next;
+          });
+          setIsPlaying(false);
+        } else {
+          setIsPlaying(false);
+          setLoopPrimed(true);
+          setCanadaLoopPrimed(true);
+          setActiveFrameIndex((idx) => (idx <= 0 ? Math.max(0, frames.length - 1) : idx - 1));
+        }
       } else if (e.key === 'ArrowRight') {
         e.preventDefault();
-        setIsPlaying(false);
-        setLoopPrimed(true);
-        setCanadaLoopPrimed(true);
-        setActiveFrameIndex((idx) => (idx >= frames.length - 1 ? 0 : idx + 1));
+        if (isSingleWsr && level2ScansRef.current.length > 0) {
+          const len = level2ScansRef.current.length;
+          setLevel2ActiveIndex((idx) => {
+            const next = idx >= len - 1 ? 0 : idx + 1;
+            const sc = level2ScansRef.current[next];
+            if (sc && !level2VolumesRef.current[sc.key] && workerRef.current) {
+              workerRef.current.postMessage({
+                type: 'prioritize-scan',
+                requestId: requestIdRef.current,
+                scanKey: sc.key,
+              } satisfies WorkerRequest);
+            }
+            return next;
+          });
+          setIsPlaying(false);
+        } else {
+          setIsPlaying(false);
+          setLoopPrimed(true);
+          setCanadaLoopPrimed(true);
+          setActiveFrameIndex((idx) => (idx >= frames.length - 1 ? 0 : idx + 1));
+        }
       } else if (e.key.toLowerCase() === 'p' && !e.metaKey && !e.ctrlKey) {
         handleTogglePro();
       } else if (e.key.toLowerCase() === 'w' && !e.metaKey && !e.ctrlKey) {
@@ -749,7 +883,15 @@ export function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [frames.length, handleToggleFuture, handleTogglePro, measureMode, proMode, proPanelOpen]);
+  }, [
+    frames.length,
+    handleToggleFuture,
+    handleTogglePro,
+    isSingleWsr,
+    measureMode,
+    proMode,
+    proPanelOpen,
+  ]);
 
   const handleSelectStation = useCallback(
     (
@@ -763,11 +905,15 @@ export function App() {
     ) => {
       urlDirtyRef.current = true;
       setSelectedStation(station);
+      setIsPlaying(false);
       if (!station) {
         requestIdRef.current++;
+        workerRef.current?.postMessage({ type: 'cancel' } satisfies WorkerRequest);
         pendingDeepLinkTiltRef.current = null;
-        setLevel2Volume(null);
+        setLevel2Volumes({});
         setLevel2Scans([]);
+        setLevel2ActiveIndex(0);
+        setLevel2LoadingScanKey(null);
         setLevel2Status(null);
         setLevel2Error(null);
         return;
@@ -782,7 +928,6 @@ export function App() {
       } else {
         setProPanelOpen(true);
       }
-      setIsPlaying(false);
       if (!options?.preserveCamera) {
         setCameraCommand({
           center: [station.lon, station.lat],
@@ -792,17 +937,22 @@ export function App() {
       }
 
       if (station.stationType === 'WSR-88D') {
-        setLevel2Volume(null);
+        setLevel2Volumes({});
         setLevel2Scans([]);
+        setLevel2ActiveIndex(0);
+        setLevel2LoadingScanKey(null);
         setSelectedMoment(options?.moment ?? 'REF');
         pendingDeepLinkTiltRef.current = options?.tiltDeg ?? null;
         triggerLevel2Load(station.id);
       } else {
         requestIdRef.current++;
+        workerRef.current?.postMessage({ type: 'cancel' } satisfies WorkerRequest);
         pendingDeepLinkTiltRef.current = null;
         if (options?.tdwrProduct) setTdwrProduct(options.tdwrProduct);
-        setLevel2Volume(null);
+        setLevel2Volumes({});
         setLevel2Scans([]);
+        setLevel2ActiveIndex(0);
+        setLevel2LoadingScanKey(null);
         setLevel2Status(null);
         setLevel2Error(null);
       }
@@ -1210,6 +1360,10 @@ export function App() {
         stations={stations}
         selectedStation={selectedStation}
         level2Volume={level2Volume}
+        level2Scans={level2Scans}
+        level2Volumes={level2Volumes}
+        level2ActiveIndex={level2ActiveIndex}
+        onLevel2FrameChange={setLevel2ActiveIndex}
         selectedMoment={selectedMoment}
         selectedElevationDeg={selectedElevationDeg}
         tdwrProduct={tdwrProduct}
@@ -1390,10 +1544,20 @@ export function App() {
           onSelectStation={handleSelectStation}
           level2Volume={level2Volume}
           level2Scans={level2Scans}
+          level2Volumes={level2Volumes}
+          level2ActiveIndex={level2ActiveIndex}
+          level2LoadingScanKey={level2LoadingScanKey}
           level2Status={level2Status}
           level2Error={level2Error}
+          isPlaying={isPlaying}
+          onTogglePlay={() => setIsPlaying((p) => !p)}
           onSelectScanKey={(key) => {
-            if (selectedStation) triggerLevel2Load(selectedStation.id, key);
+            const idx = level2Scans.findIndex((s) => s.key === key);
+            if (idx >= 0) {
+              handleSelectLevel2Index(idx);
+            } else if (selectedStation) {
+              triggerLevel2Load(selectedStation.id, key, Object.keys(level2Volumes));
+            }
           }}
           selectedMoment={selectedMoment}
           onSelectMoment={setSelectedMoment}
@@ -1451,8 +1615,10 @@ export function App() {
         radarQuality={radarQuality}
         speed={speed}
         onTogglePlay={() => {
-          setLoopPrimed(true);
-          setCanadaLoopPrimed(true);
+          if (!isSingleWsr) {
+            setLoopPrimed(true);
+            setCanadaLoopPrimed(true);
+          }
           setIsPlaying((p) => !p);
         }}
         onPrimeLoop={handlePrimeLoop}
@@ -1465,7 +1631,17 @@ export function App() {
         onCycleSpeed={() =>
           setSpeed((s) => (s === 1 ? 2 : s === 2 ? 0.5 : 1))
         }
-        onRefresh={() => refreshLiveFeeds(true)}
+        onRefresh={() => {
+          if (isSingleWsr && selectedStation) {
+            triggerLevel2Load(
+              selectedStation.id,
+              undefined,
+              Object.keys(level2Volumes),
+            );
+          } else {
+            refreshLiveFeeds(true);
+          }
+        }}
         palette={palette}
         compositeMode={compositeMode}
         winterPrecip={winterPrecip}
@@ -1473,6 +1649,11 @@ export function App() {
         selectedStation={selectedStation}
         selectedMoment={selectedMoment}
         singleSiteTimestampMs={level2Volume?.timestampMs ?? null}
+        level2Scans={level2Scans}
+        level2ActiveIndex={level2ActiveIndex}
+        level2ReadyIndices={level2ReadyIndices}
+        level2LoadingScanKey={level2LoadingScanKey}
+        onChangeLevel2Index={handleSelectLevel2Index}
       />
 
       <AlertDialog alert={activeAlert} onClose={() => setActiveAlert(null)} />

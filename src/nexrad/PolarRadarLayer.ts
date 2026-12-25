@@ -11,6 +11,7 @@ const EARTH_RADIUS_M = 6371000;
 const DEG2RAD = Math.PI / 180;
 const RAD2DEG = 180 / Math.PI;
 const AZIMUTH_BINS = 720; // 0.5° super-resolution texture rows
+const MAX_CACHED_TEXTURES = 12; // ~15 MB max VRAM with 1-byte LUMINANCE polar textures
 
 const VERTEX_SHADER = `
 attribute vec2 a_mercator;
@@ -29,15 +30,32 @@ precision highp float;
 varying vec2 v_mercator;
 
 uniform vec2 u_siteRad;       // (latRad, lonRad)
-uniform float u_firstGateM;
-uniform float u_gateSizeM;
-uniform float u_gateCount;
+uniform vec3 u_gateA;         // (firstGateM, gateSizeM, gateCount)
+uniform vec3 u_gateB;         // (firstGateM, gateSizeM, gateCount)
 uniform float u_opacity;
-uniform sampler2D u_dataTex;  // R channel = normalized value [1/255..1.0], 0.0 = nodata
+uniform float u_mix;          // 0.0 = crisp scan A, (0..1) = smooth A -> B polar blend
+uniform sampler2D u_dataTexA; // R channel = normalized value [1/255..1.0], 0.0 = nodata
+uniform sampler2D u_dataTexB; // Next scan polar texture for 60 FPS loop transitions
 uniform sampler2D u_lutTex;   // 256x1 RGBA color lookup table
 
 const float PI = 3.14159265358979323846;
 const float EARTH_R = 6371000.0;
+
+vec4 sampleSweep(sampler2D tex, vec3 gateParams, float rangeM, float v) {
+  float gateFloat = (rangeM - gateParams.x) / gateParams.y;
+  if (gateFloat < 0.0 || gateFloat >= gateParams.z) {
+    return vec4(0.0);
+  }
+  float u = (gateFloat + 0.5) / gateParams.z;
+  float sampleVal = texture2D(tex, vec2(u, v)).r;
+  if (sampleVal < 0.002) {
+    return vec4(0.0);
+  }
+  float lutX = clamp((sampleVal - (1.0 / 255.0)) / (254.0 / 255.0), 0.0, 1.0);
+  vec4 color = texture2D(u_lutTex, vec2(lutX, 0.5));
+  float a = color.a;
+  return vec4(color.rgb * a, a);
+}
 
 void main() {
   // Inverse Web Mercator [0..1] -> (lonRad, latRad)
@@ -55,34 +73,32 @@ void main() {
   float c = 2.0 * atan(sqrt(max(a, 0.0)), sqrt(max(1.0 - a, 0.0)));
   float rangeM = EARTH_R * c;
 
-  float gateFloat = (rangeM - u_firstGateM) / u_gateSizeM;
-  if (gateFloat < 0.0 || gateFloat >= u_gateCount) {
-    discard;
-  }
-
   float ay = sin(dLon) * cos(latRad);
   float ax = cos(u_siteRad.x) * sin(latRad) - sin(u_siteRad.x) * cos(latRad) * cos(dLon);
   float az = atan(ay, ax); // [-PI, PI]
   if (az < 0.0) az += 2.0 * PI;
-
-  float u = (gateFloat + 0.5) / u_gateCount;
   float v = az / (2.0 * PI);
 
-  float sampleVal = texture2D(u_dataTex, vec2(u, v)).r;
-  if (sampleVal < 0.002) {
-    discard;
+  vec4 outCol;
+  if (u_mix <= 0.001) {
+    outCol = sampleSweep(u_dataTexA, u_gateA, rangeM, v);
+  } else if (u_mix >= 0.999) {
+    outCol = sampleSweep(u_dataTexB, u_gateB, rangeM, v);
+  } else {
+    vec4 colA = sampleSweep(u_dataTexA, u_gateA, rangeM, v);
+    vec4 colB = sampleSweep(u_dataTexB, u_gateB, rangeM, v);
+    // Hold briefly on crisp native 250m scan before gliding smoothly to the next scan
+    float t = smoothstep(0.14, 0.86, u_mix);
+    outCol = mix(colA, colB, t);
   }
 
-  // Map encoded [1/255..1] back to [0..1] LUT coordinate
-  float lutX = clamp((sampleVal - (1.0 / 255.0)) / (254.0 / 255.0), 0.0, 1.0);
-  vec4 color = texture2D(u_lutTex, vec2(lutX, 0.5));
-  float alpha = color.a * u_opacity;
-  if (alpha < 0.01) {
+  outCol *= u_opacity;
+  if (outCol.a < 0.01) {
     discard;
   }
 
   // MapLibre expects premultiplied alpha output
-  gl_FragColor = vec4(color.rgb * alpha, alpha);
+  gl_FragColor = outCol;
 }
 `;
 
@@ -103,21 +119,36 @@ function compileShader(
   return shader;
 }
 
-export interface PolarSweepInput {
+export interface PolarSweepRef {
+  scanKey: string;
+  tilt: Level2Tilt;
+  slice: Level2MomentSlice;
+}
+
+export interface PolarLoopFrameInput {
+  stationId: string;
   stationLat: number;
   stationLon: number;
-  tilt: Level2Tilt;
   moment: SingleSiteProduct;
-  slice: Level2MomentSlice;
+  sweepA: PolarSweepRef;
+  sweepB?: PolarSweepRef | null;
+  mix: number;
   palette: PaletteId;
   opacity: number;
   smooth: boolean;
 }
 
+interface PolarTexEntry {
+  tex: WebGLTexture;
+  width: number;
+  smooth: boolean;
+}
+
 /**
  * Custom MapLibre GL WebGL Layer that renders raw NEXRAD Level II polar sweeps
- * directly in spherical polar coordinates on the GPU — zero raster reprojection blur,
- * instant palette swaps, and 60 FPS pan/zoom.
+ * directly in spherical polar coordinates on the GPU — with a bounded LRU ring
+ * buffer of 1-byte LUMINANCE textures for zero-stutter 60 FPS animated loops,
+ * instant moment/tilt switching, and mobile-safe VRAM footprint (~15 MB max).
  */
 export class PolarRadarLayer implements maplibregl.CustomLayerInterface {
   readonly id = 'baric-polar-l2';
@@ -128,67 +159,56 @@ export class PolarRadarLayer implements maplibregl.CustomLayerInterface {
   private map: maplibregl.Map | null = null;
   private program: WebGLProgram | null = null;
   private posBuffer: WebGLBuffer | null = null;
-  private dataTex: WebGLTexture | null = null;
   private lutTex: WebGLTexture | null = null;
+  private texCache = new Map<string, PolarTexEntry>();
+  private cachedStationId: string | null = null;
+  private cachedLutKey = '';
+  private cachedQuadKey = '';
 
   private aMercator = -1;
   private uMatrix: WebGLUniformLocation | null = null;
   private uSiteRad: WebGLUniformLocation | null = null;
-  private uFirstGateM: WebGLUniformLocation | null = null;
-  private uGateSizeM: WebGLUniformLocation | null = null;
-  private uGateCount: WebGLUniformLocation | null = null;
+  private uGateA: WebGLUniformLocation | null = null;
+  private uGateB: WebGLUniformLocation | null = null;
   private uOpacity: WebGLUniformLocation | null = null;
-  private uDataTex: WebGLUniformLocation | null = null;
+  private uMix: WebGLUniformLocation | null = null;
+  private uDataTexA: WebGLUniformLocation | null = null;
+  private uDataTexB: WebGLUniformLocation | null = null;
   private uLutTex: WebGLUniformLocation | null = null;
 
-  private currentInput: PolarSweepInput | null = null;
-  private needsDataUpload = false;
-  private needsLutUpload = false;
-  private needsQuadUpload = false;
+  private currentInput: PolarLoopFrameInput | null = null;
   private visible = false;
 
-  setSweep(input: PolarSweepInput | null): void {
+  setLoopFrame(input: PolarLoopFrameInput | null): void {
     if (!input) {
       this.currentInput = null;
       this.visible = false;
+      this.clearTextureCache();
+      this.cachedStationId = null;
       this.map?.triggerRepaint();
       return;
     }
 
-    const prev = this.currentInput;
-    const dataChanged =
-      !prev ||
-      prev.slice !== input.slice ||
-      prev.tilt !== input.tilt ||
-      prev.moment !== input.moment;
-    const lutChanged =
-      !prev || prev.palette !== input.palette || prev.moment !== input.moment;
-    const geomChanged =
-      !prev ||
-      prev.stationLat !== input.stationLat ||
-      prev.stationLon !== input.stationLon ||
-      prev.slice.gateCount !== input.slice.gateCount ||
-      prev.slice.gateSizeM !== input.slice.gateSizeM;
-
+    if (this.cachedStationId && this.cachedStationId !== input.stationId) {
+      this.clearTextureCache();
+    }
+    this.cachedStationId = input.stationId;
     this.currentInput = input;
     this.visible = true;
-    if (dataChanged) this.needsDataUpload = true;
-    if (lutChanged) this.needsLutUpload = true;
-    if (geomChanged) this.needsQuadUpload = true;
-
     this.map?.triggerRepaint();
   }
 
-  setStyleOptions(palette: PaletteId, opacity: number, smooth: boolean): void {
-    if (!this.currentInput) return;
-    const lutChanged = this.currentInput.palette !== palette;
-    const smoothChanged = this.currentInput.smooth !== smooth;
-    this.currentInput = { ...this.currentInput, palette, opacity, smooth };
-    if (lutChanged) this.needsLutUpload = true;
-    if (smoothChanged && this.gl && this.dataTex) {
-      this.applyTextureFilter(this.gl, smooth);
+  /**
+   * Immediately frees all cached GPU polar textures (called when exiting a dome or switching stations).
+   */
+  clearTextureCache(): void {
+    if (this.gl) {
+      for (const entry of this.texCache.values()) {
+        this.gl.deleteTexture(entry.tex);
+      }
     }
-    this.map?.triggerRepaint();
+    this.texCache.clear();
+    this.cachedQuadKey = '';
   }
 
   onAdd(map: maplibregl.Map, gl: WebGLRenderingContext): void {
@@ -212,50 +232,65 @@ export class PolarRadarLayer implements maplibregl.CustomLayerInterface {
     this.aMercator = gl.getAttribLocation(program, 'a_mercator');
     this.uMatrix = gl.getUniformLocation(program, 'u_matrix');
     this.uSiteRad = gl.getUniformLocation(program, 'u_siteRad');
-    this.uFirstGateM = gl.getUniformLocation(program, 'u_firstGateM');
-    this.uGateSizeM = gl.getUniformLocation(program, 'u_gateSizeM');
-    this.uGateCount = gl.getUniformLocation(program, 'u_gateCount');
+    this.uGateA = gl.getUniformLocation(program, 'u_gateA');
+    this.uGateB = gl.getUniformLocation(program, 'u_gateB');
     this.uOpacity = gl.getUniformLocation(program, 'u_opacity');
-    this.uDataTex = gl.getUniformLocation(program, 'u_dataTex');
+    this.uMix = gl.getUniformLocation(program, 'u_mix');
+    this.uDataTexA = gl.getUniformLocation(program, 'u_dataTexA');
+    this.uDataTexB = gl.getUniformLocation(program, 'u_dataTexB');
     this.uLutTex = gl.getUniformLocation(program, 'u_lutTex');
 
     this.posBuffer = gl.createBuffer();
-    this.dataTex = gl.createTexture();
     this.lutTex = gl.createTexture();
-
-    if (this.currentInput) {
-      this.needsDataUpload = true;
-      this.needsLutUpload = true;
-      this.needsQuadUpload = true;
-    }
+    this.texCache.clear();
+    this.cachedLutKey = '';
+    this.cachedQuadKey = '';
   }
 
   onRemove(_map: maplibregl.Map, gl: WebGLRenderingContext): void {
+    for (const entry of this.texCache.values()) {
+      gl.deleteTexture(entry.tex);
+    }
+    this.texCache.clear();
     if (this.program) gl.deleteProgram(this.program);
     if (this.posBuffer) gl.deleteBuffer(this.posBuffer);
-    if (this.dataTex) gl.deleteTexture(this.dataTex);
     if (this.lutTex) gl.deleteTexture(this.lutTex);
     this.program = null;
     this.posBuffer = null;
-    this.dataTex = null;
     this.lutTex = null;
     this.gl = null;
     this.map = null;
+    this.cachedLutKey = '';
+    this.cachedQuadKey = '';
   }
 
-  private applyTextureFilter(gl: WebGLRenderingContext, smooth: boolean): void {
-    if (!this.dataTex) return;
+  private applyTextureFilter(
+    gl: WebGLRenderingContext,
+    tex: WebGLTexture,
+    smooth: boolean,
+  ): void {
     const filter = smooth ? gl.LINEAR : gl.NEAREST;
-    gl.bindTexture(gl.TEXTURE_2D, this.dataTex);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
   }
 
-  private uploadQuad(gl: WebGLRenderingContext, input: PolarSweepInput): void {
+  private ensureQuad(gl: WebGLRenderingContext, input: PolarLoopFrameInput): void {
     if (!this.posBuffer) return;
-    const maxRangeM = input.slice.firstGateM + input.slice.gateCount * input.slice.gateSizeM;
+    const rangeA =
+      input.sweepA.slice.firstGateM +
+      input.sweepA.slice.gateCount * input.sweepA.slice.gateSizeM;
+    const rangeB = input.sweepB
+      ? input.sweepB.slice.firstGateM +
+        input.sweepB.slice.gateCount * input.sweepB.slice.gateSizeM
+      : rangeA;
+    const maxRangeM = Math.max(rangeA, rangeB);
+    const quadKey = `${input.stationLat.toFixed(4)}|${input.stationLon.toFixed(4)}|${Math.round(maxRangeM)}`;
+    if (quadKey === this.cachedQuadKey) return;
+
     const dLat = (maxRangeM / EARTH_RADIUS_M) * RAD2DEG * 1.06;
     const cosLat = Math.max(0.15, Math.cos(input.stationLat * DEG2RAD));
     const dLon = dLat / cosLat;
@@ -280,25 +315,46 @@ export class PolarRadarLayer implements maplibregl.CustomLayerInterface {
 
     gl.bindBuffer(gl.ARRAY_BUFFER, this.posBuffer);
     gl.bufferData(gl.ARRAY_BUFFER, verts, gl.STATIC_DRAW);
-    this.needsQuadUpload = false;
+    this.cachedQuadKey = quadKey;
   }
 
-  private uploadDataTexture(gl: WebGLRenderingContext, input: PolarSweepInput): void {
-    if (!this.dataTex) return;
-    const { tilt, slice, moment, palette } = input;
+  private getOrUploadSweepTexture(
+    gl: WebGLRenderingContext,
+    sweep: PolarSweepRef,
+    moment: SingleSiteProduct,
+    palette: PaletteId,
+    smooth: boolean,
+  ): PolarTexEntry | null {
     const spec = getMomentColorSpec(moment, palette);
-    const span = spec.maxVal - spec.minVal || 1;
+    const cacheKey = `${sweep.scanKey}|${sweep.tilt.elevationNumber}|${moment}|${spec.minVal}:${spec.maxVal}`;
+    const existing = this.texCache.get(cacheKey);
+    if (existing) {
+      // LRU touch
+      this.texCache.delete(cacheKey);
+      this.texCache.set(cacheKey, existing);
+      if (existing.smooth !== smooth) {
+        this.applyTextureFilter(gl, existing.tex, smooth);
+        existing.smooth = smooth;
+      }
+      return existing;
+    }
 
+    const tex = gl.createTexture();
+    if (!tex) return null;
+
+    const { tilt, slice } = sweep;
+    const span = spec.maxVal - spec.minVal || 1;
+    const invScale = slice.scale !== 0 ? 1 / slice.scale : 1;
     const maxTexSize = gl.getParameter(gl.MAX_TEXTURE_SIZE) as number;
     const width = Math.min(slice.gateCount, maxTexSize);
     const height = AZIMUTH_BINS;
 
-    // Pack polar sweep into uniform 720-bin azimuth x gateCount RGBA texture (WebGL1 & WebGL2 universal)
-    const packed = new Uint8Array(width * height * 4);
+    // Compact 1-byte LUMINANCE polar texture (4x less VRAM & faster upload than RGBA)
+    const packed = new Uint8Array(width * height);
     const az = tilt.azimuths;
     const rCount = tilt.radialCount;
 
-    // Precompute nearest radial index for each of the 720 uniform 0.5° bins
+    // Precompute nearest radial index for each uniform 0.5° azimuth row
     const binToRadial = new Int32Array(height);
     let rPtr = 0;
     for (let bin = 0; bin < height; bin++) {
@@ -312,45 +368,84 @@ export class PolarRadarLayer implements maplibregl.CustomLayerInterface {
       binToRadial[bin] = d2 < d1 ? nextPtr : rPtr;
     }
 
-    for (let bin = 0; bin < height; bin++) {
-      const rIdx = binToRadial[bin];
-      const srcRow = rIdx * slice.gateCount;
-      const dstRow = bin * width * 4;
-      for (let g = 0; g < width; g++) {
-        const val = slice.values[srcRow + g];
-        if (Number.isNaN(val)) continue;
-        // Skip super low clutter below 3 dBZ for reflectivity
+    const raw = slice.raw;
+    if (slice.dataWordSize === 8) {
+      // Fast 256-entry lookup table turns ~1.3M gate decodes into pure byte lookups (<1.5ms!)
+      const codeToEncoded = new Uint8Array(256);
+      for (let code = 2; code < 256; code++) {
+        const val = (code - slice.offset) * invScale;
         if (moment === 'REF' && val < 3) continue;
         const norm = Math.max(0, Math.min(1, (val - spec.minVal) / span));
-        const encoded = 1 + Math.round(norm * 254);
-        const o = dstRow + g * 4;
-        packed[o] = encoded;
-        packed[o + 3] = 255;
+        codeToEncoded[code] = 1 + Math.round(norm * 254);
+      }
+
+      for (let bin = 0; bin < height; bin++) {
+        const srcRow = binToRadial[bin] * slice.gateCount;
+        const dstRow = bin * width;
+        for (let g = 0; g < width; g++) {
+          packed[dstRow + g] = codeToEncoded[raw[srcRow + g]];
+        }
+      }
+    } else {
+      for (let bin = 0; bin < height; bin++) {
+        const srcRow = binToRadial[bin] * slice.gateCount;
+        const dstRow = bin * width;
+        for (let g = 0; g < width; g++) {
+          const code = raw[srcRow + g];
+          if (code <= 1) continue;
+          const val = (code - slice.offset) * invScale;
+          if (moment === 'REF' && val < 3) continue;
+          const norm = Math.max(0, Math.min(1, (val - spec.minVal) / span));
+          packed[dstRow + g] = 1 + Math.round(norm * 254);
+        }
       }
     }
 
-    gl.bindTexture(gl.TEXTURE_2D, this.dataTex);
+    // Isolate upload on TEXTURE0 so we never clobber TEXTURE2 (u_lutTex)
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
     gl.texImage2D(
       gl.TEXTURE_2D,
       0,
-      gl.RGBA,
+      gl.LUMINANCE,
       width,
       height,
       0,
-      gl.RGBA,
+      gl.LUMINANCE,
       gl.UNSIGNED_BYTE,
       packed,
     );
-    this.applyTextureFilter(gl, input.smooth);
-    this.needsDataUpload = false;
+    this.applyTextureFilter(gl, tex, smooth);
+
+    const entry: PolarTexEntry = { tex, width, smooth };
+    this.texCache.set(cacheKey, entry);
+
+    // Bounded LRU eviction to keep mobile VRAM strictly capped
+    while (this.texCache.size > MAX_CACHED_TEXTURES) {
+      const oldestKey = this.texCache.keys().next().value;
+      if (!oldestKey || oldestKey === cacheKey) break;
+      const evicted = this.texCache.get(oldestKey);
+      this.texCache.delete(oldestKey);
+      if (evicted) gl.deleteTexture(evicted.tex);
+    }
+
+    return entry;
   }
 
-  private uploadLutTexture(gl: WebGLRenderingContext, input: PolarSweepInput): void {
+  private ensureLutTexture(
+    gl: WebGLRenderingContext,
+    moment: SingleSiteProduct,
+    palette: PaletteId,
+  ): void {
     if (!this.lutTex) return;
-    const spec = getMomentColorSpec(input.moment, input.palette);
+    const lutKey = `${moment}|${palette}`;
+    if (lutKey === this.cachedLutKey) return;
+
+    const spec = getMomentColorSpec(moment, palette);
     const lut = buildLut(spec.stops, spec.minVal, spec.maxVal);
 
+    gl.activeTexture(gl.TEXTURE2);
     gl.bindTexture(gl.TEXTURE_2D, this.lutTex);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
     gl.texImage2D(
@@ -368,7 +463,7 @@ export class PolarRadarLayer implements maplibregl.CustomLayerInterface {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    this.needsLutUpload = false;
+    this.cachedLutKey = lutKey;
   }
 
   render(
@@ -380,9 +475,33 @@ export class PolarRadarLayer implements maplibregl.CustomLayerInterface {
     }
 
     const input = this.currentInput;
-    if (this.needsQuadUpload) this.uploadQuad(gl, input);
-    if (this.needsDataUpload) this.uploadDataTexture(gl, input);
-    if (this.needsLutUpload) this.uploadLutTexture(gl, input);
+    this.ensureQuad(gl, input);
+    this.ensureLutTexture(gl, input.moment, input.palette);
+
+    const entryA = this.getOrUploadSweepTexture(
+      gl,
+      input.sweepA,
+      input.moment,
+      input.palette,
+      input.smooth,
+    );
+    if (!entryA) return;
+
+    const useDual = Boolean(input.sweepB && input.mix > 0.001);
+    const entryB =
+      useDual && input.sweepB
+        ? this.getOrUploadSweepTexture(
+            gl,
+            input.sweepB,
+            input.moment,
+            input.palette,
+            input.smooth,
+          )
+        : null;
+
+    const effectiveMix = entryB ? Math.max(0, Math.min(1, input.mix)) : 0;
+    const sliceA = input.sweepA.slice;
+    const sliceB = entryB && input.sweepB ? input.sweepB.slice : sliceA;
 
     gl.useProgram(this.program);
     gl.enable(gl.BLEND);
@@ -398,18 +517,27 @@ export class PolarRadarLayer implements maplibregl.CustomLayerInterface {
       input.stationLat * DEG2RAD,
       input.stationLon * DEG2RAD,
     );
-    gl.uniform1f(this.uFirstGateM, input.slice.firstGateM);
-    gl.uniform1f(this.uGateSizeM, input.slice.gateSizeM);
-    gl.uniform1f(this.uGateCount, input.slice.gateCount);
+    gl.uniform3f(this.uGateA, sliceA.firstGateM, sliceA.gateSizeM, entryA.width);
+    gl.uniform3f(
+      this.uGateB,
+      sliceB.firstGateM,
+      sliceB.gateSizeM,
+      entryB ? entryB.width : entryA.width,
+    );
     gl.uniform1f(this.uOpacity, input.opacity);
+    gl.uniform1f(this.uMix, effectiveMix);
 
     gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, this.dataTex);
-    gl.uniform1i(this.uDataTex, 0);
+    gl.bindTexture(gl.TEXTURE_2D, entryA.tex);
+    gl.uniform1i(this.uDataTexA, 0);
 
     gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, (entryB ?? entryA).tex);
+    gl.uniform1i(this.uDataTexB, 1);
+
+    gl.activeTexture(gl.TEXTURE2);
     gl.bindTexture(gl.TEXTURE_2D, this.lutTex);
-    gl.uniform1i(this.uLutTex, 1);
+    gl.uniform1i(this.uLutTex, 2);
 
     gl.bindBuffer(gl.ARRAY_BUFFER, this.posBuffer);
     gl.enableVertexAttribArray(this.aMercator);

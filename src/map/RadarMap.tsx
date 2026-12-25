@@ -4,9 +4,10 @@ import maplibreWorkerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url';
 import 'maplibre-gl/dist/maplibre-gl.css';
 
 maplibregl.setWorkerUrl(maplibreWorkerUrl);
-import { PolarRadarLayer } from '../nexrad/PolarRadarLayer';
+import { PolarRadarLayer, type PolarSweepRef } from '../nexrad/PolarRadarLayer';
 import { selectSweepForMoment } from '../nexrad/level2Parser';
 import { buildRangeRingsGeoJson, samplePolarTilt } from '../nexrad/polarMath';
+import type { Level2ScanRef } from '../nexrad/s3Client';
 import {
   generateIsobarsFromGrid,
   type IsobarGeoJsonBundle,
@@ -92,6 +93,10 @@ interface RadarMapProps {
   stations: RadarStation[];
   selectedStation: RadarStation | null;
   level2Volume: Level2Volume | null;
+  level2Scans: Level2ScanRef[];
+  level2Volumes: Record<string, Level2Volume>;
+  level2ActiveIndex: number;
+  onLevel2FrameChange: (index: number) => void;
   selectedMoment: SingleSiteProduct;
   selectedElevationDeg: number;
   tdwrProduct: TdwrProduct;
@@ -264,6 +269,9 @@ export function RadarMap(props: RadarMapProps) {
     stations,
     selectedStation,
     level2Volume,
+    level2Scans,
+    level2Volumes,
+    level2ActiveIndex,
     selectedMoment,
     selectedElevationDeg,
     tdwrProduct,
@@ -307,6 +315,13 @@ export function RadarMap(props: RadarMapProps) {
   });
   const playheadRef = useRef<number>(activeFrameIndex);
   const lastEmittedFrameRef = useRef<number>(activeFrameIndex);
+  const l2PlayheadRef = useRef<number>(level2ActiveIndex);
+  const l2LastEmittedRef = useRef<number>(level2ActiveIndex);
+  const l2RangeRef = useRef<{ start: number; end: number; count: number }>({
+    start: 0,
+    end: 0,
+    count: 0,
+  });
   const frameUrlsRef = useRef<string[]>([]);
   const caUrlsRef = useRef<string[]>([]);
   const hiresUrlRef = useRef<string>('');
@@ -630,6 +645,12 @@ export function RadarMap(props: RadarMapProps) {
       const gpu = gpuLayerRef.current;
       if (!gpu || !styleReadyRef.current || cur.frames.length === 0) return;
 
+      const singleWsrMode =
+        cur.proMode &&
+        cur.selectedStation !== null &&
+        cur.selectedStation.stationType === 'WSR-88D' &&
+        cur.level2Scans.length > 0;
+      const compositePlaying = cur.isPlaying && !singleWsrMode;
       const singleSiteActive =
         cur.proMode &&
         cur.selectedStation !== null &&
@@ -638,7 +659,7 @@ export function RadarMap(props: RadarMapProps) {
 
       const wantGpu =
         cur.compositeMode !== 'us-ptype' &&
-        ((cur.isPlaying && cur.liquidFlow) ||
+        ((compositePlaying && cur.liquidFlow) ||
           cur.minDbz > 0 ||
           (cur.stormBloom && cur.theme === 'dark'));
 
@@ -653,10 +674,10 @@ export function RadarMap(props: RadarMapProps) {
         stormBloom: cur.stormBloom,
         theme: cur.theme,
         frames: cur.frames,
-        isPlaying: cur.isPlaying && cur.liquidFlow,
+        isPlaying: compositePlaying && cur.liquidFlow,
       });
 
-      if (!cur.isPlaying || !cur.liquidFlow) {
+      if (!compositePlaying || !cur.liquidFlow) {
         playheadRef.current = cur.activeFrameIndex;
         gpu.setPlayhead(cur.activeFrameIndex);
       }
@@ -670,7 +691,7 @@ export function RadarMap(props: RadarMapProps) {
         const id = `${COMP_PREFIX}${i}`;
         const isCurrent = i === cur.activeFrameIndex;
         const hideForHires =
-          !cur.isPlaying &&
+          !compositePlaying &&
           activeFrame?.kind === 'observed' &&
           hiresLoadedRef.current;
         setLayerOpacity(id, isCurrent && !hideForHires ? rasterOpacity : 0);
@@ -679,7 +700,7 @@ export function RadarMap(props: RadarMapProps) {
         const showCa = i === cur.activeFrameIndex && cur.frames[i]?.kind !== 'hrrr';
         setLayerOpacity(caId, showCa ? rasterOpacity : 0);
       }
-      const wantHires = !cur.isPlaying && activeFrame?.kind === 'observed';
+      const wantHires = !compositePlaying && activeFrame?.kind === 'observed';
       setLayerOpacity(HIRES_ACTIVE, wantHires ? rasterOpacity : 0);
     };
     syncGpuVisibilityRef.current = syncGpuVisibility;
@@ -857,6 +878,12 @@ export function RadarMap(props: RadarMapProps) {
       let next: RadarQualityState;
       const activeCompId = `${COMP_PREFIX}${cur.activeFrameIndex}`;
       const activeFrame = cur.frames[cur.activeFrameIndex];
+      const singleWsrMode =
+        cur.proMode &&
+        cur.selectedStation !== null &&
+        cur.selectedStation.stationType === 'WSR-88D' &&
+        cur.level2Scans.length > 0;
+      const compositePlaying = cur.isPlaying && !singleWsrMode;
       const singleSiteActive =
         cur.proMode &&
         cur.selectedStation !== null &&
@@ -867,7 +894,7 @@ export function RadarMap(props: RadarMapProps) {
           ? cur.radarOpacity * 0.22
           : cur.radarOpacity;
 
-      if (cur.isPlaying) {
+      if (compositePlaying) {
         next = 'preview';
       } else if (activeFrame && activeFrame.kind !== 'observed') {
         const compLoaded = Boolean(map.getSource(activeCompId) && map.isSourceLoaded(activeCompId));
@@ -1140,10 +1167,15 @@ export function RadarMap(props: RadarMapProps) {
     syncIsobarLabelUnits(map, units);
   }, [units, theme]);
 
-  // 3c. Single Unified 60 FPS Playhead Engine (zero timer drift, zero backwards playhead snaps,
-  // strict 100%-complete contiguous frames, seamless Past -> Nowcast -> HRRR extension!)
+  const singleWsrMode =
+    proMode &&
+    selectedStation !== null &&
+    selectedStation.stationType === 'WSR-88D' &&
+    level2Scans.length > 0;
+
+  // 3c. Single Unified 60 FPS Composite Playhead Engine (paused automatically when looping a single-site WSR-88D dome!)
   useEffect(() => {
-    if (!isPlaying || frames.length <= 1) {
+    if (!isPlaying || singleWsrMode || frames.length <= 1) {
       return;
     }
     const gpu = gpuLayerRef.current;
@@ -1170,7 +1202,7 @@ export function RadarMap(props: RadarMapProps) {
     let rafId = 0;
 
     const tick = (now: number) => {
-      const dtMs = Math.min(50, Math.max(0, now - lastNow));
+      const dtMs = Math.min(250, Math.max(0, now - lastNow));
       lastNow = now;
 
       if (!document.hidden) {
@@ -1230,18 +1262,41 @@ export function RadarMap(props: RadarMapProps) {
 
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, [isPlaying, speed, frames.length, liquidFlow, compositeMode]);
+  }, [isPlaying, singleWsrMode, speed, frames.length, liquidFlow, compositeMode]);
 
   // 4. Synchronize single-site WebGL polar radar + FAA TDWR WMS + Range Rings
   useEffect(() => {
+    const ready = new Set<number>();
+    for (let i = 0; i < level2Scans.length; i++) {
+      if (level2Volumes[level2Scans[i].key]) ready.add(i);
+    }
+    l2RangeRef.current = computeContiguousLoopRange(
+      ready,
+      level2Scans.length,
+      Math.max(0, level2Scans.length - 1),
+    );
+
+    if (level2ActiveIndex !== l2LastEmittedRef.current) {
+      l2LastEmittedRef.current = level2ActiveIndex;
+      l2PlayheadRef.current = level2ActiveIndex;
+    }
+
     const map = mapRef.current;
     const polar = polarLayerRef.current;
     if (!map || !polar || !styleReadyRef.current) return;
-    syncSingleSiteLayers(map, anchorLayerRef.current, latestRef.current, polar);
+    const playhead =
+      isPlaying && singleWsrMode ? l2PlayheadRef.current : level2ActiveIndex;
+    syncSingleSiteLayers(map, anchorLayerRef.current, latestRef.current, polar, playhead);
   }, [
     proMode,
     selectedStation,
     level2Volume,
+    level2Scans,
+    level2Volumes,
+    level2ActiveIndex,
+    isPlaying,
+    singleWsrMode,
+    liquidFlow,
     selectedMoment,
     selectedElevationDeg,
     tdwrProduct,
@@ -1250,6 +1305,92 @@ export function RadarMap(props: RadarMapProps) {
     smoothRadar,
     overlays.rangeRings,
   ]);
+
+  // 4b. 60 FPS Single-Site NEXRAD Level II Polar Loop Engine
+  // Smoothly glides through the contiguous decoded S3 volume scans using PolarRadarLayer's
+  // bounded GPU texture ring buffer — zero blank frames, instant moment/tilt swaps during playback!
+  useEffect(() => {
+    if (!isPlaying || !singleWsrMode || level2Scans.length <= 1) {
+      return;
+    }
+    const polar = polarLayerRef.current;
+    const map = mapRef.current;
+    if (!polar || !map || !styleReadyRef.current) return;
+
+    const initRange = l2RangeRef.current;
+    if (initRange.count >= 2) {
+      if (l2PlayheadRef.current < initRange.start || l2PlayheadRef.current >= initRange.end) {
+        l2PlayheadRef.current = initRange.start;
+        if (l2LastEmittedRef.current !== initRange.start) {
+          l2LastEmittedRef.current = initRange.start;
+          latestRef.current.onLevel2FrameChange(initRange.start);
+        }
+      }
+      renderPolarLoopAtPlayhead(polar, latestRef.current, l2PlayheadRef.current);
+    }
+
+    let lastNow = performance.now();
+    let endHoldMs = 0;
+    let hasAdvancedOnce = false;
+    let rafId = 0;
+
+    const tick = (now: number) => {
+      const dtMs = Math.min(250, Math.max(0, now - lastNow));
+      lastNow = now;
+
+      if (!document.hidden) {
+        const range = l2RangeRef.current;
+        if (range.count >= 2) {
+          const frameDurationMs = 620 / Math.max(0.25, speed);
+          const holdDurationMs = 420 / Math.max(0.5, speed);
+
+          if (l2PlayheadRef.current < range.start) {
+            l2PlayheadRef.current = range.start;
+            endHoldMs = 0;
+          } else if (l2PlayheadRef.current >= range.end) {
+            if (!hasAdvancedOnce) {
+              l2PlayheadRef.current = range.start;
+              endHoldMs = 0;
+            } else {
+              l2PlayheadRef.current = range.end;
+              endHoldMs += dtMs;
+              if (endHoldMs >= holdDurationMs) {
+                endHoldMs = 0;
+                l2PlayheadRef.current = range.start;
+              }
+            }
+          } else {
+            endHoldMs = 0;
+            const next = l2PlayheadRef.current + dtMs / frameDurationMs;
+            if (next >= range.end) {
+              l2PlayheadRef.current = range.end;
+              endHoldMs = 0;
+            } else {
+              l2PlayheadRef.current = next;
+            }
+          }
+          hasAdvancedOnce = true;
+
+          const cur = latestRef.current;
+          renderPolarLoopAtPlayhead(polar, cur, l2PlayheadRef.current);
+
+          const floorIdx = Math.max(
+            0,
+            Math.min(cur.level2Scans.length - 1, Math.floor(l2PlayheadRef.current)),
+          );
+          if (floorIdx !== l2LastEmittedRef.current) {
+            l2LastEmittedRef.current = floorIdx;
+            cur.onLevel2FrameChange(floorIdx);
+          }
+        }
+      }
+
+      rafId = requestAnimationFrame(tick);
+    };
+
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [isPlaying, singleWsrMode, speed, level2Scans.length]);
 
   // 5. Synchronize GOES satellite, GLM lightning, NEXRAD storm tracks, NWS alerts, SPC outlooks, LSRs, Radar domes, User beacon, Selected pin
   useEffect(() => {
@@ -2082,6 +2223,12 @@ function syncCompositeLayers(
       : anchor;
 
   // Dim composite slightly when a single-site radar is actively overlaid in Pro mode
+  const singleWsrMode =
+    proMode &&
+    selectedStation !== null &&
+    selectedStation.stationType === 'WSR-88D' &&
+    props.level2Scans.length > 0;
+  const compositePlaying = isPlaying && !singleWsrMode;
   const singleSiteActive =
     proMode &&
     selectedStation !== null &&
@@ -2130,10 +2277,10 @@ function syncCompositeLayers(
           layout: {
             visibility:
               frame.kind === 'hrrr'
-                ? i === activeFrameIndex || isPlaying || futureEnabled
+                ? i === activeFrameIndex || compositePlaying || futureEnabled
                   ? 'visible'
                   : 'none'
-                : i === activeFrameIndex || loopPrimed || isPlaying
+                : i === activeFrameIndex || loopPrimed || compositePlaying
                   ? 'visible'
                   : 'none',
           },
@@ -2162,8 +2309,8 @@ function syncCompositeLayers(
     const shouldBeVisible = zoomInteracting
       ? i === activeFrameIndex
       : frame.kind === 'hrrr'
-        ? i === activeFrameIndex || isPlaying || futureEnabled
-        : i === activeFrameIndex || loopPrimed || isPlaying;
+        ? i === activeFrameIndex || compositePlaying || futureEnabled
+        : i === activeFrameIndex || loopPrimed || compositePlaying;
     const nextVis = shouldBeVisible ? 'visible' : 'none';
     if (map.getLayoutProperty(id, 'visibility') !== nextVis) {
       map.setLayoutProperty(id, 'visibility', nextVis);
@@ -2175,7 +2322,7 @@ function syncCompositeLayers(
 
   // 2. Progressive 512px Hi-Res Sharpening Layer (activates smoothly when paused on any observed frame!)
   const activeFrame = frames[activeFrameIndex];
-  const wantHires = !isPlaying && activeFrame != null && activeFrame.kind === 'observed';
+  const wantHires = !compositePlaying && activeFrame != null && activeFrame.kind === 'observed';
   if (wantHires && activeFrame) {
     const hiUrl = buildBaricTileUrl(
       compositeMode,
@@ -2278,7 +2425,10 @@ function syncCompositeLayers(
             type: 'raster',
             source: id,
             layout: {
-              visibility: i === activeFrameIndex || canadaLoopPrimed || isPlaying ? 'visible' : 'none',
+              visibility:
+                i === activeFrameIndex || canadaLoopPrimed || compositePlaying
+                  ? 'visible'
+                  : 'none',
             },
             paint: {
               'raster-opacity': 0,
@@ -2311,7 +2461,7 @@ function syncCompositeLayers(
       // Keep HTTP/1.1 ECCC GeoMet on active-frame-only until the user actually plays/scrubs the loop!
       const shouldBeVisible = zoomInteracting
         ? i === activeFrameIndex
-        : i === activeFrameIndex || canadaLoopPrimed || isPlaying;
+        : i === activeFrameIndex || canadaLoopPrimed || compositePlaying;
       const nextVis = shouldBeVisible ? 'visible' : 'none';
       if (map.getLayoutProperty(id, 'visibility') !== nextVis) {
         map.setLayoutProperty(id, 'visibility', nextVis);
@@ -2323,20 +2473,93 @@ function syncCompositeLayers(
   }
 }
 
-function syncSingleSiteLayers(
-  map: maplibregl.Map,
-  anchor: string | undefined,
-  props: RadarMapProps,
+function resolvePolarSweep(
+  volume: Level2Volume | null | undefined,
+  elevationDeg: number,
+  moment: SingleSiteProduct,
+): PolarSweepRef | null {
+  if (!volume) return null;
+  const tilt = selectSweepForMoment(volume, elevationDeg, moment);
+  const slice = tilt?.moments[moment];
+  if (!tilt || !slice) return null;
+  return { scanKey: volume.scanKey, tilt, slice };
+}
+
+function renderPolarLoopAtPlayhead(
   polar: PolarRadarLayer,
+  props: RadarMapProps,
+  playhead: number,
 ): void {
   const {
     proMode,
     selectedStation,
     level2Volume,
+    level2Scans,
+    level2Volumes,
     selectedMoment,
     selectedElevationDeg,
-    tdwrProduct,
     palette,
+    radarOpacity,
+    smoothRadar,
+    liquidFlow,
+    isPlaying,
+  } = props;
+
+  if (
+    !proMode ||
+    !selectedStation ||
+    selectedStation.stationType !== 'WSR-88D'
+  ) {
+    polar.setLoopFrame(null);
+    return;
+  }
+
+  const idxA = Math.max(0, Math.min(level2Scans.length - 1, Math.floor(playhead)));
+  const frac = Math.max(0, Math.min(1, playhead - idxA));
+  const scanA = level2Scans[idxA];
+  const volA = (scanA ? level2Volumes[scanA.key] : null) ?? level2Volume;
+  const sweepA = resolvePolarSweep(volA, selectedElevationDeg, selectedMoment);
+  if (!sweepA) {
+    polar.setLoopFrame(null);
+    return;
+  }
+
+  let sweepB: PolarSweepRef | null = null;
+  let mix = 0;
+  if (isPlaying && liquidFlow && frac > 0.001 && idxA + 1 < level2Scans.length) {
+    const scanB = level2Scans[idxA + 1];
+    const volB = scanB ? level2Volumes[scanB.key] : null;
+    sweepB = resolvePolarSweep(volB, selectedElevationDeg, selectedMoment);
+    if (sweepB) {
+      mix = frac;
+    }
+  }
+
+  polar.setLoopFrame({
+    stationId: selectedStation.id,
+    stationLat: selectedStation.lat,
+    stationLon: selectedStation.lon,
+    moment: selectedMoment,
+    sweepA,
+    sweepB,
+    mix,
+    palette,
+    opacity: radarOpacity,
+    smooth: smoothRadar,
+  });
+}
+
+function syncSingleSiteLayers(
+  map: maplibregl.Map,
+  anchor: string | undefined,
+  props: RadarMapProps,
+  polar: PolarRadarLayer,
+  playheadOverride?: number,
+): void {
+  const {
+    proMode,
+    selectedStation,
+    tdwrProduct,
     radarOpacity,
     smoothRadar,
     overlays,
@@ -2347,7 +2570,7 @@ function syncSingleSiteLayers(
     proMode && selectedStation !== null && selectedStation.stationType === 'TDWR';
 
   if (wantTdwr && selectedStation) {
-    polar.setSweep(null);
+    polar.setLoopFrame(null);
     const code = selectedStation.id.toLowerCase();
     const wmsUrl =
       `https://opengeo.ncep.noaa.gov/geoserver/${code}/${code}_${tdwrProduct}/ows` +
@@ -2389,36 +2612,12 @@ function syncSingleSiteLayers(
     if (map.getLayer(TDWR_LAYER)) map.removeLayer(TDWR_LAYER);
     if (map.getSource(TDWR_SOURCE)) map.removeSource(TDWR_SOURCE);
 
-    // WSR-88D native browser-decoded Level II WebGL Polar Renderer
-    if (
-      proMode &&
-      selectedStation &&
-      selectedStation.stationType === 'WSR-88D' &&
-      level2Volume
-    ) {
-      const tilt = selectSweepForMoment(
-        level2Volume,
-        selectedElevationDeg,
-        selectedMoment,
-      );
-      const slice = tilt?.moments[selectedMoment];
-      if (tilt && slice) {
-        polar.setSweep({
-          stationLat: selectedStation.lat,
-          stationLon: selectedStation.lon,
-          tilt,
-          moment: selectedMoment,
-          slice,
-          palette,
-          opacity: radarOpacity,
-          smooth: smoothRadar,
-        });
-      } else {
-        polar.setSweep(null);
-      }
-    } else {
-      polar.setSweep(null);
-    }
+    // WSR-88D native browser-decoded Level II WebGL Polar Renderer (static or 60 FPS loop!)
+    renderPolarLoopAtPlayhead(
+      polar,
+      props,
+      playheadOverride ?? props.level2ActiveIndex,
+    );
   }
 
   // Range rings around selected single-site radar dome
