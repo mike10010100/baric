@@ -360,44 +360,77 @@ self.onmessage = async (ev: MessageEvent<TileWorkerRequest>) => {
     const maskClassField = new Uint8Array(pixelCount);
     const maskFloorField = new Uint8Array(pixelCount);
     let anyData = false;
-    let anyFailed = false;
+    let anyPrimaryOk = false;
+    let anyPrimaryFailed = false;
 
-    for (let tIdx = 0; tIdx < tasks.length; tIdx++) {
-      const entry = results[tIdx];
-      const task = tasks[tIdx];
-      if (!entry.ok && !task.isPrecipMask) anyFailed = true;
-      const buf = entry.pixels;
-      if (!buf) continue;
+    // Pass 1: high-resolution ground radars & precip masks first; Pass 2: global satellite fallback
+    // ONLY on pixels where no ground radar reported echoes (keeps 1km/250m ground radar crisp!)
+    const passOrder = [false, true];
+    for (const fallbackPass of passOrder) {
+      for (let tIdx = 0; tIdx < tasks.length; tIdx++) {
+        const task = tasks[tIdx];
+        if (Boolean(task.isFallback) !== fallbackPass) continue;
+        const entry = results[tIdx];
+        if (!task.isPrecipMask && !task.isFallback) {
+          if (entry.ok) anyPrimaryOk = true;
+          else anyPrimaryFailed = true;
+        }
+        const buf = entry.pixels;
+        if (!buf) continue;
 
-      if (task.isPrecipMask) {
-        const packedLut = getPackedDecoderLut(task.decoder as PackedDecoderKind);
-        const allowFloor = task.decoder === 'eccc-sfcptype-mask';
-        for (let p = 0; p < pixelCount; p++) {
-          const o = p * 4;
-          if (buf[o + 3] < 40) continue;
-          const r = buf[o];
-          const g = buf[o + 1];
-          const b = buf[o + 2];
-          if (r < 12 && g < 12 && b < 12) continue;
-          const decoded = packedLut[((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3)];
-          const cls = (decoded >> PRECIP_CLASS_SHIFT) & 3;
-          if (cls > 0) {
-            maskClassField[p] = cls;
-            if (allowFloor) {
-              const floorVal = decoded & PRECIP_INTENSITY_MASK;
-              if (floorVal > maskFloorField[p]) {
-                maskFloorField[p] = floorVal;
-                anyData = true;
+        if (task.isPrecipMask) {
+          const packedLut = getPackedDecoderLut(task.decoder as PackedDecoderKind);
+          const allowFloor = task.decoder === 'eccc-sfcptype-mask';
+          for (let p = 0; p < pixelCount; p++) {
+            const o = p * 4;
+            if (buf[o + 3] < 40) continue;
+            const r = buf[o];
+            const g = buf[o + 1];
+            const b = buf[o + 2];
+            if (r < 12 && g < 12 && b < 12) continue;
+            const decoded = packedLut[((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3)];
+            const cls = (decoded >> PRECIP_CLASS_SHIFT) & 3;
+            if (cls > 0) {
+              maskClassField[p] = cls;
+              if (allowFloor) {
+                const floorVal = decoded & PRECIP_INTENSITY_MASK;
+                if (floorVal > maskFloorField[p]) {
+                  maskFloorField[p] = floorVal;
+                  anyData = true;
+                }
               }
             }
           }
+          continue;
         }
-        continue;
-      }
 
-      if (task.isMultiClass) {
-        const packedLut = getPackedDecoderLut(task.decoder as PackedDecoderKind);
+        if (task.isMultiClass) {
+          const packedLut = getPackedDecoderLut(task.decoder as PackedDecoderKind);
+          for (let p = 0; p < pixelCount; p++) {
+            const o = p * 4;
+            const a = buf[o + 3];
+            if (a < 18) continue;
+            const r = buf[o];
+            const g = buf[o + 1];
+            const b = buf[o + 2];
+            if (r < 12 && g < 12 && b < 12) continue;
+            const decoded = packedLut[((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3)];
+            let v63 = decoded & PRECIP_INTENSITY_MASK;
+            if (v63 === 0) continue;
+            if (a < 220) v63 = Math.round((v63 * a) / 220);
+            if (v63 > intensityField[p]) {
+              intensityField[p] = v63;
+              classField[p] = (decoded >> PRECIP_CLASS_SHIFT) & 3;
+              anyData = true;
+            }
+          }
+          continue;
+        }
+
+        const lut = getAgencyDecoderLut(task.decoder);
+        const taskClass = task.isSnow ? PRECIP_SNOW : PRECIP_RAIN;
         for (let p = 0; p < pixelCount; p++) {
+          if (fallbackPass && intensityField[p] > 0) continue;
           const o = p * 4;
           const a = buf[o + 3];
           if (a < 18) continue;
@@ -405,40 +438,20 @@ self.onmessage = async (ev: MessageEvent<TileWorkerRequest>) => {
           const g = buf[o + 1];
           const b = buf[o + 2];
           if (r < 12 && g < 12 && b < 12) continue;
-          const decoded = packedLut[((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3)];
-          let v63 = decoded & PRECIP_INTENSITY_MASK;
-          if (v63 === 0) continue;
-          if (a < 220) v63 = Math.round((v63 * a) / 220);
+          let v255 = lut[((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3)];
+          if (v255 === 0) continue;
+          if (a < 220) v255 = Math.round((v255 * a) / 220);
+          const v63 = Math.min(63, Math.round((v255 / 255) * 63));
           if (v63 > intensityField[p]) {
             intensityField[p] = v63;
-            classField[p] = (decoded >> PRECIP_CLASS_SHIFT) & 3;
+            classField[p] = taskClass;
             anyData = true;
           }
         }
-        continue;
-      }
-
-      const lut = getAgencyDecoderLut(task.decoder);
-      const taskClass = task.isSnow ? PRECIP_SNOW : PRECIP_RAIN;
-      for (let p = 0; p < pixelCount; p++) {
-        const o = p * 4;
-        const a = buf[o + 3];
-        if (a < 18) continue;
-        const r = buf[o];
-        const g = buf[o + 1];
-        const b = buf[o + 2];
-        if (r < 12 && g < 12 && b < 12) continue;
-        let v255 = lut[((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3)];
-        if (v255 === 0) continue;
-        if (a < 220) v255 = Math.round((v255 * a) / 220);
-        const v63 = Math.min(63, Math.round((v255 / 255) * 63));
-        if (v63 > intensityField[p]) {
-          intensityField[p] = v63;
-          classField[p] = taskClass;
-          anyData = true;
-        }
       }
     }
+
+    const anyFailed = anyPrimaryFailed && !anyPrimaryOk;
 
     if (!anyData) {
       postEmpty(msg.id, !anyFailed);

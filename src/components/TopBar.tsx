@@ -534,12 +534,12 @@ export function TopBar(props: TopBarProps) {
           <span className="hide-sm">Isobars</span>
         </button>
 
-        {/* Live NWS Alerts toggle */}
+        {/* Live Multi-Agency Weather Alerts toggle */}
         <button
           type="button"
           className={`action-btn alerts-btn ${alertsEnabled ? 'is-on' : ''}`}
           onClick={onToggleAlerts}
-          title="Toggle live NWS Weather Warning polygons"
+          title="Toggle live Weather Alerts (US NWS · Canada ECCC · MET Norway)"
           aria-pressed={alertsEnabled}
         >
           <AlertTriangle size={15} aria-hidden="true" />

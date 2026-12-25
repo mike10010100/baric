@@ -14,7 +14,7 @@ import { getUniqueElevations } from './nexrad/level2Parser';
 import type { WorkerRequest, WorkerResponse } from './nexrad/level2Worker';
 import type { Level2ScanRef } from './nexrad/s3Client';
 import {
-  fetchActiveNwsAlerts,
+  fetchAllActiveAlerts,
   fetchLocalStormReports,
   fetchSpcDay1Outlook,
   findAlertsAtPoint,
@@ -26,6 +26,7 @@ import {
   buildForecastFrames,
   buildInitialTimeline,
   fetchHrrrMetadata,
+  fetchJmaTargetTimes,
   fetchRadarTimeline,
   type HrrrRunMeta,
 } from './providers/registry';
@@ -175,7 +176,11 @@ export function App() {
   const [radarOpacity, setRadarOpacity] = useState(0.84);
   const [smoothRadar, setSmoothRadar] = useState(true);
   const [activeRegionId, setActiveRegionId] = useState<string>(
-    initialUrl.compositeMode === 'europe-beta' ? 'europe' : 'north-america',
+    initialUrl.compositeMode === 'europe-beta'
+      ? 'europe'
+      : initialUrl.compositeMode === 'japan-jma'
+        ? 'japan'
+        : 'north-america',
   );
   const [cameraCommand, setCameraCommand] = useState<CameraCommand | null>(null);
   const [cameraView, setCameraView] = useState<CameraView>(initialCamera);
@@ -433,20 +438,21 @@ export function App() {
     } finally {
       if (clearCache) setTimelineLoading(false);
     }
-    fetchActiveNwsAlerts()
+    fetchAllActiveAlerts()
       .then((bundle) => {
         setAlertsList(bundle.alerts);
         setAlertsGeoJson(bundle.geojson);
       })
       .catch(() => {
-        // Silently degrade if NWS is temporarily unavailable
+        // Silently degrade if alert feeds are temporarily unavailable
       });
+    void fetchJmaTargetTimes(clearCache);
   }, []);
 
   useEffect(() => {
-    // Load alerts & stations immediately in parallel with live radar tiles
+    // Load multi-agency alerts (US NWS + Canada ECCC + MET Norway) & stations in parallel
     loadRadarStations().then(setStations);
-    fetchActiveNwsAlerts()
+    fetchAllActiveAlerts()
       .then((bundle) => {
         setAlertsList(bundle.alerts);
         setAlertsGeoJson(bundle.geojson);
@@ -928,6 +934,9 @@ export function App() {
     userInteractedCameraRef.current = true;
     urlDirtyRef.current = true;
     setActiveRegionId(region.id);
+    if (region.id === 'japan' || region.id === 'global') {
+      void fetchJmaTargetTimes();
+    }
     if (region.suggestedComposite) {
       setCompositeMode(region.suggestedComposite);
       setIsPlaying(false);
@@ -1111,13 +1120,14 @@ export function App() {
       return `${selectedStation.id} · NEXRAD L2`;
     }
     const labels: Record<CompositeMode, string> = {
-      unified: 'N. America + EU · 1 km Live',
+      unified: 'Global · Radar + Sat Live',
       'canada-eccc': 'Canada · ECCC 1 km',
       'na-eccc': 'ECCC N. America · 1 km',
       'us-noaa': 'NOAA OpenGeo · US QC',
       'us-ptype': 'NOAA · Precip Type',
       'us-iem': 'IEM · US NEXRAD N0Q',
-      'europe-beta': 'Europe · DWD + FMI Beta',
+      'europe-beta': 'Europe · DWD · KNMI · FMI',
+      'japan-jma': 'Japan · JMA 250 m Live',
     };
     return labels[compositeMode];
   }, [
@@ -1300,7 +1310,11 @@ export function App() {
             setCanadaLoopPrimed(false);
             if (m === 'europe-beta') {
               setActiveRegionId('europe');
-              setCameraCommand({ center: [14.5, 55.2], zoom: 4.45, nonce: Date.now() });
+              setCameraCommand({ center: [10.5, 52.8], zoom: 4.35, nonce: Date.now() });
+            } else if (m === 'japan-jma') {
+              setActiveRegionId('japan');
+              void fetchJmaTargetTimes();
+              setCameraCommand({ center: [137.5, 36.2], zoom: 5.1, nonce: Date.now() });
             }
           }}
           palette={palette}

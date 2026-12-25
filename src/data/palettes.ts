@@ -527,18 +527,47 @@ const NWS_BREF_TABLE: AgencyStop[] = [
   { r: 253, g: 253, b: 253, intensity: 1.0 },
 ];
 
-// DWD Germany & FMI Finland European precip RGB table
+// DWD Germany, KNMI Netherlands (precip-rainbow) & FMI Finland European precip RGB table
 const EUROPE_PRECIP_TABLE: AgencyStop[] = [
-  { r: 130, g: 210, b: 255, intensity: 0.16 },
-  { r: 0, g: 170, b: 255, intensity: 0.28 },
-  { r: 0, g: 110, b: 255, intensity: 0.38 },
-  { r: 0, g: 210, b: 120, intensity: 0.46 },
-  { r: 0, g: 170, b: 40, intensity: 0.54 },
-  { r: 255, g: 240, b: 0, intensity: 0.66 },
+  { r: 0, g: 0, b: 255, intensity: 0.14 },
+  { r: 130, g: 210, b: 255, intensity: 0.18 },
+  { r: 0, g: 155, b: 255, intensity: 0.27 },
+  { r: 0, g: 245, b: 245, intensity: 0.36 },
+  { r: 0, g: 210, b: 100, intensity: 0.45 },
+  { r: 0, g: 215, b: 0, intensity: 0.52 },
+  { r: 255, g: 240, b: 0, intensity: 0.65 },
   { r: 255, g: 165, b: 0, intensity: 0.76 },
-  { r: 255, g: 50, b: 0, intensity: 0.86 },
+  { r: 255, g: 40, b: 0, intensity: 0.87 },
   { r: 200, g: 0, b: 130, intensity: 0.94 },
   { r: 255, g: 0, b: 255, intensity: 1.0 },
+];
+
+// Official Japan Meteorological Agency (JMA) 250m High-Resolution Precipitation Nowcast (hrpns)
+// Exact 8-level rainfall ramp verified from live jma.go.jp tiles (<1 -> >=80 mm/h)
+const JMA_HRPNS_TABLE: AgencyStop[] = [
+  { r: 242, g: 242, b: 255, intensity: 0.16 }, // < 1 mm/h
+  { r: 160, g: 210, b: 255, intensity: 0.28 }, // 1-5 mm/h
+  { r: 33, g: 140, b: 255, intensity: 0.41 },  // 5-10 mm/h
+  { r: 0, g: 65, b: 255, intensity: 0.52 },    // 10-20 mm/h
+  { r: 250, g: 245, b: 0, intensity: 0.64 },   // 20-30 mm/h
+  { r: 255, g: 153, b: 0, intensity: 0.76 },   // 30-50 mm/h
+  { r: 255, g: 40, b: 0, intensity: 0.88 },    // 50-80 mm/h
+  { r: 180, g: 0, b: 104, intensity: 0.98 },   // >= 80 mm/h
+];
+
+// NOAA CMORPH2 Global 1-Hour Satellite-Merged Precipitation (c2accum1hr via UW-Madison SSEC RealEarth)
+// Exact 10-level ramp verified from live RealEarth tiles (60S-60N global fallback)
+const CMORPH2_GLOBAL_TABLE: AgencyStop[] = [
+  { r: 101, g: 222, b: 251, intensity: 0.20 },
+  { r: 72, g: 163, b: 182, intensity: 0.29 },
+  { r: 117, g: 249, b: 87, intensity: 0.39 },
+  { r: 83, g: 181, b: 53, intensity: 0.48 },
+  { r: 255, g: 253, b: 84, intensity: 0.58 },
+  { r: 222, g: 204, b: 68, intensity: 0.67 },
+  { r: 154, g: 121, b: 38, intensity: 0.75 },
+  { r: 147, g: 50, b: 21, intensity: 0.83 },
+  { r: 170, g: 34, b: 23, intensity: 0.91 },
+  { r: 169, g: 50, b: 246, intensity: 0.99 },
 ];
 
 export type AgencyDecoderKind =
@@ -547,6 +576,8 @@ export type AgencyDecoderKind =
   | 'opengeo-bref'
   | 'nws-bref'
   | 'europe'
+  | 'jma-hrpns'
+  | 'cmorph2-global'
   | 'hrrr-refp'
   | 'noaa-ptype-mask'
   | 'eccc-sfcptype-mask';
@@ -556,7 +587,9 @@ export type ScalarDecoderKind =
   | 'eccc-snow'
   | 'opengeo-bref'
   | 'nws-bref'
-  | 'europe';
+  | 'europe'
+  | 'jma-hrpns'
+  | 'cmorph2-global';
 
 export type PackedDecoderKind =
   | 'hrrr-refp'
@@ -569,6 +602,8 @@ const DECODER_TABLES: Record<ScalarDecoderKind, AgencyStop[]> = {
   'opengeo-bref': OPENGEO_BREF_TABLE,
   'nws-bref': NWS_BREF_TABLE,
   europe: EUROPE_PRECIP_TABLE,
+  'jma-hrpns': JMA_HRPNS_TABLE,
+  'cmorph2-global': CMORPH2_GLOBAL_TABLE,
 };
 
 interface PackedRgbStop {

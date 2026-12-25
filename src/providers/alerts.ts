@@ -3,17 +3,26 @@ import type { WeatherAlertFeature } from '../types/radar';
 export function classifyAlertColor(event: string): string {
   const e = event.toLowerCase();
   if (e.includes('tornado warning')) return '#ff1e56';
-  if (e.includes('tornado watch')) return '#f43f5e';
+  if (e.includes('tornado')) return '#f43f5e';
   if (e.includes('severe thunderstorm warning')) return '#f59e0b';
-  if (e.includes('severe thunderstorm watch')) return '#fbbf24';
-  if (e.includes('flash flood warning') || e.includes('flash flood emergency')) return '#10b981';
-  if (e.includes('flood')) return '#34d399';
-  if (e.includes('blizzard') || e.includes('ice storm')) return '#c084fc';
-  if (e.includes('winter storm') || e.includes('winter weather') || e.includes('lake effect snow')) return '#38bdf8';
-  if (e.includes('hurricane') || e.includes('tropical storm')) return '#ec4899';
-  if (e.includes('red flag') || e.includes('fire')) return '#fb7185';
-  if (e.includes('wind') || e.includes('gale')) return '#a3e635';
-  if (e.includes('marine') || e.includes('coastal') || e.includes('surf')) return '#22d3ee';
+  if (e.includes('severe thunderstorm') || e.includes('thunderstorm') || e.includes('lightning')) return '#fbbf24';
+  if (e.includes('flash flood') || e.includes('flood') || e.includes('rainfall')) return '#10b981';
+  if (e.includes('blizzard') || e.includes('ice storm') || e.includes('freezing rain') || e.includes('freezing drizzle')) return '#c084fc';
+  if (
+    e.includes('winter storm') ||
+    e.includes('winter weather') ||
+    e.includes('snow') ||
+    e.includes('cold') ||
+    e.includes('arctic') ||
+    e.includes('ice') ||
+    e.includes('avalanche')
+  ) {
+    return '#38bdf8';
+  }
+  if (e.includes('hurricane') || e.includes('tropical') || e.includes('typhoon') || e.includes('polar low')) return '#ec4899';
+  if (e.includes('red flag') || e.includes('fire') || e.includes('heat')) return '#fb7185';
+  if (e.includes('wind') || e.includes('gale') || e.includes('squall') || e.includes('storm')) return '#a3e635';
+  if (e.includes('marine') || e.includes('coastal') || e.includes('surf') || e.includes('surge')) return '#22d3ee';
   return '#94a3b8';
 }
 
@@ -87,6 +96,213 @@ export async function fetchActiveNwsAlerts(): Promise<AlertsBundle> {
       },
     });
   }
+
+  return {
+    alerts,
+    geojson: {
+      type: 'FeatureCollection',
+      features: geoFeatures,
+    },
+  };
+}
+
+function titleCase(s: string): string {
+  return s
+    .trim()
+    .split(/\s+/)
+    .map((w) => (w.length > 0 ? w[0].toUpperCase() + w.slice(1) : w))
+    .join(' ');
+}
+
+function fetchWithTimeout(url: string, init: RequestInit = {}, timeoutMs = 7500): Promise<Response> {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  return fetch(url, { ...init, signal: ctrl.signal }).finally(() => clearTimeout(timer));
+}
+
+interface RawEcccAlertFeature {
+  id?: string;
+  geometry?: GeoJSON.Geometry | null;
+  properties?: {
+    alert_type?: string;
+    alert_name_en?: string;
+    alert_short_name_en?: string;
+    alert_text_en?: string;
+    feature_name_en?: string;
+    province?: string;
+    status_en?: string;
+    risk_colour_en?: string | null;
+    publication_datetime?: string | null;
+    expiration_datetime?: string | null;
+    validity_datetime?: string | null;
+  };
+}
+
+/**
+ * Fetches live official Canada weather warnings & watches directly from ECCC OGC API
+ * (`api.weather.gc.ca`, `Access-Control-Allow-Origin: *`).
+ */
+export async function fetchActiveEcccAlerts(): Promise<WeatherAlertFeature[]> {
+  const urls = [
+    'https://api.weather.gc.ca/collections/weather-alerts/items?f=json&limit=250&alert_type=warning',
+    'https://api.weather.gc.ca/collections/weather-alerts/items?f=json&limit=60&alert_type=watch',
+  ];
+  const responses = await Promise.allSettled(
+    urls.map((u) => fetchWithTimeout(u, { headers: { Accept: 'application/geo+json, application/json' } })),
+  );
+
+  const alerts: WeatherAlertFeature[] = [];
+  const seen = new Set<string>();
+  const nowMs = Date.now();
+
+  for (const r of responses) {
+    if (r.status !== 'fulfilled' || !r.value.ok) continue;
+    const data = (await r.value.json()) as { features?: RawEcccAlertFeature[] };
+    for (const raw of data.features ?? []) {
+      const p = raw.properties;
+      if (!raw.geometry || !p) continue;
+      if (String(p.status_en ?? '').toLowerCase() === 'ended') continue;
+      if (p.expiration_datetime) {
+        const expMs = Date.parse(p.expiration_datetime);
+        if (Number.isFinite(expMs) && expMs < nowMs) continue;
+      }
+
+      const rawName = p.alert_name_en || p.alert_short_name_en || 'Weather Alert';
+      const event = titleCase(rawName);
+      const area = p.feature_name_en
+        ? `${p.feature_name_en}${p.province ? `, ${p.province}` : ''}`
+        : p.province ?? 'Canada';
+      const id = `eccc-${raw.id ?? `${event}-${area}`}`;
+      if (seen.has(id)) continue;
+      seen.add(id);
+
+      const lower = event.toLowerCase();
+      const alertType = String(p.alert_type ?? '').toLowerCase();
+      const risk = String(p.risk_colour_en ?? '').toLowerCase();
+      const severity: WeatherAlertFeature['severity'] =
+        risk === 'red' || lower.includes('tornado') || lower.includes('hurricane')
+          ? 'Extreme'
+          : alertType === 'warning' || risk === 'orange'
+            ? 'Severe'
+            : alertType === 'watch' || risk === 'yellow'
+              ? 'Moderate'
+              : 'Minor';
+
+      alerts.push({
+        id,
+        event,
+        severity,
+        urgency: alertType === 'warning' ? 'Immediate' : 'Expected',
+        certainty: alertType === 'warning' ? 'Observed' : 'Likely',
+        headline: `${event} in effect for ${area}`,
+        description: p.alert_text_en ?? `${event} issued by Environment and Climate Change Canada.`,
+        instruction: null,
+        areaDesc: area,
+        senderName: 'Environment and Climate Change Canada',
+        onset: p.validity_datetime ?? p.publication_datetime ?? null,
+        expires: p.expiration_datetime ?? null,
+        categoryColor: classifyAlertColor(event),
+        geometry: raw.geometry,
+      });
+    }
+  }
+  return alerts;
+}
+
+interface RawMetNorwayFeature {
+  geometry?: GeoJSON.Geometry | null;
+  properties?: {
+    id?: string;
+    event?: string;
+    eventAwarenessName?: string;
+    title?: string;
+    area?: string;
+    description?: string;
+    instruction?: string;
+    consequences?: string;
+    severity?: string;
+    certainty?: string;
+    awareness_level?: string;
+    eventEndingTime?: string;
+  };
+}
+
+/**
+ * Fetches live official Norway & Nordic Marine CAP alerts from MET Norway MetAlerts
+ * (`api.met.no`, `Access-Control-Allow-Origin: *`, English CAP feed).
+ */
+export async function fetchActiveMetNorwayAlerts(): Promise<WeatherAlertFeature[]> {
+  const res = await fetchWithTimeout(
+    'https://api.met.no/weatherapi/metalerts/2.0/current.json?lang=en',
+    { headers: { Accept: 'application/json' } },
+  );
+  if (!res.ok) return [];
+  const data = (await res.json()) as { features?: RawMetNorwayFeature[] };
+  const alerts: WeatherAlertFeature[] = [];
+
+  for (const raw of data.features ?? []) {
+    const p = raw.properties;
+    if (!raw.geometry || !p) continue;
+    const event = titleCase(p.eventAwarenessName || p.event || 'Weather Warning');
+    const sevRaw = String(p.severity ?? '').toLowerCase();
+    const levelRaw = String(p.awareness_level ?? '').toLowerCase();
+    const severity: WeatherAlertFeature['severity'] =
+      sevRaw === 'extreme' || levelRaw.includes('red')
+        ? 'Extreme'
+        : sevRaw === 'severe' || levelRaw.includes('orange')
+          ? 'Severe'
+          : sevRaw === 'moderate' || levelRaw.includes('yellow')
+            ? 'Moderate'
+            : 'Minor';
+
+    const descParts = [p.description, p.consequences].filter(Boolean);
+    alerts.push({
+      id: `metno-${p.id ?? crypto.randomUUID()}`,
+      event,
+      severity,
+      urgency: severity === 'Extreme' || severity === 'Severe' ? 'Immediate' : 'Expected',
+      certainty: p.certainty ?? 'Likely',
+      headline: p.title ?? `${event}${p.area ? ` — ${p.area}` : ''}`,
+      description: descParts.join('\n\n') || event,
+      instruction: p.instruction ?? null,
+      areaDesc: p.area ?? 'Norway / Nordic Region',
+      senderName: 'MET Norway (MetAlerts)',
+      onset: null,
+      expires: p.eventEndingTime ?? null,
+      categoryColor: classifyAlertColor(event),
+      geometry: raw.geometry,
+    });
+  }
+  return alerts;
+}
+
+/**
+ * Fetches live severe-weather warning polygons in parallel across US NWS, Canada ECCC,
+ * and MET Norway MetAlerts. Every agency degrades gracefully on timeout without blocking others.
+ */
+export async function fetchAllActiveAlerts(): Promise<AlertsBundle> {
+  const [nwsRes, ecccRes, metNoRes] = await Promise.allSettled([
+    fetchActiveNwsAlerts(),
+    fetchActiveEcccAlerts(),
+    fetchActiveMetNorwayAlerts(),
+  ]);
+
+  const alerts: WeatherAlertFeature[] = [];
+  if (nwsRes.status === 'fulfilled') alerts.push(...nwsRes.value.alerts);
+  if (ecccRes.status === 'fulfilled') alerts.push(...ecccRes.value);
+  if (metNoRes.status === 'fulfilled') alerts.push(...metNoRes.value);
+
+  const geoFeatures: GeoJSON.Feature[] = alerts.map((alert) => ({
+    type: 'Feature',
+    geometry: alert.geometry,
+    properties: {
+      id: alert.id,
+      event: alert.event,
+      severity: alert.severity,
+      color: alert.categoryColor,
+      headline: alert.headline,
+    },
+  }));
 
   return {
     alerts,

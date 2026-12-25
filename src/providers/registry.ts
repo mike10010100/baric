@@ -18,6 +18,8 @@ export interface UpstreamTileTask {
   isPrecipMask?: boolean;
   /** True when a single upstream PNG encodes BOTH continuous intensity AND 4-class precip type (e.g. HRRR REFP) */
   isMultiClass?: boolean;
+  /** True for lower-resolution global satellite fallback layers (only paints pixels where ground radar is empty) */
+  isFallback?: boolean;
   passthrough?: boolean;
   clipToCanada?: boolean;
 }
@@ -94,7 +96,16 @@ export const RADAR_PROVIDERS: RadarProviderInfo[] = [
     region: 'Central Europe',
     bounds: { west: 3.5, south: 46.0, east: 17.5, north: 56.2 },
     resolution: '1 km · 5 min',
-    status: 'beta',
+    status: 'live',
+  },
+  {
+    id: 'knmi-netherlands',
+    name: 'Netherlands / Benelux Radar (ADAGUC)',
+    agency: 'KNMI Royal Netherlands Met. Institute',
+    region: 'Benelux · North Sea',
+    bounds: { west: 0.0, south: 49.0, east: 10.5, north: 55.8 },
+    resolution: '1 km · 5 min',
+    status: 'live',
   },
   {
     id: 'fmi-finland',
@@ -103,7 +114,25 @@ export const RADAR_PROVIDERS: RadarProviderInfo[] = [
     region: 'Northern Europe',
     bounds: { west: 17.0, south: 58.0, east: 34.0, north: 71.0 },
     resolution: '1 km · 5 min',
-    status: 'beta',
+    status: 'live',
+  },
+  {
+    id: 'jma-japan',
+    name: 'Japan High-Res Precipitation Nowcast',
+    agency: 'Japan Meteorological Agency (JMA)',
+    region: 'Japan · East Asia',
+    bounds: { west: 118.0, south: 20.0, east: 150.0, north: 48.0 },
+    resolution: '250 m · 5 min',
+    status: 'live',
+  },
+  {
+    id: 'cmorph2-global',
+    name: 'Global Satellite-Merged Precip (CMORPH2)',
+    agency: 'NOAA CPC · UW-Madison SSEC RealEarth',
+    region: 'Global 60°S–60°N Fallback',
+    bounds: { west: -180.0, south: -60.0, east: 180.0, north: 60.0 },
+    resolution: '8 km · 1 hr Global',
+    status: 'live',
   },
 ];
 
@@ -130,6 +159,109 @@ export function tileToGeoBounds(z: number, x: number, y: number): GeoBounds {
 
 function intersects(a: GeoBounds, b: GeoBounds): boolean {
   return a.west < b.east && a.east > b.west && a.south < b.north && a.north > b.south;
+}
+
+function isContainedIn(inner: GeoBounds, outer: GeoBounds): boolean {
+  return (
+    inner.west >= outer.west &&
+    inner.east <= outer.east &&
+    inner.south >= outer.south &&
+    inner.north <= outer.north
+  );
+}
+
+interface JmaTimeEntry {
+  basetime: string;
+  validtime: string;
+  ms: number;
+}
+
+let jmaTimesCache: JmaTimeEntry[] = [];
+let jmaManifestFetchedAtMs = 0;
+let jmaManifestInflight: Promise<void> | null = null;
+
+function formatJmaStamp(ms: number): string {
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return (
+    `${d.getUTCFullYear()}${pad(d.getUTCMonth() + 1)}${pad(d.getUTCDate())}` +
+    `${pad(d.getUTCHours())}${pad(d.getUTCMinutes())}${pad(d.getUTCSeconds())}`
+  );
+}
+
+function parseJmaStamp(stamp: string): number {
+  if (stamp.length !== 14) return NaN;
+  const iso =
+    `${stamp.slice(0, 4)}-${stamp.slice(4, 6)}-${stamp.slice(6, 8)}T` +
+    `${stamp.slice(8, 10)}:${stamp.slice(10, 12)}:${stamp.slice(12, 14)}Z`;
+  return Date.parse(iso);
+}
+
+/**
+ * Fetches live Japan Meteorological Agency (JMA) 5-minute High-Resolution Precipitation Nowcast
+ * manifest (`Access-Control-Allow-Origin: *`, 37 historical 5-min timestamps spanning 3 hours).
+ */
+export function fetchJmaTargetTimes(force = false): Promise<void> {
+  if (!force && jmaTimesCache.length > 0 && Date.now() - jmaManifestFetchedAtMs < 180_000) {
+    return Promise.resolve();
+  }
+  if (jmaManifestInflight) return jmaManifestInflight;
+  jmaManifestInflight = (async () => {
+    try {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), 5000);
+      const res = await fetch(
+        'https://www.jma.go.jp/bosai/jmatile/data/nowc/targetTimes_N1.json',
+        { mode: 'cors', signal: ctrl.signal },
+      );
+      clearTimeout(t);
+      if (!res.ok) return;
+      const list = (await res.json()) as Array<{ basetime?: string; validtime?: string }>;
+      const parsed: JmaTimeEntry[] = [];
+      for (const item of list) {
+        if (!item.basetime || !item.validtime) continue;
+        const ms = parseJmaStamp(item.validtime);
+        if (!Number.isFinite(ms)) continue;
+        parsed.push({ basetime: item.basetime, validtime: item.validtime, ms });
+      }
+      if (parsed.length > 0) {
+        parsed.sort((a, b) => b.ms - a.ms);
+        jmaTimesCache = parsed;
+        jmaManifestFetchedAtMs = Date.now();
+      }
+    } catch {
+      // Graceful fallback to deterministic 5-min UTC snapping below
+    } finally {
+      jmaManifestInflight = null;
+    }
+  })();
+  return jmaManifestInflight;
+}
+
+function resolveJmaStamp(timeIso: string): { basetime: string; validtime: string } {
+  const targetMs = timeIso ? Date.parse(timeIso.split('/')[0]) : NaN;
+  if (jmaTimesCache.length > 0) {
+    if (!Number.isFinite(targetMs)) {
+      return { basetime: jmaTimesCache[0].basetime, validtime: jmaTimesCache[0].validtime };
+    }
+    let best = jmaTimesCache[0];
+    let bestDiff = Math.abs(best.ms - targetMs);
+    for (let i = 1; i < jmaTimesCache.length; i++) {
+      const diff = Math.abs(jmaTimesCache[i].ms - targetMs);
+      if (diff < bestDiff) {
+        best = jmaTimesCache[i];
+        bestDiff = diff;
+      }
+    }
+    return { basetime: best.basetime, validtime: best.validtime };
+  }
+  // Deterministic 5-min fallback before manifest resolves (5-min safety lag behind UTC clock)
+  const stepMs = 5 * 60 * 1000;
+  const fallbackMs = Number.isFinite(targetMs)
+    ? Math.floor(targetMs / stepMs) * stepMs
+    : Math.floor((Date.now() - 5 * 60 * 1000) / stepMs) * stepMs;
+  const stamp = formatJmaStamp(fallbackMs);
+  return { basetime: stamp, validtime: stamp };
 }
 
 function buildWmsUrl(
@@ -160,12 +292,33 @@ const BOUNDS = {
   ecccNA: { west: -170.32, south: 16.93, east: -50.0, north: 67.19 },
   canadaOnly: { west: -142.0, south: 41.6, east: -50.0, north: 67.19 },
   usConus: { west: -129.0, south: 21.5, east: -64.5, north: 51.5 },
+  naGround: { west: -129.0, south: 21.5, east: -64.5, north: 66.0 },
   alaska: { west: -178.0, south: 51.0, east: -128.0, north: 72.0 },
   hawaii: { west: -162.5, south: 17.5, east: -153.5, north: 24.0 },
   carib: { west: -70.5, south: 15.0, east: -62.5, north: 21.5 },
   dwd: { west: 3.5, south: 46.0, east: 17.5, north: 56.2 },
+  knmi: { west: 0.0, south: 49.0, east: 10.5, north: 55.8 },
   fmi: { west: 17.0, south: 58.0, east: 34.0, north: 71.0 },
+  jma: { west: 118.0, south: 20.0, east: 150.0, north: 48.0 },
+  globalCmorph: { west: -180.0, south: -60.0, east: 180.0, north: 60.0 },
 };
+
+/**
+ * Returns true when a Web Mercator tile lies 100% inside a high-resolution ground radar domain,
+ * so zoomed-in North America / Europe / Japan views make zero unnecessary CMORPH2 fallback requests.
+ */
+function isFullyCoveredByGroundRadar(geo: GeoBounds): boolean {
+  return (
+    isContainedIn(geo, BOUNDS.usConus) ||
+    isContainedIn(geo, BOUNDS.naGround) ||
+    isContainedIn(geo, BOUNDS.alaska) ||
+    isContainedIn(geo, BOUNDS.canadaOnly) ||
+    isContainedIn(geo, BOUNDS.dwd) ||
+    isContainedIn(geo, BOUNDS.knmi) ||
+    isContainedIn(geo, BOUNDS.fmi) ||
+    isContainedIn(geo, BOUNDS.jma)
+  );
+}
 
 /**
  * Resolves which public agency upstream tile(s) cover a given Web Mercator tile (z, x, y).
@@ -315,7 +468,7 @@ export function resolveUpstreamTasks(
     }
 
     if (mode === 'unified') {
-      // Global Beta: Europe DWD Germany + FMI Finland
+      // Europe: DWD Germany + KNMI Netherlands/Benelux + FMI Finland
       if (intersects(geo, BOUNDS.dwd)) {
         tasks.push({
           id: 'dwd-wn',
@@ -326,6 +479,20 @@ export function resolveUpstreamTasks(
             bbox,
             {},
             resPx,
+          ),
+          decoder: 'europe',
+        });
+      }
+      if (intersects(geo, BOUNDS.knmi)) {
+        tasks.push({
+          id: 'knmi-radar',
+          agency: 'KNMI',
+          url: buildWmsUrl(
+            'https://geoservices.knmi.nl/wms',
+            'RAD_NL25_PCP_CM',
+            bbox,
+            { DATASET: 'RADAR', STYLES: 'precip-rainbow' },
+            Math.min(resPx, 384),
           ),
           decoder: 'europe',
         });
@@ -342,6 +509,36 @@ export function resolveUpstreamTasks(
             resPx,
           ),
           decoder: 'europe',
+        });
+      }
+
+      // Japan / East Asia: JMA 250 m High-Resolution Precipitation Nowcast (5-min observed loop)
+      if (z >= 3 && intersects(geo, BOUNDS.jma)) {
+        void fetchJmaTargetTimes();
+        const { basetime, validtime } = resolveJmaStamp(timeIso);
+        tasks.push({
+          id: `jma-hrpns-${validtime}`,
+          agency: 'JMA',
+          url: `https://www.jma.go.jp/bosai/jmatile/data/nowc/${basetime}/none/${validtime}/surf/hrpns/${z}/${x}/${y}.png`,
+          decoder: 'jma-hrpns',
+        });
+      }
+
+      // Global Satellite-Merged Precipitation Fallback (NOAA CMORPH2 via UW-Madison SSEC RealEarth)
+      // Only fetches when tile extends outside high-res ground radar domains so oceans, South America,
+      // Africa, South/East Asia, UK/France/Spain, and Australia are never blank!
+      if (
+        z <= 7 &&
+        intersects(geo, BOUNDS.globalCmorph) &&
+        !isFullyCoveredByGroundRadar(geo) &&
+        (!timeIso || tasks.length === 0)
+      ) {
+        tasks.push({
+          id: 'cmorph2-global',
+          agency: 'NOAA CMORPH2',
+          url: `https://realearth.ssec.wisc.edu/tiles/c2accum1hr/${z}/${x}/${y}.png`,
+          decoder: 'cmorph2-global',
+          isFallback: true,
         });
       }
     }
@@ -476,6 +673,20 @@ export function resolveUpstreamTasks(
         decoder: 'europe',
       });
     }
+    if (intersects(geo, BOUNDS.knmi)) {
+      tasks.push({
+        id: 'knmi-radar',
+        agency: 'KNMI',
+        url: buildWmsUrl(
+          'https://geoservices.knmi.nl/wms',
+          'RAD_NL25_PCP_CM',
+          bbox,
+          { DATASET: 'RADAR', STYLES: 'precip-rainbow' },
+          Math.min(resPx, 384),
+        ),
+        decoder: 'europe',
+      });
+    }
     if (intersects(geo, BOUNDS.fmi)) {
       tasks.push({
         id: 'fmi-radar',
@@ -488,6 +699,29 @@ export function resolveUpstreamTasks(
           resPx,
         ),
         decoder: 'europe',
+      });
+    }
+    if (z <= 7 && intersects(geo, BOUNDS.globalCmorph) && !isFullyCoveredByGroundRadar(geo)) {
+      tasks.push({
+        id: 'cmorph2-global',
+        agency: 'NOAA CMORPH2',
+        url: `https://realearth.ssec.wisc.edu/tiles/c2accum1hr/${z}/${x}/${y}.png`,
+        decoder: 'cmorph2-global',
+        isFallback: true,
+      });
+    }
+    return tasks;
+  }
+
+  if (mode === 'japan-jma') {
+    if (z >= 3 && intersects(geo, BOUNDS.jma)) {
+      void fetchJmaTargetTimes();
+      const { basetime, validtime } = resolveJmaStamp(timeIso);
+      tasks.push({
+        id: `jma-hrpns-${validtime}`,
+        agency: 'JMA',
+        url: `https://www.jma.go.jp/bosai/jmatile/data/nowc/${basetime}/none/${validtime}/surf/hrpns/${z}/${x}/${y}.png`,
+        decoder: 'jma-hrpns',
       });
     }
     return tasks;

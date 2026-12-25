@@ -353,7 +353,7 @@ export function RadarMap(props: RadarMapProps) {
       new maplibregl.AttributionControl({
         compact: true,
         customAttribution:
-          'NOAA NEXRAD · GOES GLM (UW SSEC) · ECCC GeoMet · IEM · NWS · Open-Meteo (CC BY 4.0) · OpenFreeMap',
+          'NOAA NEXRAD · GOES GLM · CMORPH2 (UW SSEC) · ECCC · DWD · KNMI · FMI · JMA · MET Norway · IEM · NWS · Open-Meteo (CC BY 4.0) · OpenFreeMap',
       }),
       'bottom-right',
     );

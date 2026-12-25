@@ -12,7 +12,8 @@ export type CompositeMode =
   | 'us-noaa'
   | 'us-ptype'
   | 'us-iem'
-  | 'europe-beta';
+  | 'europe-beta'
+  | 'japan-jma';
 
 export type SingleSiteProduct = 'REF' | 'VEL' | 'RHO' | 'ZDR' | 'SW' | 'PHI';
 
