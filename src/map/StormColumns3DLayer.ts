@@ -285,7 +285,8 @@ export class StormColumns3DLayer implements maplibregl.CustomLayerInterface {
       1.65,
       Math.min(10.5, 1.65 + Math.pow(Math.max(0, 8.8 - zoom), 1.38) * 0.85),
     );
-    const heightMult = zoomExag * reliefMult;
+    const pitchLift = 1.0 + Math.pow(Math.max(0, (pitch - 28) / 44), 1.25) * 0.52;
+    const heightMult = zoomExag * reliefMult * pitchLift;
 
     // Physical base radius scales gently with zoom so pillars stay crisp from coast-to-coast down to metro
     const baseRadiusM = Math.max(1600, Math.min(24000, 18000 * Math.pow(2, 4.6 - zoom)));

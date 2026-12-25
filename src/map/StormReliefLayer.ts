@@ -20,6 +20,7 @@ import {
 } from '../providers/opticalFlow';
 import {
   getCachedFlowRgba,
+  getCachedTileCoordsForFrame,
   getCachedTileField,
   getNeighborTileFields,
   requestFlowRgbaAsync,
@@ -433,13 +434,10 @@ interface TexEntry {
   lastUsed: number;
 }
 
-interface TileGrid {
+interface LodTileCoord {
   z: number;
-  xMin: number;
-  xMax: number;
-  yMin: number;
-  yMax: number;
-  total: number;
+  x: number;
+  y: number;
 }
 
 interface PreparedReliefTile {
@@ -515,7 +513,6 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
   private useCounter = 0;
   private packScratch = new Uint8Array(560 * 560 * 4);
   private interacting = false;
-  private lastGoodZoom: number | null = null;
   private playhead = 0;
 
   private config: StormReliefConfig = {
@@ -709,105 +706,155 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
     }
   }
 
-  private getViewportTileGrid(z: number): TileGrid {
-    if (!this.map) {
-      return { z, xMin: 0, xMax: -1, yMin: 0, yMax: -1, total: 0 };
-    }
-    const bounds = this.map.getBounds();
-    const n = 2 ** z;
-    const rawWest = bounds.getWest();
-    const rawEast = bounds.getEast();
-    const north = Math.min(84.5, bounds.getNorth());
-    const south = Math.max(-84.5, bounds.getSouth());
-
-    let xMin: number;
-    let xMax: number;
-    if (rawEast - rawWest >= 359) {
-      xMin = 0;
-      xMax = n - 1;
-    } else {
-      const west = Math.max(-179.9, Math.min(179.9, rawWest));
-      const east = Math.max(-179.9, Math.min(179.9, rawEast));
-      xMin = Math.max(0, Math.min(n - 1, Math.floor(((west + 180) / 360) * n)));
-      xMax = Math.max(0, Math.min(n - 1, Math.floor(((east + 180) / 360) * n)));
-      if (xMax < xMin) {
-        xMin = 0;
-        xMax = n - 1;
-      }
-    }
-
-    const latToY = (lat: number) => {
-      const rad = (lat * Math.PI) / 180;
-      return Math.floor(
-        ((1 - Math.log(Math.tan(rad) + 1 / Math.cos(rad)) / Math.PI) / 2) * n,
-      );
-    };
-    const yMin = Math.max(0, Math.min(n - 1, latToY(north)));
-    const yMax = Math.max(0, Math.min(n - 1, latToY(south)));
-    const total = (xMax - xMin + 1) * (yMax - yMin + 1);
-    return { z, xMin, xMax, yMin, yMax, total };
-  }
-
-  private isFrameCachedAtZoom(frameIdx: number, z: number, allow512: boolean): boolean {
-    if (frameIdx < 0 || frameIdx >= this.config.frames.length) return false;
-    const grid = this.getViewportTileGrid(z);
-    if (grid.total === 0 || grid.total > 72) return false;
+  /**
+   * Builds a non-overlapping multi-zoom LOD tile list covering the entire pitched 3D frustum
+   * (foreground z+1 tiles, midground z tiles, and far-horizon z-1/z-2 tiles simultaneously!)
+   * straight from the exact tiles MapLibre fetched into RAM for the active frame.
+   * Eliminates foreground/horizon flat-2D tile cutoffs and high-pitch tile-count dropouts.
+   */
+  private collectViewportLodTiles(frameIdx: number): LodTileCoord[] {
+    if (!this.map || frameIdx < 0 || frameIdx >= this.config.frames.length) return [];
 
     const frame = this.config.frames[frameIdx];
     const mode = this.config.compositeMode;
     const winter = this.config.winterPrecip;
-    let hits = 0;
-
-    for (let y = grid.yMin; y <= grid.yMax; y++) {
-      for (let x = grid.xMin; x <= grid.xMax; x++) {
-        const hit512 = allow512
-          ? getCachedTileField(mode, 512, frame.isoTime, frame.iemOffset, z, x, y, winter)
-          : undefined;
-        const hit256 = getCachedTileField(
-          mode,
-          256,
-          frame.isoTime,
-          frame.iemOffset,
-          z,
-          x,
-          y,
-          winter,
-        );
-        if (hit512 || hit256) hits++;
-      }
-    }
-    return hits === grid.total;
-  }
-
-  private pickCoveringZoom(): TileGrid | null {
-    if (!this.map || this.config.frames.length === 0) return null;
-    const zoom = this.map.getZoom();
-    const maxIdx = this.config.frames.length - 1;
-    const idxA = Math.max(0, Math.min(maxIdx, Math.floor(this.playhead)));
-    const idealZ = Math.max(1, Math.min(8, Math.floor(zoom) - 1));
-
-    const zOrder = Array.from(
-      new Set(
-        (this.interacting
-          ? [this.lastGoodZoom, idealZ, Math.max(1, idealZ - 1), Math.min(8, idealZ + 1)]
-          : [idealZ, this.lastGoodZoom, Math.max(1, idealZ - 1), Math.min(8, idealZ + 1)]
-        ).filter((v): v is number => v !== null),
-      ),
+    const includeCanada = mode === 'unified' && frame.kind !== 'hrrr';
+    const cached = getCachedTileCoordsForFrame(
+      mode,
+      frame.isoTime,
+      frame.iemOffset,
+      winter,
+      includeCanada,
     );
-    for (const z of zOrder) {
-      if (this.isFrameCachedAtZoom(idxA, z, !this.config.isPlaying)) {
-        if (!this.interacting) this.lastGoodZoom = z;
-        return this.getViewportTileGrid(z);
+    if (cached.length === 0) return [];
+
+    const bounds = this.map.getBounds();
+    const rawWest = bounds.getWest();
+    const rawEast = bounds.getEast();
+    const fullWrap = rawEast - rawWest >= 358;
+    const north = Math.min(84.8, bounds.getNorth() + 1.5);
+    const south = Math.max(-84.8, bounds.getSouth() - 1.5);
+    const west = fullWrap ? -180 : Math.max(-180, rawWest - 1.5);
+    const east = fullWrap ? 180 : Math.min(180, rawEast + 1.5);
+
+    const tileIntersectsViewport = (z: number, x: number, y: number): boolean => {
+      const n = 2 ** z;
+      const tWest = (x / n) * 360 - 180;
+      const tEast = ((x + 1) / n) * 360 - 180;
+      const tNorth = (Math.atan(Math.sinh(Math.PI * (1 - (2 * y) / n))) * 180) / Math.PI;
+      const tSouth = (Math.atan(Math.sinh(Math.PI * (1 - (2 * (y + 1)) / n))) * 180) / Math.PI;
+      if (tSouth > north || tNorth < south) return false;
+      if (fullWrap) return true;
+      return tEast >= west && tWest <= east;
+    };
+
+    const zoom = this.map.getZoom();
+    const maxAllowedZ = Math.max(2, Math.min(9, Math.ceil(zoom) + 1));
+    const minAllowedZ = Math.max(1, Math.floor(zoom) - 4);
+
+    const tileKey = (z: number, x: number, y: number) => `${z}/${x}/${y}`;
+    const present = new Map<string, LodTileCoord>();
+    const hasDescendant = new Set<string>();
+    let minZ = 99;
+
+    for (let i = 0; i < cached.length; i++) {
+      const t = cached[i];
+      if (t.z > maxAllowedZ || t.z < minAllowedZ) continue;
+      if (!tileIntersectsViewport(t.z, t.x, t.y)) continue;
+      const k = tileKey(t.z, t.x, t.y);
+      present.set(k, t);
+      if (t.z < minZ) minZ = t.z;
+
+      // Mark all strict ancestors down to minAllowedZ so quadtree traversal reaches every LOD leaf
+      let pz = t.z - 1;
+      let px = t.x >> 1;
+      let py = t.y >> 1;
+      while (pz >= minAllowedZ) {
+        hasDescendant.add(tileKey(pz, px, py));
+        if (pz < minZ) minZ = pz;
+        pz--;
+        px >>= 1;
+        py >>= 1;
       }
     }
-    // Partial fallback: if user zoomed into a pitched continental view where outer horizon tiles
-    // are still streaming in, render cached inner tiles cleanly instead of hiding 3D relief
-    if (this.lastGoodZoom !== null) {
-      const g = this.getViewportTileGrid(this.lastGoodZoom);
-      if (g.total > 0 && g.total <= 72) return g;
+
+    if (present.size === 0 || minZ > 20) return [];
+
+    // Collect roots at minZ (every tile present at minZ or with cached higher-detail descendants)
+    const rootKeys = new Set<string>();
+    for (const k of present.keys()) {
+      if (k.startsWith(`${minZ}/`)) rootKeys.add(k);
     }
-    const idealGrid = this.getViewportTileGrid(idealZ);
-    return idealGrid.total > 0 && idealGrid.total <= 72 ? idealGrid : null;
+    for (const k of hasDescendant) {
+      if (k.startsWith(`${minZ}/`)) rootKeys.add(k);
+    }
+
+    const result: LodTileCoord[] = [];
+    const emitSubtree = (z: number, x: number, y: number) => {
+      const k = tileKey(z, x, y);
+      const isSelfCached = present.has(k);
+      const hasChild = hasDescendant.has(k);
+
+      if (hasChild) {
+        const cz = z + 1;
+        const cx0 = x * 2;
+        const cy0 = y * 2;
+        const visibleChildren: LodTileCoord[] = [];
+        let coveredVisible = 0;
+
+        for (let dy = 0; dy <= 1; dy++) {
+          for (let dx = 0; dx <= 1; dx++) {
+            const cx = cx0 + dx;
+            const cy = cy0 + dy;
+            if (!tileIntersectsViewport(cz, cx, cy)) continue;
+            visibleChildren.push({ z: cz, x: cx, y: cy });
+            const ck = tileKey(cz, cx, cy);
+            if (present.has(ck) || hasDescendant.has(ck)) {
+              coveredVisible++;
+            }
+          }
+        }
+
+        // Prefer finer LOD children whenever they cover this tile cleanly (or if parent isn't cached)
+        if (!isSelfCached || (visibleChildren.length > 0 && coveredVisible === visibleChildren.length)) {
+          for (let i = 0; i < visibleChildren.length; i++) {
+            const c = visibleChildren[i];
+            const ck = tileKey(c.z, c.x, c.y);
+            if (present.has(ck) || hasDescendant.has(ck)) {
+              emitSubtree(c.z, c.x, c.y);
+            }
+          }
+          return;
+        }
+      }
+
+      if (isSelfCached) {
+        result.push({ z, x, y });
+      }
+    };
+
+    for (const rk of rootKeys) {
+      const [z, x, y] = rk.split('/').map(Number);
+      emitSubtree(z, x, y);
+    }
+
+    // Prioritize tiles closest to viewport center if a very wide high-pitch frustum exceeds 80 tiles
+    if (result.length > 80) {
+      const center = this.map.getCenter();
+      const cMercX = (center.lng + 180) / 360;
+      const sinLat = Math.sin((Math.max(-85, Math.min(85, center.lat)) * Math.PI) / 180);
+      const cMercY = 0.5 - (0.25 * Math.log((1 + sinLat) / (1 - sinLat))) / Math.PI;
+      result.sort((a, b) => {
+        const sa = 1 / 2 ** a.z;
+        const sb = 1 / 2 ** b.z;
+        const da = Math.hypot((a.x + 0.5) * sa - cMercX, (a.y + 0.5) * sa - cMercY);
+        const db = Math.hypot((b.x + 0.5) * sb - cMercX, (b.y + 0.5) * sb - cMercY);
+        return da - db;
+      });
+      result.length = 80;
+    }
+
+    return result;
   }
 
   private getOrUploadFieldTexture(
@@ -1051,75 +1098,222 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
     const proj = args.defaultProjectionData;
     if (!proj) return;
 
-    const grid = this.pickCoveringZoom();
-    if (!grid) return;
-
-    const bundle = this.getOrCompileProgram(gl, args.shaderData);
-    this.uploadLuts(gl, cfg.palette);
-
-    const { z, xMin, xMax, yMin, yMax } = grid;
-    const n = 2 ** z;
-    const span = 1 / n;
     const maxIdx = cfg.frames.length - 1;
     const clampedPlayhead = Math.max(0, Math.min(maxIdx, this.playhead));
     const idxA = Math.floor(clampedPlayhead);
     const idxB = Math.min(maxIdx, idxA + 1);
     const rawFrac = clampedPlayhead - idxA;
 
-    const isMorphing =
-      cfg.isPlaying &&
-      cfg.liquidFlow &&
-      idxA !== idxB &&
-      rawFrac > 0.002 &&
-      this.isFrameCachedAtZoom(idxB, z, false);
+    const lodTiles = this.collectViewportLodTiles(idxA);
+    if (lodTiles.length === 0) return;
+
+    const bundle = this.getOrCompileProgram(gl, args.shaderData);
+    this.uploadLuts(gl, cfg.palette);
 
     const frameA = cfg.frames[idxA];
     const frameB = cfg.frames[idxB];
     const mode = cfg.compositeMode;
     const winter = cfg.winterPrecip;
     const wTag = winter ? 'w1' : 'w0';
+    const wantMorph = cfg.isPlaying && cfg.liquidFlow && idxA !== idxB && rawFrac > 0.002;
     const allowOpticalFlow =
-      isMorphing && frameA.kind !== 'hrrr' && frameB.kind !== 'hrrr';
-
-    // Echo Tops tile zoom is clamped to <= 7 (128px @ z=7 is ~2.4 km/px, ideal for smooth 3D relief)
-    const hZ = Math.max(1, Math.min(7, z));
-    const zShift = z - hZ;
-    const subSpan = 1 / (1 << zShift);
+      wantMorph && frameA.kind !== 'hrrr' && frameB.kind !== 'hrrr';
 
     const tilesToDraw: PreparedReliefTile[] = [];
 
-    for (let y = yMin; y <= yMax; y++) {
-      for (let x = xMin; x <= xMax; x++) {
-        const entryA =
-          (!cfg.isPlaying
-            ? getCachedTileField(mode, 512, frameA.isoTime, frameA.iemOffset, z, x, y, winter)
-            : undefined) ??
-          getCachedTileField(mode, 256, frameA.isoTime, frameA.iemOffset, z, x, y, winter);
+    for (let ti = 0; ti < lodTiles.length; ti++) {
+      const { z, x, y } = lodTiles[ti];
+      const n = 2 ** z;
+      const span = 1 / n;
 
-        const caA =
-          mode === 'unified' && frameA.kind !== 'hrrr'
-            ? getCachedTileField(
-                'canada-eccc',
-                256,
-                frameA.isoTime,
-                frameA.iemOffset,
-                z,
-                x,
-                y,
-                winter,
-              )
-            : undefined;
+      const entryA =
+        (!cfg.isPlaying
+          ? getCachedTileField(mode, 512, frameA.isoTime, frameA.iemOffset, z, x, y, winter)
+          : undefined) ??
+        getCachedTileField(mode, 256, frameA.isoTime, frameA.iemOffset, z, x, y, winter);
 
-        const fieldA = entryA?.packedField;
-        const caFieldA = caA?.packedField;
-        const resA = fieldA ? entryA!.resPx : caA?.resPx ?? 256;
-
-        const entryB = isMorphing
-          ? getCachedTileField(mode, 256, frameB.isoTime, frameB.iemOffset, z, x, y, winter)
+      const caA =
+        mode === 'unified' && frameA.kind !== 'hrrr'
+          ? getCachedTileField(
+              'canada-eccc',
+              256,
+              frameA.isoTime,
+              frameA.iemOffset,
+              z,
+              x,
+              y,
+              winter,
+            )
           : undefined;
-        const caB =
-          isMorphing && mode === 'unified' && frameB.kind !== 'hrrr'
-            ? getCachedTileField(
+
+      const fieldA = entryA?.packedField;
+      const caFieldA = caA?.packedField;
+      const resA = fieldA ? entryA!.resPx : caA?.resPx ?? 256;
+
+      const entryB = wantMorph
+        ? getCachedTileField(mode, 256, frameB.isoTime, frameB.iemOffset, z, x, y, winter)
+        : undefined;
+      const caB =
+        wantMorph && mode === 'unified' && frameB.kind !== 'hrrr'
+          ? getCachedTileField(
+              'canada-eccc',
+              256,
+              frameB.isoTime,
+              frameB.iemOffset,
+              z,
+              x,
+              y,
+              winter,
+            )
+          : undefined;
+      const fieldB = entryB?.packedField;
+      const caFieldB = caB?.packedField;
+      const tileMorphing = wantMorph && Boolean(fieldB || caFieldB);
+
+      if (!fieldA && !caFieldA && !fieldB && !caFieldB) continue;
+
+      // Echo Tops tile zoom is clamped to <= 7 (128px @ z=7 is ~2.4 km/px, ideal for smooth 3D relief).
+      // If the exact z Echo Tops tile is still loading during a pitch/zoom move, immediately display
+      // an already-cached parent Echo Tops tile via u_heightSubRect so 3D never flashes flat!
+      const idealHZ = Math.max(1, Math.min(7, z));
+      const idealHX = x >> (z - idealHZ);
+      const idealHY = y >> (z - idealHZ);
+
+      const inNoaaDomain =
+        frameA.kind !== 'hrrr' && tileIntersectsNoaaEchoTops(idealHZ, idealHX, idealHY);
+
+      let heightMode = 0;
+      let heightTexA = this.zeroHeightTex!;
+      let heightTexB = this.zeroHeightTex!;
+      let hPadFrac = 0;
+      let hTexelSize = 1 / ECHO_TOP_TILE_RES;
+      let usedHZ = idealHZ;
+      let usedHX = idealHX;
+      let usedHY = idealHY;
+
+      if (inNoaaDomain) {
+        let cachedH = getCachedEchoTopTile(frameA.isoTime, idealHZ, idealHX, idealHY);
+        if (!cachedH) {
+          // Lazily stream exact NOAA Echo Tops off-thread while checking parent cache for instant display
+          requestEchoTopTileAsync(frameA.isoTime, idealHZ, idealHX, idealHY);
+          for (let pz = idealHZ - 1; pz >= Math.max(3, idealHZ - 2); pz--) {
+            const px = x >> (z - pz);
+            const py = y >> (z - pz);
+            const parentH = getCachedEchoTopTile(frameA.isoTime, pz, px, py);
+            if (parentH) {
+              cachedH = parentH;
+              usedHZ = pz;
+              usedHX = px;
+              usedHY = py;
+              break;
+            }
+          }
+          if (!cachedH) continue;
+        }
+        if (cachedH.empty || !cachedH.heightField) {
+          if (!cfg.estimatedOutsideConus) continue;
+          heightMode = 2;
+        } else {
+          heightMode = 1;
+          const hRingA = getNeighborEchoTopFields(frameA.isoTime, usedHZ, usedHX, usedHY);
+          if (!this.interacting) {
+            const hn = 2 ** usedHZ;
+            if (usedHX > 0 && !hRingA[3]) {
+              requestEchoTopTileAsync(frameA.isoTime, usedHZ, usedHX - 1, usedHY);
+            }
+            if (usedHX < hn - 1 && !hRingA[5]) {
+              requestEchoTopTileAsync(frameA.isoTime, usedHZ, usedHX + 1, usedHY);
+            }
+            if (usedHY > 0 && !hRingA[1]) {
+              requestEchoTopTileAsync(frameA.isoTime, usedHZ, usedHX, usedHY - 1);
+            }
+            if (usedHY < hn - 1 && !hRingA[7]) {
+              requestEchoTopTileAsync(frameA.isoTime, usedHZ, usedHX, usedHY + 1);
+            }
+          }
+          const hKeyA = `h:${frameA.isoTime || 'live'}/${usedHZ}/${usedHX}/${usedHY}`;
+          const hEntryA = this.getOrUploadHeightTexture(gl, hKeyA, hRingA);
+          heightTexA = hEntryA.tex;
+          heightTexB = hEntryA.tex;
+          hPadFrac = hEntryA.padPx / (hEntryA.resPx + 2 * hEntryA.padPx);
+          hTexelSize = 1 / (hEntryA.resPx + 2 * hEntryA.padPx);
+
+          if (tileMorphing && frameB.kind !== 'hrrr') {
+            const cachedHB = getCachedEchoTopTile(frameB.isoTime, usedHZ, usedHX, usedHY);
+            if (!cachedHB) {
+              requestEchoTopTileAsync(frameB.isoTime, usedHZ, usedHX, usedHY);
+            } else if (!cachedHB.empty && cachedHB.heightField) {
+              const hRingB = getNeighborEchoTopFields(frameB.isoTime, usedHZ, usedHX, usedHY);
+              const hKeyB = `h:${frameB.isoTime || 'live'}/${usedHZ}/${usedHX}/${usedHY}`;
+              heightTexB = this.getOrUploadHeightTexture(gl, hKeyB, hRingB).tex;
+            }
+          }
+        }
+      } else if (cfg.estimatedOutsideConus) {
+        heightMode = 2;
+      } else {
+        continue;
+      }
+
+      const usedShift = z - usedHZ;
+      const usedSubSpan = 1 / (1 << usedShift);
+      const hSubX = usedShift > 0 ? (x & ((1 << usedShift) - 1)) * usedSubSpan : 0;
+      const hSubY = usedShift > 0 ? (y & ((1 << usedShift) - 1)) * usedSubSpan : 0;
+
+      const ringA = getNeighborTileFields(
+        mode,
+        resA,
+        frameA.isoTime,
+        frameA.iemOffset,
+        z,
+        x,
+        y,
+        winter,
+      );
+      const caRingA =
+        mode === 'unified' && frameA.kind !== 'hrrr'
+          ? getNeighborTileFields(
+              'canada-eccc',
+              256,
+              frameA.isoTime,
+              frameA.iemOffset,
+              z,
+              x,
+              y,
+              winter,
+            )
+          : undefined;
+      const keyA = `${mode}/${wTag}/${resA}/${frameA.isoTime || 'live'}/${frameA.iemOffset || 'now'}/${z}/${x}/${y}`;
+      const texEntryA = this.getOrUploadFieldTexture(
+        gl,
+        keyA,
+        ringA,
+        resA,
+        GPU_PAD_PX,
+        caRingA,
+        256,
+      );
+
+      let texB = texEntryA.tex;
+      let flowTex = this.neutralFlowTex!;
+      let blendT = 0;
+      let hasFlow = 0;
+
+      if (tileMorphing) {
+        const resB = fieldB ? entryB!.resPx : caB?.resPx ?? 256;
+        const ringB = getNeighborTileFields(
+          mode,
+          resB,
+          frameB.isoTime,
+          frameB.iemOffset,
+          z,
+          x,
+          y,
+          winter,
+        );
+        const caRingB =
+          mode === 'unified' && frameB.kind !== 'hrrr'
+            ? getNeighborTileFields(
                 'canada-eccc',
                 256,
                 frameB.isoTime,
@@ -1130,186 +1324,55 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
                 winter,
               )
             : undefined;
-        const fieldB = entryB?.packedField;
-        const caFieldB = caB?.packedField;
-
-        if (!fieldA && !caFieldA && !fieldB && !caFieldB) continue;
-
-        const hx = x >> zShift;
-        const hy = y >> zShift;
-        const hSubX = zShift > 0 ? (x & ((1 << zShift) - 1)) * subSpan : 0;
-        const hSubY = zShift > 0 ? (y & ((1 << zShift) - 1)) * subSpan : 0;
-
-        const inNoaaDomain =
-          frameA.kind !== 'hrrr' && tileIntersectsNoaaEchoTops(hZ, hx, hy);
-
-        let heightMode = 0;
-        let heightTexA = this.zeroHeightTex!;
-        let heightTexB = this.zeroHeightTex!;
-        let hPadFrac = 0;
-        let hTexelSize = 1 / ECHO_TOP_TILE_RES;
-
-        if (inNoaaDomain) {
-          const cachedH = getCachedEchoTopTile(frameA.isoTime, hZ, hx, hy);
-          if (!cachedH) {
-            // Lazily stream NOAA conus_neet_v18 Echo Tops off-thread ONLY when 3D is active!
-            requestEchoTopTileAsync(frameA.isoTime, hZ, hx, hy);
-            continue;
-          }
-          if (cachedH.empty || !cachedH.heightField) {
-            // Tile inside NOAA domain had no >=18 dBZ Echo Tops; keep flat unless user enabled estimated outside-CONUS
-            if (!cfg.estimatedOutsideConus) continue;
-            heightMode = 2;
-          } else {
-            heightMode = 1;
-            const hRingA = getNeighborEchoTopFields(frameA.isoTime, hZ, hx, hy);
-            // Quietly pre-warm cardinal Echo Top neighbors when settled for seamless tile borders
-            if (!this.interacting) {
-              const hn = 2 ** hZ;
-              if (hx > 0 && !hRingA[3]) requestEchoTopTileAsync(frameA.isoTime, hZ, hx - 1, hy);
-              if (hx < hn - 1 && !hRingA[5]) requestEchoTopTileAsync(frameA.isoTime, hZ, hx + 1, hy);
-              if (hy > 0 && !hRingA[1]) requestEchoTopTileAsync(frameA.isoTime, hZ, hx, hy - 1);
-              if (hy < hn - 1 && !hRingA[7]) requestEchoTopTileAsync(frameA.isoTime, hZ, hx, hy + 1);
-            }
-            const hKeyA = `h:${frameA.isoTime || 'live'}/${hZ}/${hx}/${hy}`;
-            const hEntryA = this.getOrUploadHeightTexture(gl, hKeyA, hRingA);
-            heightTexA = hEntryA.tex;
-            heightTexB = hEntryA.tex;
-            hPadFrac = hEntryA.padPx / (hEntryA.resPx + 2 * hEntryA.padPx);
-            hTexelSize = 1 / (hEntryA.resPx + 2 * hEntryA.padPx);
-
-            if (isMorphing && frameB.kind !== 'hrrr') {
-              const cachedHB = getCachedEchoTopTile(frameB.isoTime, hZ, hx, hy);
-              if (!cachedHB) {
-                requestEchoTopTileAsync(frameB.isoTime, hZ, hx, hy);
-              } else if (!cachedHB.empty && cachedHB.heightField) {
-                const hRingB = getNeighborEchoTopFields(frameB.isoTime, hZ, hx, hy);
-                const hKeyB = `h:${frameB.isoTime || 'live'}/${hZ}/${hx}/${hy}`;
-                heightTexB = this.getOrUploadHeightTexture(gl, hKeyB, hRingB).tex;
-              }
-            }
-          }
-        } else if (cfg.estimatedOutsideConus) {
-          heightMode = 2;
-        } else {
-          // Outside CONUS with Estimated 3D Relief OFF -> stay crisp terrain-draped!
-          continue;
-        }
-
-        const ringA = getNeighborTileFields(
-          mode,
-          resA,
-          frameA.isoTime,
-          frameA.iemOffset,
-          z,
-          x,
-          y,
-          winter,
-        );
-        const caRingA =
-          mode === 'unified' && frameA.kind !== 'hrrr'
-            ? getNeighborTileFields(
-                'canada-eccc',
-                256,
-                frameA.isoTime,
-                frameA.iemOffset,
-                z,
-                x,
-                y,
-                winter,
-              )
-            : undefined;
-        const keyA = `${mode}/${wTag}/${resA}/${frameA.isoTime || 'live'}/${frameA.iemOffset || 'now'}/${z}/${x}/${y}`;
-        const texEntryA = this.getOrUploadFieldTexture(
+        const keyB = `${mode}/${wTag}/${resB}/${frameB.isoTime || 'live'}/${frameB.iemOffset || 'now'}/${z}/${x}/${y}`;
+        const texEntryB = this.getOrUploadFieldTexture(
           gl,
-          keyA,
-          ringA,
-          resA,
+          keyB,
+          ringB,
+          resB,
           GPU_PAD_PX,
-          caRingA,
+          caRingB,
           256,
         );
+        texB = texEntryB.tex;
+        blendT = rawFrac;
 
-        let texB = texEntryA.tex;
-        let flowTex = this.neutralFlowTex!;
-        let blendT = 0;
-        let hasFlow = 0;
-
-        if (isMorphing) {
-          const resB = fieldB ? entryB!.resPx : caB?.resPx ?? 256;
-          const ringB = getNeighborTileFields(
-            mode,
-            resB,
-            frameB.isoTime,
-            frameB.iemOffset,
-            z,
-            x,
-            y,
-            winter,
-          );
-          const caRingB =
-            mode === 'unified' && frameB.kind !== 'hrrr'
-              ? getNeighborTileFields(
-                  'canada-eccc',
-                  256,
-                  frameB.isoTime,
-                  frameB.iemOffset,
-                  z,
-                  x,
-                  y,
-                  winter,
-                )
-              : undefined;
-          const keyB = `${mode}/${wTag}/${resB}/${frameB.isoTime || 'live'}/${frameB.iemOffset || 'now'}/${z}/${x}/${y}`;
-          const texEntryB = this.getOrUploadFieldTexture(
-            gl,
-            keyB,
-            ringB,
-            resB,
-            GPU_PAD_PX,
-            caRingB,
-            256,
-          );
-          texB = texEntryB.tex;
-          blendT = rawFrac;
-
-          if (
-            allowOpticalFlow &&
-            resA === resB &&
-            ringA.some(Boolean) &&
-            ringB.some(Boolean)
-          ) {
-            const fKey = `gpuflow:${mode}/${wTag}/${resA}/${frameA.isoTime || 'live'}:${frameA.iemOffset}->${frameB.isoTime || 'live'}:${frameB.iemOffset}/${z}/${x}/${y}`;
-            const flowEntry = this.getOrRequestFlowTexture(gl, fKey, ringA, ringB, resA);
-            if (flowEntry) {
-              flowTex = flowEntry.tex;
-              hasFlow = 1;
-            }
+        if (
+          allowOpticalFlow &&
+          resA === resB &&
+          ringA.some(Boolean) &&
+          ringB.some(Boolean)
+        ) {
+          const fKey = `gpuflow:${mode}/${wTag}/${resA}/${frameA.isoTime || 'live'}:${frameA.iemOffset}->${frameB.isoTime || 'live'}:${frameB.iemOffset}/${z}/${x}/${y}`;
+          const flowEntry = this.getOrRequestFlowTexture(gl, fKey, ringA, ringB, resA);
+          if (flowEntry) {
+            flowTex = flowEntry.tex;
+            hasFlow = 1;
           }
         }
-
-        tilesToDraw.push({
-          x,
-          y,
-          span,
-          texA: texEntryA.tex,
-          texB,
-          flowTex,
-          heightTexA,
-          heightTexB,
-          blendT,
-          hasFlow,
-          texelSize: 1 / Math.max(128, texEntryA.resPx + 2 * texEntryA.padPx),
-          padFrac: texEntryA.padPx / (texEntryA.resPx + 2 * texEntryA.padPx),
-          hPadFrac,
-          hTexelSize,
-          heightSubX: hSubX,
-          heightSubY: hSubY,
-          heightSubW: subSpan,
-          heightSubH: subSpan,
-          heightMode,
-        });
       }
+
+      tilesToDraw.push({
+        x,
+        y,
+        span,
+        texA: texEntryA.tex,
+        texB,
+        flowTex,
+        heightTexA,
+        heightTexB,
+        blendT,
+        hasFlow,
+        texelSize: 1 / Math.max(128, texEntryA.resPx + 2 * texEntryA.padPx),
+        padFrac: texEntryA.padPx / (texEntryA.resPx + 2 * texEntryA.padPx),
+        hPadFrac,
+        hTexelSize,
+        heightSubX: hSubX,
+        heightSubY: hSubY,
+        heightSubW: usedSubSpan,
+        heightSubH: usedSubSpan,
+        heightMode,
+      });
     }
 
     // Lookahead Echo Tops prefetch for next playback frame so looping storms stay smoothly elevated
@@ -1317,16 +1380,16 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
       const nextFrame = cfg.frames[idxB + 1];
       if (nextFrame && nextFrame.kind !== 'hrrr') {
         const seen = new Set<string>();
-        for (let y = yMin; y <= yMax; y++) {
-          for (let x = xMin; x <= xMax; x++) {
-            const hx = x >> zShift;
-            const hy = y >> zShift;
-            const hk = `${hx}/${hy}`;
-            if (seen.has(hk)) continue;
-            seen.add(hk);
-            if (tileIntersectsNoaaEchoTops(hZ, hx, hy)) {
-              requestEchoTopTileAsync(nextFrame.isoTime, hZ, hx, hy);
-            }
+        for (let ti = 0; ti < lodTiles.length; ti++) {
+          const { z, x, y } = lodTiles[ti];
+          const hZ = Math.max(1, Math.min(7, z));
+          const hx = x >> (z - hZ);
+          const hy = y >> (z - hZ);
+          const hk = `${hZ}/${hx}/${hy}`;
+          if (seen.has(hk)) continue;
+          seen.add(hk);
+          if (tileIntersectsNoaaEchoTops(hZ, hx, hy)) {
+            requestEchoTopTileAsync(nextFrame.isoTime, hZ, hx, hy);
           }
         }
       }
@@ -1334,14 +1397,16 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
 
     if (tilesToDraw.length === 0) return;
 
-    // Adaptive continental-to-metro vertical exaggeration scaled cleanly with user Relief setting
+    // Adaptive continental-to-metro vertical exaggeration + smooth oblique pitch compensation
+    // (offsets wide-angle FOV depth foreshortening at low viewing angles so storms stay proud & dramatic!)
     const zoom = this.map.getZoom();
     const reliefMult = Math.max(0.65, Math.min(2.0, cfg.terrainExaggeration / 1.35));
     const zoomExag = Math.max(
       1.65,
       Math.min(10.5, 1.65 + Math.pow(Math.max(0, 8.8 - zoom), 1.38) * 0.85),
     );
-    const heightScaleM = ECHO_TOP_MAX_M * zoomExag * reliefMult;
+    const pitchLift = 1.0 + Math.pow(Math.max(0, (pitch - 28) / 44), 1.25) * 0.52;
+    const heightScaleM = ECHO_TOP_MAX_M * zoomExag * reliefMult * pitchLift;
     const slopeGain = Math.max(3.2, Math.min(8.2, 3.6 + (8.0 - zoom) * 0.6)) * reliefMult;
 
     gl.useProgram(bundle.program);

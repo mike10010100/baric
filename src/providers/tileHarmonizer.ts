@@ -68,6 +68,10 @@ class LruCache<K, V> {
   clear(): void {
     this.map.clear();
   }
+
+  entries(): IterableIterator<[K, V]> {
+    return this.map.entries();
+  }
 }
 
 export interface CachedFlowRgba {
@@ -130,6 +134,54 @@ export function getCachedTileField(
   return fieldCache.get(
     buildFieldCacheKey(mode, resPx, timeIso, iemOffset, z, x, y, winterPrecip),
   );
+}
+
+/**
+ * Returns every cached (z, x, y) tile coordinate currently resident in RAM for the given
+ * frame across ALL zoom levels (matching MapLibre's pitched 3D multi-zoom perspective LOD).
+ */
+export function getCachedTileCoordsForFrame(
+  mode: CompositeMode,
+  timeIso: string,
+  iemOffset: string,
+  winterPrecip = true,
+  includeCanada = false,
+): Array<{ z: number; x: number; y: number }> {
+  const wFlag = winterPrecip ? 'w1' : 'w0';
+  const tTag = `${timeIso || 'live'}/${iemOffset || 'now'}/`;
+  const prefixes = [
+    `${mode}/${wFlag}/256/${tTag}`,
+    `${mode}/${wFlag}/512/${tTag}`,
+  ];
+  if (includeCanada && mode === 'unified') {
+    prefixes.push(`canada-eccc/${wFlag}/256/${tTag}`);
+  }
+
+  const seen = new Set<string>();
+  const out: Array<{ z: number; x: number; y: number }> = [];
+  for (const [key, entry] of fieldCache.entries()) {
+    if (!entry || entry.empty || !entry.packedField) continue;
+    let matchedPrefix: string | null = null;
+    for (let i = 0; i < prefixes.length; i++) {
+      if (key.startsWith(prefixes[i])) {
+        matchedPrefix = prefixes[i];
+        break;
+      }
+    }
+    if (!matchedPrefix) continue;
+    const rest = key.slice(matchedPrefix.length);
+    if (seen.has(rest)) continue;
+    const parts = rest.split('/');
+    if (parts.length !== 3) continue;
+    const z = Number(parts[0]);
+    const x = Number(parts[1]);
+    const y = Number(parts[2]);
+    if (Number.isInteger(z) && Number.isInteger(x) && Number.isInteger(y)) {
+      seen.add(rest);
+      out.push({ z, x, y });
+    }
+  }
+  return out;
 }
 
 export function getNeighborTileFields(
