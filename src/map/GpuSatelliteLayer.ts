@@ -18,7 +18,18 @@ import {
   uploadProjectionUniforms,
   type ProjectionUniformLocations,
 } from './projectionUniforms';
-import type { ResolvedTheme, SatelliteMode, TimelineFrame } from '../types/radar';
+import {
+  SAT_MAX_ADVECT_UV,
+  SAT_WIND_MAX_MS,
+  computeSatelliteAdvectFactor,
+  packSatelliteWindTexture,
+} from '../providers/satelliteWind';
+import type {
+  ResolvedTheme,
+  SatelliteMode,
+  TimelineFrame,
+  WindGrid,
+} from '../types/radar';
 
 const TILE_PX = 256;
 const TILE_GRID_DIVS = 8; // 8x8 subdivided mesh curves seamlessly around MapLibre's 3D Globe
@@ -28,10 +39,12 @@ const PROJECTION_VERTEX_BODY = `
 in vec2 a_uv;
 uniform vec4 u_tileRect; // (mx0, my0, spanX, spanY)
 out vec2 v_uv;
+out vec2 v_merc;
 
 void main() {
   v_uv = a_uv;
   vec2 merc = u_tileRect.xy + a_uv * u_tileRect.zw;
+  v_merc = merc;
   gl_Position = projectTile(merc);
 }
 `;
@@ -42,43 +55,109 @@ in vec2 a_uv;
 uniform vec4 u_tileRect;    // satellite tile (mx0, my0, spanX, spanY) in Mercator [0..1]
 uniform vec4 u_terrainRect; // terrain tile (tMx0, tMy0, tSpanX, tSpanY) in Mercator [0..1]
 out vec2 v_uv;
+out vec2 v_merc;
 
 void main() {
   v_uv = a_uv;
   vec2 merc = u_tileRect.xy + a_uv * u_tileRect.zw;
+  v_merc = merc;
   vec2 rel = (merc - u_terrainRect.xy) / u_terrainRect.zw;
   gl_Position = vec4(rel.x * 2.0 - 1.0, 1.0 - rel.y * 2.0, 0.0, 1.0);
 }
 `;
 
 const FRAGMENT_SHADER_300 = `#version 300 es
-precision mediump float;
+precision highp float;
 
 in vec2 v_uv;
+in vec2 v_merc;
 out vec4 fragColor;
 
 uniform sampler2D u_texA;
 uniform sampler2D u_texB;
-uniform vec4 u_uvRectA; // (u0, v0, du, dv) supports crisp parent-tile fallback with zero holes!
+uniform sampler2D u_windTex;   // tiny 6x6 RGBA 500/700 hPa cloud-steering wind texture (144 bytes!)
+uniform vec4 u_uvRectA;        // (u0, v0, du, dv) supports crisp parent-tile fallback with zero holes!
 uniform vec4 u_uvRectB;
+uniform vec4 u_windBounds;     // (west, south, east, north) in degrees
+uniform vec2 u_windDims;       // (cols, rows) e.g. (6.0, 6.0)
+uniform float u_hasWind;       // 1.0 when valid steering wind texture is bound
+uniform float u_advectFactor;  // (dtSec * 2^z) / EARTH_CIRCUMFERENCE_M
 uniform float u_blendT;
 uniform float u_opacity;
 
-void main() {
-  vec2 uvA = u_uvRectA.xy + v_uv * u_uvRectA.zw;
-  vec4 rawA = texture(u_texA, uvA);
-  // Premultiply before blending so clear-sky (a=0) never creates dark gray halos around clouds
-  vec4 pA = vec4(rawA.rgb * rawA.a, rawA.a);
+const float PI = 3.141592653589793;
+const float WIND_MAX_MS = ${SAT_WIND_MAX_MS.toFixed(1)};
+const float MAX_ADVECT_UV = ${SAT_MAX_ADVECT_UV.toFixed(4)};
 
-  vec4 pOut = pA;
-  if (u_blendT > 0.002) {
-    vec2 uvB = u_uvRectB.xy + v_uv * u_uvRectB.zw;
-    vec4 rawB = texture(u_texB, uvB);
-    vec4 pB = vec4(rawB.rgb * rawB.a, rawB.a);
-    pOut = mix(pA, pB, u_blendT);
+vec2 sampleCloudFlowUv() {
+  if (u_hasWind < 0.5 || u_advectFactor <= 0.0) {
+    return vec2(0.0);
+  }
+  float mx = fract(v_merc.x);
+  float my = clamp(v_merc.y, 0.001, 0.999);
+  float lon = mx * 360.0 - 180.0;
+  if (lon < u_windBounds.x - 180.0) lon += 360.0;
+  else if (lon > u_windBounds.z + 180.0) lon -= 360.0;
+
+  float latRad = atan(sinh(PI * (1.0 - 2.0 * my)));
+  float lat = degrees(latRad);
+
+  float lonSpan = max(0.001, u_windBounds.z - u_windBounds.x);
+  float latSpan = max(0.001, u_windBounds.w - u_windBounds.y);
+  float fx = (lon - u_windBounds.x) / lonSpan;
+  float fy = (lat - u_windBounds.y) / latSpan;
+
+  // Smoothly feather advection to 0 at the outer boundary of the 6x6 wind grid
+  float edgeMask =
+    smoothstep(0.0, 0.04, fx) * smoothstep(1.0, 0.96, fx) *
+    smoothstep(0.0, 0.04, fy) * smoothstep(1.0, 0.96, fy);
+  if (edgeMask <= 0.001) {
+    return vec2(0.0);
   }
 
-  pOut *= u_opacity;
+  vec2 windUv = (vec2(clamp(fx, 0.0, 1.0), clamp(fy, 0.0, 1.0)) * (u_windDims - 1.0) + 0.5) / u_windDims;
+  vec4 wSample = texture(u_windTex, windUv);
+  float valid = wSample.a * edgeMask;
+  if (valid <= 0.001) {
+    return vec2(0.0);
+  }
+
+  // Exact inverse of encodeWindByte: byte 128 -> 0.0 m/s
+  vec2 windMs = ((wSample.rg * 255.0 - 128.0) / 127.0) * WIND_MAX_MS * valid;
+  float cosLat = max(0.15, cos(latRad));
+  // Web Mercator / texture Y grows southward while meteorological v grows northward
+  vec2 flowUv = vec2(windMs.x, -windMs.y) * (u_advectFactor / cosLat);
+  float mag = length(flowUv);
+  if (mag > MAX_ADVECT_UV) {
+    flowUv *= (MAX_ADVECT_UV / mag);
+  }
+  return flowUv;
+}
+
+void main() {
+  if (u_blendT <= 0.002) {
+    vec2 uvA = u_uvRectA.xy + v_uv * u_uvRectA.zw;
+    vec4 rawA = texture(u_texA, uvA);
+    vec4 pOut = vec4(rawA.rgb * rawA.a, rawA.a) * u_opacity;
+    if (pOut.a < 0.008) {
+      discard;
+    }
+    fragColor = pOut;
+    return;
+  }
+
+  vec2 flowUv = sampleCloudFlowUv();
+  // Clamp inside [0.002..0.998] BEFORE mapping through u_uvRectA/B so cropped ancestor tiles never bleed
+  vec2 advUvA = clamp(v_uv - flowUv * u_blendT, vec2(0.002), vec2(0.998));
+  vec2 advUvB = clamp(v_uv + flowUv * (1.0 - u_blendT), vec2(0.002), vec2(0.998));
+
+  vec4 rawA = texture(u_texA, u_uvRectA.xy + advUvA * u_uvRectA.zw);
+  vec4 rawB = texture(u_texB, u_uvRectB.xy + advUvB * u_uvRectB.zw);
+  // Premultiply before blending so clear-sky (a=0) never creates dark gray halos around clouds
+  vec4 pA = vec4(rawA.rgb * rawA.a, rawA.a);
+  vec4 pB = vec4(rawB.rgb * rawB.a, rawB.a);
+  vec4 pOut = mix(pA, pB, u_blendT) * u_opacity;
+
   if (pOut.a < 0.008) {
     discard;
   }
@@ -94,8 +173,13 @@ interface SatProgramBundle {
   uTerrainRect: WebGLUniformLocation | null;
   uTexA: WebGLUniformLocation | null;
   uTexB: WebGLUniformLocation | null;
+  uWindTex: WebGLUniformLocation | null;
   uUvRectA: WebGLUniformLocation | null;
   uUvRectB: WebGLUniformLocation | null;
+  uWindBounds: WebGLUniformLocation | null;
+  uWindDims: WebGLUniformLocation | null;
+  uHasWind: WebGLUniformLocation | null;
+  uAdvectFactor: WebGLUniformLocation | null;
   uBlendT: WebGLUniformLocation | null;
   uOpacity: WebGLUniformLocation | null;
 }
@@ -114,8 +198,13 @@ function buildSatProgramBundle(
     uTerrainRect: gl.getUniformLocation(program, 'u_terrainRect'),
     uTexA: gl.getUniformLocation(program, 'u_texA'),
     uTexB: gl.getUniformLocation(program, 'u_texB'),
+    uWindTex: gl.getUniformLocation(program, 'u_windTex'),
     uUvRectA: gl.getUniformLocation(program, 'u_uvRectA'),
     uUvRectB: gl.getUniformLocation(program, 'u_uvRectB'),
+    uWindBounds: gl.getUniformLocation(program, 'u_windBounds'),
+    uWindDims: gl.getUniformLocation(program, 'u_windDims'),
+    uHasWind: gl.getUniformLocation(program, 'u_hasWind'),
+    uAdvectFactor: gl.getUniformLocation(program, 'u_advectFactor'),
     uBlendT: gl.getUniformLocation(program, 'u_blendT'),
     uOpacity: gl.getUniformLocation(program, 'u_opacity'),
   };
@@ -172,6 +261,13 @@ export class GpuSatelliteLayer implements maplibregl.CustomLayerInterface {
   private unitGridVertCount = 0;
   private terrainQuadBuf: WebGLBuffer | null = null;
   private emptyTex: WebGLTexture | null = null;
+  private windTex: WebGLTexture | null = null;
+  private windGrid: WindGrid | null = null;
+  private windHourFloat = 0;
+  private uploadedWindSig = '';
+  private hasUploadedWind = false;
+  private uploadedWindBounds: [number, number, number, number] = [-180, -85, 180, 85];
+  private uploadedWindDims: [number, number] = [6, 6];
   private textures = new Map<string, SatTexEntry>();
   private frameCounter = 0;
   private unsubCatalog: (() => void) | null = null;
@@ -221,10 +317,67 @@ export class GpuSatelliteLayer implements maplibregl.CustomLayerInterface {
     }
   }
 
+  /** Updates the shared 6×6 upper-mid steering wind grid used for 60 FPS GPU cloud advection. */
+  setWindGrid(grid: WindGrid | null, hourFloat = 0): void {
+    this.windGrid = grid;
+    this.windHourFloat = hourFloat;
+    if (!grid) {
+      this.uploadedWindSig = '';
+      this.hasUploadedWind = false;
+    }
+    if (this.config.mode !== 'off' && this.config.isPlaying) {
+      this.terrainTileRevision++;
+      this.map?.triggerRepaint();
+    }
+  }
+
+  private ensureWindTexture(gl: WebGL2RenderingContext): void {
+    const grid = this.windGrid;
+    if (!grid) {
+      this.hasUploadedWind = false;
+      return;
+    }
+    const hourQ = Math.round(Math.max(0, this.windHourFloat) * 4);
+    const sig = `${grid.fetchedAtMs}|${grid.west},${grid.south},${grid.east},${grid.north}|${grid.cols}x${grid.rows}|${hourQ}`;
+    if (sig === this.uploadedWindSig && this.windTex) return;
+
+    const packed = packSatelliteWindTexture(grid, hourQ / 4);
+    this.uploadedWindSig = sig;
+    this.hasUploadedWind = packed.hasData;
+    this.uploadedWindBounds = [packed.west, packed.south, packed.east, packed.north];
+    this.uploadedWindDims = [packed.cols, packed.rows];
+    if (!packed.hasData) return;
+
+    if (!this.windTex) {
+      this.windTex = gl.createTexture();
+    }
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D, this.windTex);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.texImage2D(
+      gl.TEXTURE_2D,
+      0,
+      gl.RGBA,
+      packed.cols,
+      packed.rows,
+      0,
+      gl.RGBA,
+      gl.UNSIGNED_BYTE,
+      packed.rgba,
+    );
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  }
+
   onAdd(map: maplibregl.Map, gl: WebGL2RenderingContext): void {
     this.map = map;
     this.programs.clear();
     this.terrainProgram = null;
+    this.windTex = null;
+    this.uploadedWindSig = '';
+    this.hasUploadedWind = false;
 
     const gridMesh = buildUnitGridMesh(TILE_GRID_DIVS, TILE_GRID_DIVS);
     this.unitGridVertCount = gridMesh.length / 2;
@@ -275,11 +428,15 @@ export class GpuSatelliteLayer implements maplibregl.CustomLayerInterface {
     if (this.unitGridBuf) gl.deleteBuffer(this.unitGridBuf);
     if (this.terrainQuadBuf) gl.deleteBuffer(this.terrainQuadBuf);
     if (this.emptyTex) gl.deleteTexture(this.emptyTex);
+    if (this.windTex) gl.deleteTexture(this.windTex);
     for (const entry of this.textures.values()) gl.deleteTexture(entry.tex);
     this.textures.clear();
     this.unitGridBuf = null;
     this.terrainQuadBuf = null;
     this.emptyTex = null;
+    this.windTex = null;
+    this.uploadedWindSig = '';
+    this.hasUploadedWind = false;
     this.map = null;
   }
 
@@ -598,6 +755,29 @@ export class GpuSatelliteLayer implements maplibregl.CustomLayerInterface {
     // so users clearly distinguish live observed clouds from HRRR forecast precipitation
     const opacity = frameA.isFuture ? spec.opacity * 0.65 : spec.opacity;
     gl.uniform1f(bundle.uOpacity, opacity);
+
+    // Bind tiny 144-byte 6×6 upper-mid wind texture for 60 FPS wind-advected cloud morphing
+    this.ensureWindTexture(gl);
+    const dtSec = isBlending
+      ? Math.max(60, Math.min(1800, (frameB.targetMs - frameA.targetMs) / 1000))
+      : 0;
+    const canAdvect = isBlending && this.hasUploadedWind && this.windTex !== null && dtSec > 0;
+    gl.uniform1f(bundle.uHasWind, canAdvect ? 1.0 : 0.0);
+    gl.uniform1f(
+      bundle.uAdvectFactor,
+      canAdvect ? computeSatelliteAdvectFactor(z, dtSec) : 0.0,
+    );
+    gl.uniform4f(
+      bundle.uWindBounds,
+      this.uploadedWindBounds[0],
+      this.uploadedWindBounds[1],
+      this.uploadedWindBounds[2],
+      this.uploadedWindBounds[3],
+    );
+    gl.uniform2f(bundle.uWindDims, this.uploadedWindDims[0], this.uploadedWindDims[1]);
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D, canAdvect ? this.windTex : this.emptyTex);
+    gl.uniform1i(bundle.uWindTex, 2);
 
     const uniqueObs = this.getUniqueObservedFrames();
     const fallbackSlots = uniqueObs.map((f) => f.slotKey);
