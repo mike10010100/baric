@@ -5,3 +5,6 @@ dist/
 *.tsbuildinfo
 .vite/
 test-results/
+worker/dist/
+worker/*.sqlite*
+worker/.dev.vars

@@ -333,15 +333,25 @@ export type WatchdogAlertCategory =
   | 'precip'
   | 'advisory';
 
+export type WarningTier = 'all' | 'warnings' | 'extreme';
+export type PrecipMinIntensity = 'any' | 'heavy';
+export type AlertPresetId = 'essential' | 'chaser' | 'severe' | 'custom';
+
 export interface AlertWatchdogRules {
   /** Master toggle for live in-app Dark Sky status banner & watchdog evaluation */
   enabled: boolean;
-  /** Dispatch native OS / PWA notifications when Notification.permission === 'granted' */
+  /** Dispatch native OS / PWA notifications while Baric is open */
   browserNotifications: boolean;
+  /** Opt-in closed-app encrypted Web Push via baric-api Cloudflare Worker */
+  backgroundPush: boolean;
   /** Dark Sky hyperlocal rain / snow starting soon & ending soon alerts */
   rainOnset: boolean;
+  /** Minimum precipitation intensity to trigger onset alerts */
+  precipMinIntensity: PrecipMinIntensity;
   /** Official NWS / ECCC / MET Norway warnings intersecting watched locations */
   severeWarnings: boolean;
+  /** Severity tier filter for official warnings */
+  warningTier: WarningTier;
   /** Live GOES GLM lightning strike proximity alerts */
   lightningProximity: boolean;
   /** Lightning alert radius in km (16 = 10 mi, 24 = 15 mi, 40 = 25 mi) */
@@ -350,8 +360,16 @@ export interface AlertWatchdogRules {
   highWindThresholdKmh: number | null;
   /** Alert when temperature or feels-like drops to <= 0°C (32°F) */
   freezeAlert: boolean;
-  /** Suppress non-extreme OS notifications during 10 PM – 7 AM local time */
+  /** Suppress OS/push notifications during custom quiet hours */
   quietHoursEnabled: boolean;
+  /** Local quiet-hours start hour [0..23] (default 22 = 10 PM) */
+  quietStartHour: number;
+  /** Local quiet-hours end hour [0..23] (default 7 = 7 AM) */
+  quietEndHour: number;
+  /** Allow Tornado Warnings & Extreme emergencies to break through quiet hours */
+  quietBypassExtreme: boolean;
+  /** Per-location muted place IDs (still viewable in dashboard, no banner or push) */
+  mutedPlaceIds: string[];
 }
 
 export interface WatchdogAlertItem {

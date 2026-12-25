@@ -1,13 +1,17 @@
 import { findAlertsAtPoint } from './alerts';
 import { getCachedGlmFlashes } from './lightning';
 import { computePrecipEta, type PrecipEtaSummary } from './precipEta';
+import { BARIC_API_BASE, reportClientError } from './telemetry';
 import type {
+  AlertPresetId,
   AlertWatchdogRules,
   Minutely15Point,
   PointWeather,
+  PrecipMinIntensity,
   SavedLocation,
   TimelineFrame,
   UnitsSystem,
+  WarningTier,
   WatchdogAlertCategory,
   WatchdogAlertItem,
   WatchdogLogEntry,
@@ -27,14 +31,119 @@ const MAX_LOG_ENTRIES = 20;
 export const DEFAULT_WATCHDOG_RULES: AlertWatchdogRules = {
   enabled: true,
   browserNotifications: false,
+  backgroundPush: false,
   rainOnset: true,
+  precipMinIntensity: 'any',
   severeWarnings: true,
+  warningTier: 'warnings',
   lightningProximity: true,
   lightningRadiusKm: 24,
   highWindThresholdKmh: 64, // ~40 mph
   freezeAlert: false,
-  quietHoursEnabled: false,
+  quietHoursEnabled: true,
+  quietStartHour: 22,
+  quietEndHour: 7,
+  quietBypassExtreme: true,
+  mutedPlaceIds: [],
 };
+
+export interface AlertPresetConfig {
+  id: Exclude<AlertPresetId, 'custom'>;
+  label: string;
+  description: string;
+  patch: Pick<
+    AlertWatchdogRules,
+    | 'enabled'
+    | 'rainOnset'
+    | 'precipMinIntensity'
+    | 'severeWarnings'
+    | 'warningTier'
+    | 'lightningProximity'
+    | 'lightningRadiusKm'
+    | 'highWindThresholdKmh'
+    | 'freezeAlert'
+    | 'quietHoursEnabled'
+    | 'quietBypassExtreme'
+  >;
+}
+
+export const ALERT_PRESETS: AlertPresetConfig[] = [
+  {
+    id: 'essential',
+    label: 'Essential',
+    description: 'Rain/snow onset, official warnings, lightning within 15 mi & quiet nights',
+    patch: {
+      enabled: true,
+      rainOnset: true,
+      precipMinIntensity: 'any',
+      severeWarnings: true,
+      warningTier: 'warnings',
+      lightningProximity: true,
+      lightningRadiusKm: 24,
+      highWindThresholdKmh: 64,
+      freezeAlert: false,
+      quietHoursEnabled: true,
+      quietBypassExtreme: true,
+    },
+  },
+  {
+    id: 'chaser',
+    label: 'Storm Chaser',
+    description: 'All watches, warnings & advisories, 25 mi lightning, 30 mph gusts, freeze, 24/7',
+    patch: {
+      enabled: true,
+      rainOnset: true,
+      precipMinIntensity: 'any',
+      severeWarnings: true,
+      warningTier: 'all',
+      lightningProximity: true,
+      lightningRadiusKm: 40,
+      highWindThresholdKmh: 48,
+      freezeAlert: true,
+      quietHoursEnabled: false,
+      quietBypassExtreme: true,
+    },
+  },
+  {
+    id: 'severe',
+    label: 'Severe Only',
+    description: 'Life-threatening emergencies & 50 mph gusts only — zero noise',
+    patch: {
+      enabled: true,
+      rainOnset: false,
+      precipMinIntensity: 'heavy',
+      severeWarnings: true,
+      warningTier: 'extreme',
+      lightningProximity: false,
+      lightningRadiusKm: 16,
+      highWindThresholdKmh: 80,
+      freezeAlert: false,
+      quietHoursEnabled: true,
+      quietBypassExtreme: true,
+    },
+  },
+];
+
+export function detectAlertPreset(rules: AlertWatchdogRules): AlertPresetId {
+  for (const preset of ALERT_PRESETS) {
+    const p = preset.patch;
+    if (
+      rules.enabled === p.enabled &&
+      rules.rainOnset === p.rainOnset &&
+      rules.precipMinIntensity === p.precipMinIntensity &&
+      rules.severeWarnings === p.severeWarnings &&
+      rules.warningTier === p.warningTier &&
+      rules.lightningProximity === p.lightningProximity &&
+      rules.lightningRadiusKm === p.lightningRadiusKm &&
+      rules.highWindThresholdKmh === p.highWindThresholdKmh &&
+      rules.freezeAlert === p.freezeAlert &&
+      rules.quietHoursEnabled === p.quietHoursEnabled
+    ) {
+      return preset.id;
+    }
+  }
+  return 'custom';
+}
 
 export interface WatchedPlaceInput {
   id: string;
@@ -50,6 +159,7 @@ export interface WatchedPlaceStatus {
   lat: number;
   lon: number;
   isCurrentLocation: boolean;
+  isMuted: boolean;
   precipEta: PrecipEtaSummary | null;
   officialAlerts: WeatherAlertFeature[];
   nearestLightningKm: number | null;
@@ -81,6 +191,12 @@ function coordKey(lat: number, lon: number): string {
   return `${lat.toFixed(2)},${lon.toFixed(2)}`;
 }
 
+function clampHour(val: unknown, fallback: number): number {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(0, Math.min(23, Math.floor(n)));
+}
+
 export function loadWatchdogRules(): AlertWatchdogRules {
   try {
     const raw = localStorage.getItem(RULES_KEY);
@@ -97,17 +213,35 @@ export function loadWatchdogRules(): AlertWatchdogRules {
       p.highWindThresholdKmh === 80
         ? p.highWindThresholdKmh
         : DEFAULT_WATCHDOG_RULES.highWindThresholdKmh;
+    const warningTier: WarningTier =
+      p.warningTier === 'all' || p.warningTier === 'warnings' || p.warningTier === 'extreme'
+        ? p.warningTier
+        : DEFAULT_WATCHDOG_RULES.warningTier;
+    const precipMinIntensity: PrecipMinIntensity =
+      p.precipMinIntensity === 'any' || p.precipMinIntensity === 'heavy'
+        ? p.precipMinIntensity
+        : DEFAULT_WATCHDOG_RULES.precipMinIntensity;
+    const mutedPlaceIds = Array.isArray(p.mutedPlaceIds)
+      ? p.mutedPlaceIds.filter((x): x is string => typeof x === 'string').slice(0, 20)
+      : [];
+
     return {
       enabled: typeof p.enabled === 'boolean' ? p.enabled : DEFAULT_WATCHDOG_RULES.enabled,
       browserNotifications:
         typeof p.browserNotifications === 'boolean'
           ? p.browserNotifications
           : DEFAULT_WATCHDOG_RULES.browserNotifications,
+      backgroundPush:
+        typeof p.backgroundPush === 'boolean'
+          ? p.backgroundPush
+          : DEFAULT_WATCHDOG_RULES.backgroundPush,
       rainOnset: typeof p.rainOnset === 'boolean' ? p.rainOnset : DEFAULT_WATCHDOG_RULES.rainOnset,
+      precipMinIntensity,
       severeWarnings:
         typeof p.severeWarnings === 'boolean'
           ? p.severeWarnings
           : DEFAULT_WATCHDOG_RULES.severeWarnings,
+      warningTier,
       lightningProximity:
         typeof p.lightningProximity === 'boolean'
           ? p.lightningProximity
@@ -120,6 +254,13 @@ export function loadWatchdogRules(): AlertWatchdogRules {
         typeof p.quietHoursEnabled === 'boolean'
           ? p.quietHoursEnabled
           : DEFAULT_WATCHDOG_RULES.quietHoursEnabled,
+      quietStartHour: clampHour(p.quietStartHour, DEFAULT_WATCHDOG_RULES.quietStartHour),
+      quietEndHour: clampHour(p.quietEndHour, DEFAULT_WATCHDOG_RULES.quietEndHour),
+      quietBypassExtreme:
+        typeof p.quietBypassExtreme === 'boolean'
+          ? p.quietBypassExtreme
+          : DEFAULT_WATCHDOG_RULES.quietBypassExtreme,
+      mutedPlaceIds,
     };
   } catch {
     return { ...DEFAULT_WATCHDOG_RULES };
@@ -203,9 +344,253 @@ export async function requestBrowserNotificationPermission(): Promise<Notificati
   }
 }
 
-export function isInQuietHours(now = new Date()): boolean {
+export function isInQuietHours(
+  startHour = 22,
+  endHour = 7,
+  now = new Date(),
+): boolean {
+  if (startHour === endHour) return false;
   const hr = now.getHours();
-  return hr >= 22 || hr < 7;
+  if (startHour < endHour) return hr >= startHour && hr < endHour;
+  return hr >= startHour || hr < endHour;
+}
+
+export function formatHourLabel(hour24: number): string {
+  const h = ((Math.floor(hour24) % 24) + 24) % 24;
+  if (h === 0) return '12 AM';
+  if (h === 12) return '12 PM';
+  return h < 12 ? `${h} AM` : `${h - 12} PM`;
+}
+
+// =========================================================================
+// Closed-App Encrypted Web Push (Cloudflare Worker `baric-api`)
+// =========================================================================
+
+export interface BackgroundPushCapability {
+  supported: boolean;
+  isIosNeedsHomescreen: boolean;
+}
+
+export function getBackgroundPushCapability(): BackgroundPushCapability {
+  if (typeof window === 'undefined' || typeof navigator === 'undefined') {
+    return { supported: false, isIosNeedsHomescreen: false };
+  }
+  const ua = navigator.userAgent || '';
+  const isIos =
+    /iPad|iPhone|iPod/.test(ua) ||
+    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  const standalone =
+    window.matchMedia?.('(display-mode: standalone)').matches ||
+    (navigator as Navigator & { standalone?: boolean }).standalone === true;
+
+  if (isIos && !standalone) {
+    return { supported: false, isIosNeedsHomescreen: true };
+  }
+
+  const supported =
+    'serviceWorker' in navigator &&
+    'PushManager' in window &&
+    'Notification' in window;
+  return { supported, isIosNeedsHomescreen: false };
+}
+
+function base64UrlToUint8Array(b64url: string): Uint8Array<ArrayBuffer> {
+  const clean = b64url.replace(/-/g, '+').replace(/_/g, '/');
+  const pad = '='.repeat((4 - (clean.length % 4)) % 4);
+  const raw = atob(clean + pad);
+  const out = new Uint8Array(new ArrayBuffer(raw.length));
+  for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
+  return out;
+}
+
+function uint8Equal(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+async function fetchVapidPublicKey(): Promise<string> {
+  const res = await fetch(`${BARIC_API_BASE}/v1/push/vapid-public-key`);
+  if (!res.ok) {
+    throw new Error(`Push service unavailable (HTTP ${res.status})`);
+  }
+  const data = (await res.json()) as { publicKey?: string };
+  if (!data.publicKey || data.publicKey.length < 40) {
+    throw new Error('Invalid VAPID public key from server');
+  }
+  return data.publicKey;
+}
+
+async function ensureActivePushSubscription(forceSubscribe: boolean): Promise<PushSubscription | null> {
+  const cap = getBackgroundPushCapability();
+  if (!cap.supported) return null;
+  const reg = await navigator.serviceWorker.ready;
+  let sub = await reg.pushManager.getSubscription();
+  if (!forceSubscribe) return sub;
+
+  const vapidKeyB64 = await fetchVapidPublicKey();
+  const appServerKey = base64UrlToUint8Array(vapidKeyB64);
+
+  // If server VAPID key rotated (e.g. failover migration), cleanly re-subscribe
+  if (sub && sub.options?.applicationServerKey) {
+    const existingKey = new Uint8Array(sub.options.applicationServerKey);
+    if (!uint8Equal(existingKey, appServerKey)) {
+      await sub.unsubscribe().catch(() => {});
+      sub = null;
+    }
+  }
+
+  if (!sub) {
+    sub = await reg.pushManager.subscribe({
+      userVisibleOnly: true,
+      applicationServerKey: appServerKey,
+    });
+  }
+  return sub;
+}
+
+function buildRemoteSyncPayload(
+  sub: PushSubscription,
+  places: WatchedPlaceInput[],
+  rules: AlertWatchdogRules,
+  units: UnitsSystem,
+) {
+  const mutedSet = new Set(rules.mutedPlaceIds);
+  return {
+    subscription: sub.toJSON(),
+    places: places.slice(0, 6).map((p) => ({
+      id: p.id,
+      name: p.name,
+      lat: Number(p.lat.toFixed(3)),
+      lon: Number(p.lon.toFixed(3)),
+      muted: mutedSet.has(p.id),
+    })),
+    rules: {
+      enabled: rules.enabled,
+      rainOnset: rules.rainOnset,
+      precipMinIntensity: rules.precipMinIntensity,
+      severeWarnings: rules.severeWarnings,
+      warningTier: rules.warningTier,
+      highWindThresholdKmh: rules.highWindThresholdKmh,
+      freezeAlert: rules.freezeAlert,
+      quietHoursEnabled: rules.quietHoursEnabled,
+      quietStartHour: rules.quietStartHour,
+      quietEndHour: rules.quietEndHour,
+      quietBypassExtreme: rules.quietBypassExtreme,
+    },
+    tzOffsetMin: new Date().getTimezoneOffset(),
+    units,
+  };
+}
+
+export async function subscribeBackgroundPush(
+  places: WatchedPlaceInput[],
+  rules: AlertWatchdogRules,
+  units: UnitsSystem,
+): Promise<{ ok: boolean; error?: string }> {
+  const cap = getBackgroundPushCapability();
+  if (cap.isIosNeedsHomescreen) {
+    return {
+      ok: false,
+      error: 'Add Baric to your iOS Home Screen first (Share → Add to Home Screen) to enable closed-app push.',
+    };
+  }
+  if (!cap.supported) {
+    return { ok: false, error: 'This browser does not support Web Push.' };
+  }
+
+  const perm = await requestBrowserNotificationPermission();
+  if (perm !== 'granted') {
+    return { ok: false, error: 'Notification permission was not granted.' };
+  }
+
+  try {
+    const sub = await ensureActivePushSubscription(true);
+    if (!sub) {
+      return { ok: false, error: 'Could not register browser push subscription.' };
+    }
+
+    const res = await fetch(`${BARIC_API_BASE}/v1/push/subscribe`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(buildRemoteSyncPayload(sub, places, rules, units)),
+    });
+    if (!res.ok) {
+      const msg = `Subscribe failed (HTTP ${res.status})`;
+      reportClientError('push_error', msg, 'baric-api');
+      return { ok: false, error: msg };
+    }
+    return { ok: true };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Unable to enable background push';
+    reportClientError('push_error', msg, 'baric-api');
+    return { ok: false, error: msg };
+  }
+}
+
+export async function syncBackgroundPushIfActive(
+  places: WatchedPlaceInput[],
+  rules: AlertWatchdogRules,
+  units: UnitsSystem,
+): Promise<void> {
+  if (!rules.backgroundPush) return;
+  if (getNotificationSupportState() !== 'granted') return;
+  try {
+    const sub = await ensureActivePushSubscription(false);
+    if (!sub) return;
+    await fetch(`${BARIC_API_BASE}/v1/push/subscribe`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(buildRemoteSyncPayload(sub, places, rules, units)),
+    });
+  } catch {
+    // Graceful silent retry on next rule/place change
+  }
+}
+
+export async function unsubscribeBackgroundPush(): Promise<void> {
+  try {
+    const sub = await ensureActivePushSubscription(false);
+    if (!sub) return;
+    await fetch(`${BARIC_API_BASE}/v1/push/unsubscribe`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ endpoint: sub.endpoint }),
+    }).catch(() => {});
+    await sub.unsubscribe().catch(() => {});
+  } catch {
+    // Graceful no-op
+  }
+}
+
+export async function sendRealBackgroundPushTest(
+  placeName: string,
+  lat: number,
+  lon: number,
+): Promise<{ ok: boolean; error?: string }> {
+  try {
+    const sub = await ensureActivePushSubscription(true);
+    if (!sub) return { ok: false, error: 'No active push subscription.' };
+    const res = await fetch(`${BARIC_API_BASE}/v1/push/test`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        subscription: sub.toJSON(),
+        placeName,
+        lat,
+        lon,
+      }),
+    });
+    const data = (await res.json().catch(() => ({}))) as { ok?: boolean; detail?: string; error?: string };
+    if (!res.ok || !data.ok) {
+      return { ok: false, error: data.detail || data.error || `HTTP ${res.status}` };
+    }
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Push test failed' };
+  }
 }
 
 function haversineKm(lat1: number, lon1: number, lat2: number, lon2: number): number {
@@ -262,7 +647,12 @@ async function fetchLightweightWeather(
         `&current=temperature_2m,apparent_temperature,is_day,precipitation,weather_code,wind_gusts_10m` +
         `&minutely_15=precipitation,rain,snowfall,weather_code&forecast_minutely_15=24&timezone=auto`;
       const res = await fetch(url, { signal });
-      if (!res.ok) return cached ?? null;
+      if (!res.ok) {
+        if (res.status >= 500 || res.status === 429) {
+          reportClientError('upstream_error', `Open-Meteo HTTP ${res.status}`, 'open-meteo');
+        }
+        return cached ?? null;
+      }
       const om = await res.json();
       if (!om?.current) return cached ?? null;
 
@@ -347,6 +737,7 @@ function classifyOfficialCategory(alert: WeatherAlertFeature): WatchdogAlertCate
     alert.severity === 'Extreme' ||
     ev.includes('tornado warning') ||
     ev.includes('flash flood emergency') ||
+    ev.includes('hurricane warning') ||
     ev.includes('tsunami warning')
   ) {
     return 'extreme';
@@ -360,6 +751,15 @@ function classifyOfficialCategory(alert: WeatherAlertFeature): WatchdogAlertCate
     return 'severe';
   }
   return 'advisory';
+}
+
+function matchesWarningTier(
+  cat: WatchdogAlertCategory,
+  tier: WarningTier,
+): boolean {
+  if (tier === 'extreme') return cat === 'extreme';
+  if (tier === 'warnings') return cat === 'extreme' || cat === 'severe';
+  return true;
 }
 
 const CATEGORY_RANK: Record<WatchdogAlertCategory, number> = {
@@ -400,6 +800,7 @@ export async function evaluateAllWatchedPlaces(opts: {
 
   const flashes = getCachedGlmFlashes(lightningBucket);
   const nowMs = Date.now();
+  const mutedSet = new Set(rules.mutedPlaceIds);
 
   // Fetch compact Open-Meteo 15m snapshots politely for up to the first 4 watched locations
   const weatherSnapshots = await Promise.all(
@@ -415,6 +816,7 @@ export async function evaluateAllWatchedPlaces(opts: {
   for (let i = 0; i < places.length; i++) {
     const place = places[i];
     const wx = weatherSnapshots[i];
+    const isMuted = mutedSet.has(place.id);
     const officialAlerts = findAlertsAtPoint(place.lat, place.lon, alertsList);
 
     // Compute nearest live GLM lightning flash
@@ -453,11 +855,12 @@ export async function evaluateAllWatchedPlaces(opts: {
 
     const activeAlerts: WatchdogAlertItem[] = [];
 
-    if (rules.enabled) {
-      // 1. Official NWS / ECCC / MET Norway Warnings
+    if (rules.enabled && !isMuted) {
+      // 1. Official NWS / ECCC / MET Norway Warnings (filtered by warningTier)
       if (rules.severeWarnings && officialAlerts.length > 0) {
-        for (const alert of officialAlerts.slice(0, 3)) {
+        for (const alert of officialAlerts.slice(0, 4)) {
           const cat = classifyOfficialCategory(alert);
+          if (!matchesWarningTier(cat, rules.warningTier)) continue;
           activeAlerts.push({
             id: `official:${place.id}:${alert.id}`,
             dedupeKey: `official:${alert.id}`,
@@ -494,12 +897,16 @@ export async function evaluateAllWatchedPlaces(opts: {
         });
       }
 
-      // 3. Dark Sky Precipitation Starting Soon / Ending Soon
+      // 3. Dark Sky Precipitation Starting Soon / Ending Soon (respecting precipMinIntensity)
       if (rules.rainOnset && precipEta && precipEta.status !== 'dry') {
+        const minBar = rules.precipMinIntensity === 'heavy' ? 0.55 : 0.01;
         const soonIncoming =
           precipEta.status === 'incoming' &&
-          precipEta.bars.some((b) => b.offsetMin > 0 && b.offsetMin <= 60 && b.level01 > 0);
-        const activePrecip = precipEta.status === 'active';
+          precipEta.bars.some((b) => b.offsetMin > 0 && b.offsetMin <= 60 && b.level01 >= minBar);
+        const activePrecip =
+          precipEta.status === 'active' &&
+          (rules.precipMinIntensity === 'any' ||
+            precipEta.bars.some((b) => b.offsetMin <= 30 && b.level01 >= minBar));
         if (soonIncoming || activePrecip) {
           activeAlerts.push({
             id: `precip:${place.id}:${precipEta.status}:${precipEta.precipType}`,
@@ -561,6 +968,7 @@ export async function evaluateAllWatchedPlaces(opts: {
       lat: place.lat,
       lon: place.lon,
       isCurrentLocation: place.isCurrentLocation,
+      isMuted,
       precipEta,
       officialAlerts,
       nearestLightningKm,
@@ -576,7 +984,7 @@ export async function evaluateAllWatchedPlaces(opts: {
 }
 
 /**
- * Picks the single highest-priority active alert across all watched places for the
+ * Picks the single highest-priority active alert across all unmuted watched places for the
  * floating Dark Sky status banner.
  */
 export function pickHeadlineAlert(
@@ -584,6 +992,7 @@ export function pickHeadlineAlert(
 ): { alert: WatchdogAlertItem; status: WatchedPlaceStatus } | null {
   let best: { alert: WatchdogAlertItem; status: WatchedPlaceStatus } | null = null;
   for (const st of statuses) {
+    if (st.isMuted) continue;
     for (const alert of st.activeAlerts) {
       if (
         !best ||
@@ -654,11 +1063,13 @@ export async function dispatchNewWatchdogAlerts(
 
   const cooldowns = loadCooldowns();
   const now = Date.now();
-  const quiet = rules.quietHoursEnabled && isInQuietHours();
+  const quiet =
+    rules.quietHoursEnabled && isInQuietHours(rules.quietStartHour, rules.quietEndHour);
   const newLogEntries: WatchdogLogEntry[] = [];
   let cooldownChanged = false;
 
   for (const st of statuses) {
+    if (st.isMuted) continue;
     for (const item of st.activeAlerts) {
       const exp = cooldowns[item.dedupeKey] ?? 0;
       if (exp > now) continue;
@@ -683,7 +1094,7 @@ export async function dispatchNewWatchdogAlerts(
       const allowOsPush =
         rules.browserNotifications &&
         getNotificationSupportState() === 'granted' &&
-        (!quiet || item.category === 'extreme');
+        (!quiet || (item.category === 'extreme' && rules.quietBypassExtreme));
 
       if (allowOsPush) {
         const hashUrl = `./#map=8.50/${item.lat.toFixed(3)}/${item.lon.toFixed(3)}`;
@@ -709,7 +1120,7 @@ export async function sendTestWatchdogNotification(
 ): Promise<boolean> {
   return showNativeNotification(
     `Baric Alerts Active · ${placeName}`,
-    'Test alert confirmed — you will be notified of rain onset, lightning proximity & severe warnings.',
+    'Local alert confirmed — Baric will notify you of rain onset, lightning & severe warnings while open.',
     'baric-test-alert',
     {
       lat,
@@ -722,7 +1133,7 @@ export async function sendTestWatchdogNotification(
 /**
  * Mirrors compact watched-location & rule metadata into Service Worker Cache Storage
  * and opportunistically registers PWA Periodic Background Sync (Chromium/Android PWAs)
- * so severe NWS alerts can check even when the PWA tab is backgrounded.
+ * as a local fallback when Closed-App Web Push is not enabled.
  */
 export async function syncWatchdogToServiceWorker(
   places: WatchedPlaceInput[],
@@ -730,20 +1141,27 @@ export async function syncWatchdogToServiceWorker(
 ): Promise<void> {
   if (typeof window === 'undefined' || !('caches' in window)) return;
   try {
+    const mutedSet = new Set(rules.mutedPlaceIds);
     const cache = await caches.open(SW_WATCHDOG_CACHE);
     const payload = {
       updatedAtMs: Date.now(),
       rules: {
         enabled: rules.enabled,
         browserNotifications: rules.browserNotifications,
+        backgroundPush: rules.backgroundPush,
         severeWarnings: rules.severeWarnings,
+        warningTier: rules.warningTier,
         quietHoursEnabled: rules.quietHoursEnabled,
+        quietStartHour: rules.quietStartHour,
+        quietEndHour: rules.quietEndHour,
+        quietBypassExtreme: rules.quietBypassExtreme,
       },
       places: places.slice(0, 6).map((p) => ({
         id: p.id,
         name: p.name,
         lat: Number(p.lat.toFixed(3)),
         lon: Number(p.lon.toFixed(3)),
+        muted: mutedSet.has(p.id),
       })),
     };
     await cache.put(
@@ -753,10 +1171,10 @@ export async function syncWatchdogToServiceWorker(
       }),
     );
 
-    // Opportunistically register PWA Periodic Background Sync when permitted (Android/Desktop Chrome PWA)
     if (
       rules.enabled &&
       rules.browserNotifications &&
+      !rules.backgroundPush &&
       getNotificationSupportState() === 'granted' &&
       'serviceWorker' in navigator
     ) {

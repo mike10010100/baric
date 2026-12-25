@@ -1,3 +1,4 @@
+import { reportClientError } from './telemetry';
 import type { WeatherAlertFeature } from '../types/radar';
 
 export function classifyAlertColor(event: string): string {
@@ -58,7 +59,12 @@ export async function fetchActiveNwsAlerts(): Promise<AlertsBundle> {
     'https://api.weather.gov/alerts/active?status=actual&message_type=alert',
     { headers: { Accept: 'application/geo+json' } },
   );
-  if (!res.ok) throw new Error(`NWS alerts HTTP ${res.status}`);
+  if (!res.ok) {
+    if (res.status >= 500 || res.status === 429) {
+      reportClientError('upstream_error', `NWS alerts HTTP ${res.status}`, 'nws-alerts');
+    }
+    throw new Error(`NWS alerts HTTP ${res.status}`);
+  }
   const data = (await res.json()) as { features?: RawNwsAlertFeature[] };
   const alerts: WeatherAlertFeature[] = [];
   const geoFeatures: GeoJSON.Feature[] = [];
