@@ -1,5 +1,5 @@
-import { sampleWind500At, sampleWind700At } from './wind';
-import type { StormTracksBundle, WindGrid } from '../types/radar';
+import { sampleWind10mAt, sampleWind500At, sampleWind700At } from './wind';
+import type { StormMotionVector, StormTracksBundle, WindGrid } from '../types/radar';
 
 export type SteeringSource = 'storm-cells' | 'steering-700' | 'steering-layer';
 
@@ -262,6 +262,86 @@ export function computeBunkersRightMover(
     speedKt: Math.max(4, Math.min(90, Math.round(speedMs * MS_TO_KT))),
     shearKt: Math.round(shearMag * MS_TO_KT),
   };
+}
+
+/**
+ * Computes the best auto-seeded Pro WSR-88D Storm-Relative Velocity (SRV) storm motion vector
+ * at a radar dome `(lat, lon)` using a strict meteorological hierarchy:
+ * 1. Nearby live IEM NEXRAD tracked storm cells (matching station or within ~220 km)
+ * 2. Bunkers et al. (2000) Right-Moving Supercell motion from 10 m & 500 hPa winds
+ * 3. Mid-level 700 hPa / 700–500 hPa mean steering flow fallback
+ * Never falls back to 10 m surface friction wind alone.
+ */
+export function computeSrvStormMotionAt(
+  lat: number,
+  lon: number,
+  opts: { stationId?: string; hourFloat?: number; maxCellRadiusKm?: number } = {},
+): StormMotionVector | null {
+  const hourFloat = opts.hourFloat ?? 0;
+  const maxRadiusKm = opts.maxCellRadiusKm ?? 220;
+
+  // 1. Live NEXRAD storm cells around the radar dome
+  if (sharedStormTracks && sharedStormTracks.cells.length > 0 && hourFloat <= 1.0) {
+    const nearby: Array<{ distKm: number; uMs: number; vMs: number }> = [];
+    for (const c of sharedStormTracks.cells) {
+      if (c.speedKt < 5 || !Number.isFinite(c.motionFromDeg)) continue;
+      const distKm = fastDistKm(lat, lon, c.lat, c.lon);
+      const matchesDome = Boolean(opts.stationId && c.stationId === opts.stationId);
+      if (!matchesDome && distKm > maxRadiusKm) continue;
+      const vec = vectorFromSpeedAndFromDeg(c.speedKt * KT_TO_MS, c.motionFromDeg);
+      // Slightly prefer cells directly tracked by the selected radar dome
+      nearby.push({ distKm: matchesDome ? distKm * 0.6 : distKm, uMs: vec.uMs, vMs: vec.vMs });
+    }
+    if (nearby.length > 0) {
+      nearby.sort((a, b) => a.distKm - b.distKm);
+      const take = nearby.slice(0, 8);
+      let sumU = 0;
+      let sumV = 0;
+      let sumW = 0;
+      for (const item of take) {
+        const w = 1 / (item.distKm + 25);
+        sumU += item.uMs * w;
+        sumV += item.vMs * w;
+        sumW += w;
+      }
+      if (sumW > 0) {
+        const vec = buildSteeringVector(sumU / sumW, sumV / sumW, 'storm-cells', 'Storm Cells');
+        return {
+          fromDeg: (Math.round(vec.fromDeg / 5) * 5) % 360,
+          speedKt: Math.max(4, Math.min(80, Math.round(vec.speedKt))),
+          source: 'storm-cell',
+        };
+      }
+    }
+  }
+
+  // 2. Bunkers Right-Mover from surface (10 m) + mid-level (500 hPa) shear
+  if (sharedWindGrid) {
+    const sfc = sampleWind10mAt(sharedWindGrid, lat, lon, hourFloat);
+    const mid500 = sampleWind500At(sharedWindGrid, lat, lon, hourFloat);
+    if (sfc && mid500) {
+      const rm = computeBunkersRightMover(sfc, mid500, lat);
+      return {
+        fromDeg: (Math.round(rm.fromDeg / 5) * 5) % 360,
+        speedKt: Math.max(4, Math.min(80, rm.speedKt)),
+        source: 'bunkers-rm',
+        shearKt: rm.shearKt,
+      };
+    }
+
+    // 3. Mid-level 700 hPa mean steering fallback when 500 hPa or 10 m isn't available
+    const w700 = sampleWind700At(sharedWindGrid, lat, lon, hourFloat);
+    if (w700) {
+      const vec = buildSteeringVector(w700.u, w700.v, 'steering-700', '700 hPa');
+      return {
+        fromDeg: (Math.round(vec.fromDeg / 5) * 5) % 360,
+        speedKt: Math.max(4, Math.min(80, Math.round(vec.speedKt))),
+        source: 'steering-700',
+      };
+    }
+  }
+
+  return null;
 }
 
 /**

@@ -41,7 +41,11 @@ import {
   registerBaricTileProtocol,
   sampleCompositeAt,
 } from '../providers/tileHarmonizer';
-import { setSharedWindGrid } from '../providers/steeringFlow';
+import {
+  sampleSteeringVectorAt,
+  setSharedWindGrid,
+  type SteeringVector,
+} from '../providers/steeringFlow';
 import {
   computeVectorShearKt,
   fetchWindGrid,
@@ -166,7 +170,7 @@ interface RadarMapProps {
   measurePreview: MeasurePoint | null;
   onMeasureClick?: (pt: MeasurePoint) => void;
   onMeasurePreview?: (pt: MeasurePoint | null) => void;
-  onMeasureWindSpeedChange?: (speedKmh: number | null) => void;
+  onMeasureSteeringChange?: (steering: SteeringVector | null) => void;
   cameraCommand: CameraCommand | null;
   onMapClick: (lat: number, lon: number) => void;
   onSelectStation: (station: RadarStation) => void;
@@ -344,6 +348,7 @@ export function RadarMap(props: RadarMapProps) {
     selectedElevationDeg,
     stormMotion,
     splitView,
+    secondaryMoment,
     volumetric3D,
     volCutoffDbz,
     volExaggeration,
@@ -627,14 +632,12 @@ export function RadarMap(props: RadarMapProps) {
 
       if (cur.measureMode && cur.measurePoints.length === 1) {
         cur.onMeasurePreview?.({ lat, lon });
-        if (windGridRef.current) {
-          const midLat = (cur.measurePoints[0].lat + lat) * 0.5;
-          const midLon = (cur.measurePoints[0].lon + lon) * 0.5;
-          const af = cur.frames[cur.activeFrameIndex];
-          const hr = Math.max(0, (af?.forecastMinutes ?? 0) / 60);
-          const ws = sampleWindAt(windGridRef.current, midLat, midLon, hr);
-          cur.onMeasureWindSpeedChange?.(ws ? ws.speedKmh : null);
-        }
+        const midLat = (cur.measurePoints[0].lat + lat) * 0.5;
+        const midLon = (cur.measurePoints[0].lon + lon) * 0.5;
+        const af = cur.frames[cur.activeFrameIndex];
+        const hr = Math.max(0, (af?.forecastMinutes ?? 0) / 60);
+        const steering = sampleSteeringVectorAt(midLat, midLon, { hourFloat: hr });
+        cur.onMeasureSteeringChange?.(steering);
       }
 
       // In Pro Single-Site WSR-88D mode, compute exact polar gate & 4/3 beam height AGL
@@ -1040,9 +1043,13 @@ export function RadarMap(props: RadarMapProps) {
       const activeFrame = cur.frames[cur.activeFrameIndex];
       const forecastHour = Math.max(0, (activeFrame?.forecastMinutes ?? 0) / 60);
       const hasForecastFrames = cur.frames.some((f) => f.kind !== 'observed');
-      // Lazily warm the 6×6 steering grid (includes 700/500 hPa) on Play or +6h intent
-      // so guided optical flow gets physical priors with ZERO calls on passive page load!
-      const needSteering = cur.isPlaying || hasForecastFrames;
+      // Lazily warm the 6×6 steering grid (includes 10 m, 700 hPa & 500 hPa) on Play, +6h,
+      // Measure ETA ruler, or Pro WSR-88D SRV — ZERO calls on passive page load!
+      const srvActive =
+        cur.proMode &&
+        cur.selectedStation?.stationType === 'WSR-88D' &&
+        (cur.selectedMoment === 'SRV' || (cur.splitView && cur.secondaryMoment === 'SRV'));
+      const needSteering = cur.isPlaying || hasForecastFrames || cur.measureMode || srvActive;
       const needAtmosphere = cur.windEnabled || cur.isobarsEnabled || needSteering;
 
       if (!needAtmosphere) {
@@ -1122,6 +1129,18 @@ export function RadarMap(props: RadarMapProps) {
             hourFloat: hr,
           });
           dispatchIsobars(grid, hr, latest.isobarsEnabled);
+          if (latest.measureMode && latest.measurePoints.length >= 1) {
+            const p0 = latest.measurePoints[0];
+            const p1 = latest.measurePoints[1] ?? latest.measurePreview;
+            if (p0 && p1) {
+              const steering = sampleSteeringVectorAt(
+                (p0.lat + p1.lat) * 0.5,
+                (p0.lon + p1.lon) * 0.5,
+                { hourFloat: hr },
+              );
+              latest.onMeasureSteeringChange?.(steering);
+            }
+          }
           map.triggerRepaint();
         })
         .catch(() => {
@@ -1552,27 +1571,39 @@ export function RadarMap(props: RadarMapProps) {
     level2Volume,
   ]);
 
-  // 3b. Synchronize shared Open-Meteo Wind Streamlines & Live Baric Isobars on toggle, altitude, theme, or forecast frame change
+  // 3b. Synchronize shared Open-Meteo Wind Streamlines, Live Baric Isobars & lazy steering grid
   useEffect(() => {
     if (!styleReadyRef.current) return;
     refreshWindRef.current();
-    if (
-      latestRef.current.measureMode &&
-      latestRef.current.measurePoints.length >= 2 &&
-      windGridRef.current
-    ) {
+    if (latestRef.current.measureMode && latestRef.current.measurePoints.length >= 2) {
       const [p0, p1] = latestRef.current.measurePoints;
       const af = latestRef.current.frames[latestRef.current.activeFrameIndex];
       const hr = Math.max(0, (af?.forecastMinutes ?? 0) / 60);
-      const ws = sampleWindAt(
-        windGridRef.current,
+      const steering = sampleSteeringVectorAt(
         (p0.lat + p1.lat) * 0.5,
         (p0.lon + p1.lon) * 0.5,
-        hr,
+        { hourFloat: hr },
       );
-      latestRef.current.onMeasureWindSpeedChange?.(ws ? ws.speedKmh : null);
+      latestRef.current.onMeasureSteeringChange?.(steering);
     }
-  }, [windEnabled, windAltitude, isobarsEnabled, isPlaying, view3D, terrainExaggeration, theme, activeFrameIndex, frames]);
+  }, [
+    windEnabled,
+    windAltitude,
+    isobarsEnabled,
+    isPlaying,
+    measureMode,
+    proMode,
+    selectedStation,
+    selectedMoment,
+    splitView,
+    secondaryMoment,
+    stormTracksBundle,
+    view3D,
+    terrainExaggeration,
+    theme,
+    activeFrameIndex,
+    frames,
+  ]);
 
   // 3b1. Synchronize 3D Severe Storm Columns (Hail/Meso/TVS) & Elevated GOES GLM Lightning Glows
   useEffect(() => {
@@ -1872,27 +1903,26 @@ export function RadarMap(props: RadarMapProps) {
     rhiHoverCoord,
   ]);
 
-  // 5b. Keep map canvas crosshair synchronized with Measure Mode & RHI slice picker
+  // 5b. Keep map canvas crosshair & smart steering ETA synchronized with Measure Mode & RHI slice picker
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return;
     const wantCrosshair = (rhiMode && !rhiBaseline) || measureMode;
     map.getCanvas().style.cursor = wantCrosshair ? 'crosshair' : '';
-    if (measureMode && measurePoints.length === 2 && windGridRef.current) {
+    if (measureMode && measurePoints.length === 2) {
       const [p0, p1] = measurePoints;
       const af = latestRef.current.frames[latestRef.current.activeFrameIndex];
       const hr = Math.max(0, (af?.forecastMinutes ?? 0) / 60);
-      const ws = sampleWindAt(
-        windGridRef.current,
+      const steering = sampleSteeringVectorAt(
         (p0.lat + p1.lat) * 0.5,
         (p0.lon + p1.lon) * 0.5,
-        hr,
+        { hourFloat: hr },
       );
-      latestRef.current.onMeasureWindSpeedChange?.(ws ? ws.speedKmh : null);
+      latestRef.current.onMeasureSteeringChange?.(steering);
     } else if (!measureMode) {
-      latestRef.current.onMeasureWindSpeedChange?.(null);
+      latestRef.current.onMeasureSteeringChange?.(null);
     }
-  }, [measureMode, measurePoints, rhiMode, rhiBaseline]);
+  }, [measureMode, measurePoints, stormTracksBundle, rhiMode, rhiBaseline]);
 
   // 6. Camera jump commands (region switch, search result, geolocate)
   useEffect(() => {
