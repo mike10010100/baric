@@ -8,7 +8,7 @@ import {
 import {
   ECHO_TOP_TILE_RES,
   getCachedEchoTopTile,
-  getNeighborEchoTopFields,
+  getNeighborEchoTopFieldsWithKnown,
   requestEchoTopTileAsync,
   tileIntersectsNoaaEchoTops,
 } from '../providers/echoTops';
@@ -17,12 +17,13 @@ import {
   FLOW_VERTS,
   MAX_FLOW_UV,
   buildPaddedField,
+  type PaddedField,
 } from '../providers/opticalFlow';
 import {
   getCachedFlowRgba,
   getCachedTileField,
   getCachedTilePresenceForFrame,
-  getNeighborTileFields,
+  getNeighborTileFieldsWithKnown,
   requestFlowRgbaAsync,
 } from '../providers/tileHarmonizer';
 import type {
@@ -43,8 +44,51 @@ import {
 const GPU_PAD_PX = 16;
 const HEIGHT_PAD_PX = 8;
 const MAX_FIELD_TEXTURES = 240;
-const MAX_HEIGHT_TEXTURES = 240;
+const MAX_HEIGHT_TEXTURES = 320;
 const MAX_FLOW_TEXTURES = 140;
+
+/**
+ * Stitches a 3x3 padded tile halo where verified clear-sky neighbors stay 0 while
+ * uncached neighbors (e.g. across multi-zoom LOD transitions or while deferred neighbors
+ * stream in) gracefully clamp-repeat the center tile edge so 3D canopies never plunge to 0 cliffs!
+ */
+function buildClampedPaddedField(
+  ring: Array<Uint8Array | undefined>,
+  knownMask: number,
+  resPx: number,
+  padPx: number,
+): PaddedField {
+  const padded = buildPaddedField(ring, resPx, padPx);
+  const center = ring[4];
+  if (!center) return padded;
+
+  const size = padded.size;
+  const data = padded.data;
+  for (let dy = -1; dy <= 1; dy++) {
+    const dstY0 = dy === -1 ? 0 : dy === 0 ? padPx : padPx + resPx;
+    const dstH = dy === 0 ? resPx : padPx;
+    for (let dx = -1; dx <= 1; dx++) {
+      if (dx === 0 && dy === 0) continue;
+      const idx = (dy + 1) * 3 + (dx + 1);
+      // Skip neighbors that either provided real data OR are verified clear-sky
+      if (ring[idx] || (knownMask & (1 << idx)) !== 0) continue;
+      const dstX0 = dx === -1 ? 0 : dx === 0 ? padPx : padPx + resPx;
+      const dstW = dx === 0 ? resPx : padPx;
+      for (let row = 0; row < dstH; row++) {
+        const srcRow = dy === -1 ? 0 : dy === 1 ? resPx - 1 : row;
+        const srcRowOff = srcRow * resPx;
+        const dstRowOff = (dstY0 + row) * size + dstX0;
+        if (dx === 0) {
+          data.set(center.subarray(srcRowOff, srcRowOff + resPx), dstRowOff);
+        } else {
+          const val = center[srcRowOff + (dx === -1 ? 0 : resPx - 1)];
+          data.fill(val, dstRowOff, dstRowOff + dstW);
+        }
+      }
+    }
+  }
+  return padded;
+}
 
 const STORM_RELIEF_VERTEX_BODY = `
 in vec2 a_uv;
@@ -63,12 +107,13 @@ uniform float u_maxFlowUv;
 uniform float u_padFrac;
 uniform float u_hPadFrac;
 uniform float u_hTexelSize;
-uniform float u_heightMode;   // 1.0 = measured NOAA neet_v18, 2.0 = estimated outside CONUS
+uniform float u_heightMode;   // 1.0 = measured NOAA neet_v18 + sub-18 dBZ stratiform deck, 2.0 = estimated
 uniform float u_heightScaleM; // vertical exaggeration * 70 kft in meters
 uniform float u_pitchBlend;   // 0..1 smooth lift as camera tilts into 3D
 uniform float u_minDbzNorm;
 
 out vec2 v_uv;
+out vec2 v_merc;
 out float v_heightNorm;
 out float v_horizonVis;
 
@@ -79,6 +124,42 @@ vec2 tileUvToPadded(vec2 uv) {
 vec2 heightUvToPadded(vec2 uv) {
   vec2 sub = u_heightSubRect.xy + uv * u_heightSubRect.zw;
   return u_hPadFrac + sub * (1.0 - 2.0 * u_hPadFrac);
+}
+
+float boxFeather(float x, float lo, float hi, float f) {
+  return smoothstep(lo, lo + f, x) * (1.0 - smoothstep(hi - f, hi, x));
+}
+
+float noaaDomainCoverage(vec2 merc) {
+  float lon = merc.x * 360.0 - 180.0;
+  float lat = degrees(atan(sinh(3.14159265359 * (1.0 - 2.0 * merc.y))));
+  float conus = boxFeather(lon, -129.0, -64.5, 2.2) * boxFeather(lat, 21.5, 51.0, 2.2);
+  float ak    = boxFeather(lon, -177.0, -128.5, 2.0) * boxFeather(lat, 51.5, 71.5, 1.8);
+  float hi    = boxFeather(lon, -162.0, -154.0, 1.0) * boxFeather(lat, 18.0, 23.5, 0.8);
+  float pr    = boxFeather(lon, -70.2,  -62.8, 1.0) * boxFeather(lat, 15.2, 21.2, 0.8);
+  return max(max(conus, ak), max(hi, pr));
+}
+
+// Smooth sub-18 dBZ stratiform cloud canopy (0..16 kft) with zero-slope feathered cloud skirts
+// so winter snow & stratiform rain form rolling, organic 3D billows where NOAA's 18 dBZ Echo
+// Tops threshold drops to transparent, while measured Echo Tops always dominate convective cores!
+float stratiformDeckNorm(float smoothI) {
+  float t = smoothstep(0.04, 0.42, smoothI);
+  float kft = (t * 0.72 + t * t * 0.28) * 16.0;
+  return kft / 70.0;
+}
+
+float estimatedStormNorm(float smoothI) {
+  float t = smoothstep(0.04, 0.78, smoothI);
+  float kft = pow(t, 0.92) * 48.0;
+  return kft / 70.0;
+}
+
+// C1-smooth perceptual lift (finite slope at 0 -> ZERO vertical edge cliffs!):
+// lifts shallow 10-20 kft winter/stratiform clouds ~1.35x while preserving 60-70 kft ceiling
+float perceptualHeight(float rawNorm) {
+  float x = clamp(rawNorm, 0.0, 1.0);
+  return x * (1.42 - 0.42 * x);
 }
 
 vec2 sampleFlowVec(vec2 uv) {
@@ -101,16 +182,36 @@ float sampleAdvectedIntensity(vec2 uv, vec2 flow) {
   return mix(texture(u_texA, uvA).r, texture(u_texB, uvB).r, u_blendT);
 }
 
+// 9-tap wide circular filter on radar reflectivity so isolated 1-pixel snow flecks never
+// extrude into vertical needles and cloud boundaries rise as soft rolling billows
+float sampleAdvectedIntensitySmooth(vec2 uv, vec2 flow) {
+  float s = max(u_hTexelSize * 2.1, 0.018);
+  float c  = sampleAdvectedIntensity(uv, flow);
+  float n1 = sampleAdvectedIntensity(uv + vec2(s, 0.0), flow);
+  float n2 = sampleAdvectedIntensity(uv - vec2(s, 0.0), flow);
+  float n3 = sampleAdvectedIntensity(uv + vec2(0.0, s), flow);
+  float n4 = sampleAdvectedIntensity(uv - vec2(0.0, s), flow);
+  float d1 = sampleAdvectedIntensity(uv + vec2(s, s), flow);
+  float d2 = sampleAdvectedIntensity(uv + vec2(-s, s), flow);
+  float d3 = sampleAdvectedIntensity(uv + vec2(s, -s), flow);
+  float d4 = sampleAdvectedIntensity(uv + vec2(-s, -s), flow);
+  return c * 0.24 + (n1 + n2 + n3 + n4) * 0.12 + (d1 + d2 + d3 + d4) * 0.07;
+}
+
 float sampleSingleHeightSmooth(sampler2D hTex, vec2 uv) {
   vec2 p = clamp(heightUvToPadded(uv), 0.0, 1.0);
   float c = texture(hTex, p).r;
-  float s = u_hTexelSize * 1.15;
+  float s = u_hTexelSize * 2.1;
   float n1 = texture(hTex, clamp(p + vec2(s, 0.0), 0.0, 1.0)).r;
   float n2 = texture(hTex, clamp(p - vec2(s, 0.0), 0.0, 1.0)).r;
   float n3 = texture(hTex, clamp(p + vec2(0.0, s), 0.0, 1.0)).r;
   float n4 = texture(hTex, clamp(p - vec2(0.0, s), 0.0, 1.0)).r;
-  // Blend center with cardinal ring so 3D storm domes look smoothly rounded instead of spiky needles
-  return c * 0.44 + (n1 + n2 + n3 + n4) * 0.14;
+  float d1 = texture(hTex, clamp(p + vec2(s, s), 0.0, 1.0)).r;
+  float d2 = texture(hTex, clamp(p + vec2(-s, s), 0.0, 1.0)).r;
+  float d3 = texture(hTex, clamp(p + vec2(s, -s), 0.0, 1.0)).r;
+  float d4 = texture(hTex, clamp(p + vec2(-s, -s), 0.0, 1.0)).r;
+  // Smooth 9-tap circular kernel rounds 3D storm domes cleanly across stitched neighbor borders
+  return c * 0.24 + (n1 + n2 + n3 + n4) * 0.12 + (d1 + d2 + d3 + d4) * 0.07;
 }
 
 float sampleAdvectedMeasuredHeight(vec2 uv, vec2 flow) {
@@ -150,38 +251,38 @@ vec4 projectStorm3D(vec2 p, float elevM, out float horizonVis) {
 
 void main() {
   v_uv = a_uv;
+  vec2 merc = u_tileRect.xy + a_uv * u_tileRect.zw;
+  v_merc = merc;
+
   vec2 flow = sampleFlowVec(a_uv);
-  float intensity = sampleAdvectedIntensity(a_uv, flow);
+  float smoothI = sampleAdvectedIntensitySmooth(a_uv, flow);
 
   // Respect Pro dBZ core cutoff on the 3D geometry itself so peeled-away haze drops cleanly flat
   float dbzMask = 1.0;
   if (u_minDbzNorm > 0.005) {
-    dbzMask = smoothstep(u_minDbzNorm - 0.04, u_minDbzNorm + 0.02, intensity);
+    dbzMask = smoothstep(u_minDbzNorm - 0.04, u_minDbzNorm + 0.02, smoothI);
   }
 
   float hNorm = 0.0;
   if (u_heightMode < 1.5) {
-    // True measured NOAA MRMS Enhanced Echo Tops (18 dBZ echo top height, 0..70 kft).
-    // Strictly feather to zero where no measured Echo Tops exist so border tiles near
-    // Canada / Atlantic Ocean blend with zero rectangular seams into terrain-draped radar!
+    // True measured NOAA MRMS Enhanced Echo Tops (18 dBZ echo top height, 0..70 kft) fused
+    // seamlessly with a smooth sub-18 dBZ stratiform cloud canopy inside feathered NOAA coverage.
     float hMeas = sampleAdvectedMeasuredHeight(a_uv, flow);
-    hNorm = hMeas * smoothstep(0.012, 0.05, max(intensity, hMeas));
+    float hStrat = stratiformDeckNorm(smoothI) * noaaDomainCoverage(merc);
+    float rawH = max(hMeas, hStrat) * smoothstep(0.02, 0.075, max(smoothI, hMeas));
+    hNorm = perceptualHeight(rawH);
   } else {
-    // Optional clearly-labeled estimated storm relief outside CONUS coverage
-    float est = intensity > 0.04
-      ? (6.0 + pow(clamp((intensity - 0.09) / 0.84, 0.0, 1.0), 1.18) * 44.0) / 70.0
-      : 0.0;
-    hNorm = est * smoothstep(0.03, 0.10, intensity);
+    // Optional clearly-labeled estimated storm relief outside CONUS coverage (or brief cold-start)
+    hNorm = perceptualHeight(estimatedStormNorm(smoothI));
   }
 
   hNorm *= dbzMask * u_pitchBlend;
   v_heightNorm = hNorm;
 
-  // Lift measured elevated storm decks slightly above flat sea-level plains to avoid z-fighting
-  float baseLiftM = smoothstep(0.02, 0.10, hNorm) * 450.0 * u_pitchBlend;
+  // Gentle base lift above flat sea-level plains to avoid z-fighting without cliff steps
+  float baseLiftM = smoothstep(0.03, 0.14, hNorm) * 240.0 * u_pitchBlend;
   float elevM = hNorm * u_heightScaleM + baseLiftM;
 
-  vec2 merc = u_tileRect.xy + a_uv * u_tileRect.zw;
   float hVis = 1.0;
   gl_Position = projectStorm3D(merc, elevM, hVis);
   v_horizonVis = hVis;
@@ -192,6 +293,7 @@ const STORM_RELIEF_FRAGMENT_300 = `#version 300 es
 precision highp float;
 
 in vec2 v_uv;
+in vec2 v_merc;
 in float v_heightNorm;
 in float v_horizonVis;
 out vec4 fragColor;
@@ -229,6 +331,37 @@ vec2 heightUvToPadded(vec2 uv) {
   return u_hPadFrac + sub * (1.0 - 2.0 * u_hPadFrac);
 }
 
+float boxFeather(float x, float lo, float hi, float f) {
+  return smoothstep(lo, lo + f, x) * (1.0 - smoothstep(hi - f, hi, x));
+}
+
+float noaaDomainCoverage(vec2 merc) {
+  float lon = merc.x * 360.0 - 180.0;
+  float lat = degrees(atan(sinh(3.14159265359 * (1.0 - 2.0 * merc.y))));
+  float conus = boxFeather(lon, -129.0, -64.5, 2.2) * boxFeather(lat, 21.5, 51.0, 2.2);
+  float ak    = boxFeather(lon, -177.0, -128.5, 2.0) * boxFeather(lat, 51.5, 71.5, 1.8);
+  float hi    = boxFeather(lon, -162.0, -154.0, 1.0) * boxFeather(lat, 18.0, 23.5, 0.8);
+  float pr    = boxFeather(lon, -70.2,  -62.8, 1.0) * boxFeather(lat, 15.2, 21.2, 0.8);
+  return max(max(conus, ak), max(hi, pr));
+}
+
+float stratiformDeckNorm(float smoothI) {
+  float t = smoothstep(0.04, 0.42, smoothI);
+  float kft = (t * 0.72 + t * t * 0.28) * 16.0;
+  return kft / 70.0;
+}
+
+float estimatedStormNorm(float smoothI) {
+  float t = smoothstep(0.04, 0.78, smoothI);
+  float kft = pow(t, 0.92) * 48.0;
+  return kft / 70.0;
+}
+
+float perceptualHeight(float rawNorm) {
+  float x = clamp(rawNorm, 0.0, 1.0);
+  return x * (1.42 - 0.42 * x);
+}
+
 vec2 sampleFlowVec(vec2 uv) {
   if (u_hasFlow <= 0.5 || u_blendT <= 0.001 || u_blendT >= 0.999) {
     return vec2(0.0);
@@ -250,23 +383,30 @@ vec4 sampleAdvected(vec2 uv) {
   return mix(texture(u_texA, uvA), texture(u_texB, uvB), u_blendT);
 }
 
-float sampleHeightScalar(vec2 uv) {
+float sampleHeightScalar(vec2 uv, float noaaMask) {
+  // Smooth 5-tap intensity average for silky rolling cloud normals (no pixelated speck noise!)
+  float s = max(u_hTexelSize * 1.4, u_texelSize * 3.0);
+  float inten =
+    sampleAdvected(uv).r * 0.40 +
+    (sampleAdvected(uv + vec2(s, 0.0)).r +
+      sampleAdvected(uv - vec2(s, 0.0)).r +
+      sampleAdvected(uv + vec2(0.0, s)).r +
+      sampleAdvected(uv - vec2(0.0, s)).r) * 0.15;
   if (u_heightMode < 1.5) {
+    float hMeas = 0.0;
     if (u_blendT <= 0.001) {
-      return texture(u_heightTexA, clamp(heightUvToPadded(uv), 0.0, 1.0)).r;
+      hMeas = texture(u_heightTexA, clamp(heightUvToPadded(uv), 0.0, 1.0)).r;
+    } else if (u_blendT >= 0.999) {
+      hMeas = texture(u_heightTexB, clamp(heightUvToPadded(uv), 0.0, 1.0)).r;
+    } else {
+      vec2 flow = sampleFlowVec(uv);
+      float hA = texture(u_heightTexA, clamp(heightUvToPadded(uv - flow * u_blendT), 0.0, 1.0)).r;
+      float hB = texture(u_heightTexB, clamp(heightUvToPadded(uv + flow * (1.0 - u_blendT)), 0.0, 1.0)).r;
+      hMeas = mix(hA, hB, u_blendT);
     }
-    if (u_blendT >= 0.999) {
-      return texture(u_heightTexB, clamp(heightUvToPadded(uv), 0.0, 1.0)).r;
-    }
-    vec2 flow = sampleFlowVec(uv);
-    float hA = texture(u_heightTexA, clamp(heightUvToPadded(uv - flow * u_blendT), 0.0, 1.0)).r;
-    float hB = texture(u_heightTexB, clamp(heightUvToPadded(uv + flow * (1.0 - u_blendT)), 0.0, 1.0)).r;
-    return mix(hA, hB, u_blendT);
+    return perceptualHeight(max(hMeas, stratiformDeckNorm(inten) * noaaMask));
   }
-  float inten = sampleAdvected(uv).r;
-  return inten > 0.04
-    ? (6.0 + pow(clamp((inten - 0.09) / 0.84, 0.0, 1.0), 1.18) * 44.0) / 70.0
-    : 0.0;
+  return perceptualHeight(estimatedStormNorm(inten));
 }
 
 void main() {
@@ -299,11 +439,12 @@ void main() {
   }
 
   // Analytical 3D storm-canopy normal from heightfield central differences
-  float du = max(u_hTexelSize * 1.5, u_texelSize * 2.0);
-  float hL = sampleHeightScalar(v_uv - vec2(du, 0.0));
-  float hR = sampleHeightScalar(v_uv + vec2(du, 0.0));
-  float hU = sampleHeightScalar(v_uv - vec2(0.0, du));
-  float hD = sampleHeightScalar(v_uv + vec2(0.0, du));
+  float noaaMask = u_heightMode < 1.5 ? noaaDomainCoverage(v_merc) : 0.0;
+  float du = max(u_hTexelSize * 1.65, u_texelSize * 2.4);
+  float hL = sampleHeightScalar(v_uv - vec2(du, 0.0), noaaMask);
+  float hR = sampleHeightScalar(v_uv + vec2(du, 0.0), noaaMask);
+  float hU = sampleHeightScalar(v_uv - vec2(0.0, du), noaaMask);
+  float hD = sampleHeightScalar(v_uv + vec2(0.0, du), noaaMask);
 
   vec3 N = normalize(vec3((hL - hR) * u_slopeGain, (hU - hD) * u_slopeGain, 1.0));
   vec3 sunDir = normalize(vec3(-0.56, -0.44, 0.70));
@@ -313,18 +454,18 @@ void main() {
   float luma = dot(color.rgb, vec3(0.299, 0.587, 0.114));
   vec3 vividRgb = clamp(mix(vec3(luma), color.rgb, u_isDark > 0.5 ? 1.20 : 1.24), 0.0, 1.0);
 
-  float reliefShade = mix(0.76, 1.22, ndl);
+  float reliefShade = mix(0.72, 1.24, ndl);
   float wallFactor = clamp(1.0 - N.z, 0.0, 1.0);
 
-  // Upper-troposphere sunlit anvil highlight on tall storm towers (>= 25 kft) without bleaching color
-  float anvilLift = smoothstep(0.28, 0.78, v_heightNorm) * u_pitchBlend;
+  // Upper-troposphere sunlit anvil highlight on tall storm towers without bleaching color
+  float anvilLift = smoothstep(0.22, 0.72, v_heightNorm) * u_pitchBlend;
 
   vec3 shadedRgb = vividRgb * mix(1.0, reliefShade, u_pitchBlend);
   // Subtle chromatic depth on steep leeward cloud skirts without desaturating toward gray
-  shadedRgb *= mix(1.0, 0.82, wallFactor * 0.45 * u_pitchBlend);
+  shadedRgb *= mix(1.0, 0.80, wallFactor * 0.48 * u_pitchBlend);
   // Crisp sunlit top highlight preserving saturated storm hues
   shadedRgb = clamp(
-    shadedRgb * (1.0 + anvilLift * (u_isDark > 0.5 ? 0.16 : 0.08)) +
+    shadedRgb * (1.0 + anvilLift * (u_isDark > 0.5 ? 0.18 : 0.09)) +
       vec3(0.04, 0.05, 0.07) * anvilLift * (u_isDark > 0.5 ? 1.0 : 0.32),
     0.0,
     1.0
@@ -514,6 +655,7 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
   private packScratch = new Uint8Array(560 * 560 * 4);
   private interacting = false;
   private playhead = 0;
+  private lastPrewarmSig = '';
 
   private config: StormReliefConfig = {
     enabled: false,
@@ -579,7 +721,7 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
     this.gl = gl;
     this.programs.clear();
 
-    const divs = isCompactGpu() ? 48 : 80;
+    const divs = isCompactGpu() ? 64 : 80;
     const mesh = buildUnitGridMesh(divs, divs);
     this.meshVertCount = mesh.length / 2;
     this.meshBuf = gl.createBuffer();
@@ -911,16 +1053,18 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
     gl: WebGL2RenderingContext,
     key: string,
     primaryRing: Array<Uint8Array | undefined>,
+    primaryKnownMask: number,
     resPx: number,
     padPx: number,
     canadaRing?: Array<Uint8Array | undefined>,
+    canadaKnownMask = 0x1ff,
     canadaResPx?: number,
   ): TexEntry {
-    let nbrMask = 0;
+    let nbrMask = primaryKnownMask << 9;
     for (let i = 0; i < 9; i++) {
       if (primaryRing[i]) nbrMask |= 1 << i;
     }
-    let caMask = 0;
+    let caMask = canadaRing ? canadaKnownMask << 9 : 0;
     if (canadaRing) {
       for (let i = 0; i < 9; i++) {
         if (canadaRing[i]) caMask |= 1 << i;
@@ -936,7 +1080,7 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
       }
     }
 
-    const padded = buildPaddedField(primaryRing, resPx, padPx);
+    const padded = buildClampedPaddedField(primaryRing, primaryKnownMask, resPx, padPx);
     const size = padded.size;
     const pixelCount = size * size;
     const byteLen = pixelCount * 4;
@@ -945,9 +1089,9 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
     }
     const rgba = this.packScratch.subarray(0, byteLen);
 
-    if (canadaRing && caMask !== 0 && canadaResPx) {
+    if (canadaRing && (caMask & 0x1ff) !== 0 && canadaResPx) {
       const caPad = Math.round((padPx / resPx) * canadaResPx);
-      const caPadded = buildPaddedField(canadaRing, canadaResPx, caPad);
+      const caPadded = buildClampedPaddedField(canadaRing, canadaKnownMask, canadaResPx, caPad);
       const ratio = caPadded.size / size;
       for (let y = 0; y < size; y++) {
         const cy = Math.min(caPadded.size - 1, Math.floor(y * ratio));
@@ -1017,8 +1161,9 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
     gl: WebGL2RenderingContext,
     key: string,
     heightRing: Array<Uint8Array | undefined>,
+    knownMask: number,
   ): TexEntry {
-    let nbrMask = 0;
+    let nbrMask = knownMask << 9;
     for (let i = 0; i < 9; i++) {
       if (heightRing[i]) nbrMask |= 1 << i;
     }
@@ -1031,7 +1176,7 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
       }
     }
 
-    const padded = buildPaddedField(heightRing, ECHO_TOP_TILE_RES, HEIGHT_PAD_PX);
+    const padded = buildClampedPaddedField(heightRing, knownMask, ECHO_TOP_TILE_RES, HEIGHT_PAD_PX);
     const size = padded.size;
     const tex = existing ? existing.tex : gl.createTexture()!;
     gl.activeTexture(gl.TEXTURE4);
@@ -1245,6 +1390,7 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
       let usedHY = idealHY;
 
       if (inNoaaDomain) {
+        let usedIsoA = frameA.isoTime;
         let cachedH = getCachedEchoTopTile(frameA.isoTime, idealHZ, idealHX, idealHY);
         if (!cachedH) {
           // High-priority fetch for visible on-screen tile; check ancestors down to z=2 for instant display
@@ -1261,34 +1407,79 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
               break;
             }
           }
+          // While frameA's exact Echo Tops stream in during playback, warm-hold from an immediately
+          // adjacent observed frame (±1..2 scans) if already cached so clouds never pop flat!
+          if (!cachedH && cfg.isPlaying && cfg.frames.length > 1) {
+            const adjOffsets = [-1, 1, -2, 2];
+            for (let ai = 0; ai < adjOffsets.length; ai++) {
+              const adjIdx = idxA + adjOffsets[ai];
+              if (adjIdx < 0 || adjIdx >= cfg.frames.length) continue;
+              const adjFrame = cfg.frames[adjIdx];
+              if (!adjFrame || adjFrame.kind === 'hrrr') continue;
+              const adjH = getCachedEchoTopTile(adjFrame.isoTime, idealHZ, idealHX, idealHY);
+              if (adjH && !adjH.empty && adjH.heightField) {
+                cachedH = adjH;
+                usedIsoA = adjFrame.isoTime;
+                break;
+              }
+            }
+          }
         }
         if (!cachedH) {
-          // Never leave a blank 3D hole while NOAA Echo Tops streams: render smooth estimated relief
-          // temporarily and upgrade automatically to measured Echo Tops when the worker completes!
+          // Never leave a blank 3D hole while NOAA Echo Tops streams: render smooth calibrated
+          // estimated relief temporarily and upgrade automatically when the worker completes!
           heightMode = 2;
         } else if (cachedH.empty || !cachedH.heightField) {
-          if (!cfg.estimatedOutsideConus) continue;
-          heightMode = 2;
+          // Inside NOAA coverage, empty `neet_v18` commonly means sub-18 dBZ winter snow or
+          // stratiform rain (NOT zero clouds!). Keep heightMode=1 with zeroHeightTex so the
+          // shader's feathered CONUS stratiform deck lifts sub-18 dBZ clouds seamlessly while
+          // still tapering cleanly to 0 outside NOAA coverage (unless estimatedOutsideConus is on).
+          heightMode = cfg.estimatedOutsideConus ? 2 : 1;
+          heightTexA = this.zeroHeightTex!;
+          heightTexB = this.zeroHeightTex!;
+          if (tileMorphing && frameB.kind !== 'hrrr') {
+            const cachedHB = getCachedEchoTopTile(frameB.isoTime, usedHZ, usedHX, usedHY);
+            if (!cachedHB) {
+              requestEchoTopTileAsync(frameB.isoTime, usedHZ, usedHX, usedHY, 'high');
+            } else if (!cachedHB.empty && cachedHB.heightField) {
+              const { ring: hRingB, knownMask: hKnownB } = getNeighborEchoTopFieldsWithKnown(
+                frameB.isoTime,
+                usedHZ,
+                usedHX,
+                usedHY,
+              );
+              const hKeyB = `h:${frameB.isoTime || 'live'}/${usedHZ}/${usedHX}/${usedHY}`;
+              const hEntryB = this.getOrUploadHeightTexture(gl, hKeyB, hRingB, hKnownB);
+              heightTexB = hEntryB.tex;
+              hPadFrac = hEntryB.padPx / (hEntryB.resPx + 2 * hEntryB.padPx);
+              hTexelSize = 1 / (hEntryB.resPx + 2 * hEntryB.padPx);
+            }
+          }
         } else {
           heightMode = 1;
-          const hRingA = getNeighborEchoTopFields(frameA.isoTime, usedHZ, usedHX, usedHY);
-          if (!this.interacting) {
+          const { ring: hRingA, knownMask: hKnownA } = getNeighborEchoTopFieldsWithKnown(
+            usedIsoA,
+            usedHZ,
+            usedHX,
+            usedHY,
+          );
+          if (!this.interacting && usedIsoA === frameA.isoTime) {
             const hn = 2 ** usedHZ;
-            if (usedHX > 0 && !hRingA[3]) {
+            if (usedHX > 0 && (hKnownA & (1 << 3)) === 0) {
               deferredNeighborRequests.push({ iso: frameA.isoTime, z: usedHZ, x: usedHX - 1, y: usedHY });
             }
-            if (usedHX < hn - 1 && !hRingA[5]) {
+            if (usedHX < hn - 1 && (hKnownA & (1 << 5)) === 0) {
               deferredNeighborRequests.push({ iso: frameA.isoTime, z: usedHZ, x: usedHX + 1, y: usedHY });
             }
-            if (usedHY > 0 && !hRingA[1]) {
+            if (usedHY > 0 && (hKnownA & (1 << 1)) === 0) {
               deferredNeighborRequests.push({ iso: frameA.isoTime, z: usedHZ, x: usedHX, y: usedHY - 1 });
             }
-            if (usedHY < hn - 1 && !hRingA[7]) {
+            if (usedHY < hn - 1 && (hKnownA & (1 << 7)) === 0) {
               deferredNeighborRequests.push({ iso: frameA.isoTime, z: usedHZ, x: usedHX, y: usedHY + 1 });
             }
           }
-          const hKeyA = `h:${frameA.isoTime || 'live'}/${usedHZ}/${usedHX}/${usedHY}`;
-          const hEntryA = this.getOrUploadHeightTexture(gl, hKeyA, hRingA);
+          const hKeyA = `h:${usedIsoA || 'live'}/${usedHZ}/${usedHX}/${usedHY}`;
+          const hEntryA = this.getOrUploadHeightTexture(gl, hKeyA, hRingA, hKnownA);
           heightTexA = hEntryA.tex;
           heightTexB = hEntryA.tex;
           hPadFrac = hEntryA.padPx / (hEntryA.resPx + 2 * hEntryA.padPx);
@@ -1299,9 +1490,16 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
             if (!cachedHB) {
               requestEchoTopTileAsync(frameB.isoTime, usedHZ, usedHX, usedHY, 'high');
             } else if (!cachedHB.empty && cachedHB.heightField) {
-              const hRingB = getNeighborEchoTopFields(frameB.isoTime, usedHZ, usedHX, usedHY);
+              const { ring: hRingB, knownMask: hKnownB } = getNeighborEchoTopFieldsWithKnown(
+                frameB.isoTime,
+                usedHZ,
+                usedHX,
+                usedHY,
+              );
               const hKeyB = `h:${frameB.isoTime || 'live'}/${usedHZ}/${usedHX}/${usedHY}`;
-              heightTexB = this.getOrUploadHeightTexture(gl, hKeyB, hRingB).tex;
+              heightTexB = this.getOrUploadHeightTexture(gl, hKeyB, hRingB, hKnownB).tex;
+            } else {
+              heightTexB = this.zeroHeightTex!;
             }
           }
         }
@@ -1316,7 +1514,7 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
       const hSubX = usedShift > 0 ? (x & ((1 << usedShift) - 1)) * usedSubSpan : 0;
       const hSubY = usedShift > 0 ? (y & ((1 << usedShift) - 1)) * usedSubSpan : 0;
 
-      const ringA = getNeighborTileFields(
+      const { ring: ringA, knownMask: knownA } = getNeighborTileFieldsWithKnown(
         mode,
         resA,
         frameA.isoTime,
@@ -1326,9 +1524,9 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
         y,
         winter,
       );
-      const caRingA =
+      const caPairA =
         mode === 'unified' && frameA.kind !== 'hrrr'
-          ? getNeighborTileFields(
+          ? getNeighborTileFieldsWithKnown(
               'canada-eccc',
               256,
               frameA.isoTime,
@@ -1344,9 +1542,11 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
         gl,
         keyA,
         ringA,
+        knownA,
         resA,
         GPU_PAD_PX,
-        caRingA,
+        caPairA?.ring,
+        caPairA?.knownMask,
         256,
       );
 
@@ -1357,7 +1557,7 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
 
       if (tileMorphing) {
         const resB = fieldB ? entryB!.resPx : caB?.resPx ?? 256;
-        const ringB = getNeighborTileFields(
+        const { ring: ringB, knownMask: knownB } = getNeighborTileFieldsWithKnown(
           mode,
           resB,
           frameB.isoTime,
@@ -1367,9 +1567,9 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
           y,
           winter,
         );
-        const caRingB =
+        const caPairB =
           mode === 'unified' && frameB.kind !== 'hrrr'
-            ? getNeighborTileFields(
+            ? getNeighborTileFieldsWithKnown(
                 'canada-eccc',
                 256,
                 frameB.isoTime,
@@ -1385,9 +1585,11 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
           gl,
           keyB,
           ringB,
+          knownB,
           resB,
           GPU_PAD_PX,
-          caRingB,
+          caPairB?.ring,
+          caPairB?.knownMask,
           256,
         );
         texB = texEntryB.tex;
@@ -1431,17 +1633,15 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
       });
     }
 
-    // Queue low-priority neighbor padding & next-frame lookahead strictly AFTER all visible
-    // on-screen tiles have queued their high-priority requests so padding never starves center tiles!
-    for (let i = 0; i < deferredNeighborRequests.length; i++) {
-      const r = deferredNeighborRequests[i];
-      requestEchoTopTileAsync(r.iso, r.z, r.x, r.y, 'low');
-    }
-
-    // Lookahead Echo Tops prefetch for next playback frame so looping storms stay smoothly elevated
-    if (cfg.isPlaying && !this.interacting && idxB < maxIdx) {
-      const nextFrame = cfg.frames[idxB + 1];
-      if (nextFrame && nextFrame.kind !== 'hrrr') {
+    // Loop-wide Echo Tops pre-warming during playback (queued strictly BEFORE neighbor padding
+    // so historical loop frames get real measured 3D relief on loop #1 instead of lagging behind!)
+    if (cfg.isPlaying && !this.interacting && cfg.frames.length > 1) {
+      const first = lodTiles[0];
+      const last = lodTiles[lodTiles.length - 1];
+      const prewarmSig = `${idxA}|${cfg.frames.length}|${lodTiles.length}|${first.z}/${first.x}/${first.y}|${last.z}/${last.x}/${last.y}`;
+      if (prewarmSig !== this.lastPrewarmSig) {
+        this.lastPrewarmSig = prewarmSig;
+        const uniqueHeightTiles: Array<{ z: number; x: number; y: number }> = [];
         const seen = new Set<string>();
         for (let ti = 0; ti < lodTiles.length; ti++) {
           const { z, x, y } = lodTiles[ti];
@@ -1452,10 +1652,27 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
           if (seen.has(hk)) continue;
           seen.add(hk);
           if (tileIntersectsNoaaEchoTops(hZ, hx, hy)) {
-            requestEchoTopTileAsync(nextFrame.isoTime, hZ, hx, hy, 'low');
+            uniqueHeightTiles.push({ z: hZ, x: hx, y: hy });
+          }
+        }
+        const totalFrames = cfg.frames.length;
+        for (let step = 0; step < totalFrames; step++) {
+          const fi = (idxB + step) % totalFrames;
+          const targetFrame = cfg.frames[fi];
+          if (!targetFrame || targetFrame.kind === 'hrrr') continue;
+          const prio: 'high' | 'low' = step <= 1 ? 'high' : 'low';
+          for (let hi = 0; hi < uniqueHeightTiles.length; hi++) {
+            const ht = uniqueHeightTiles[hi];
+            requestEchoTopTileAsync(targetFrame.isoTime, ht.z, ht.x, ht.y, prio);
           }
         }
       }
+    }
+
+    // Queue low-priority neighbor padding strictly AFTER visible tiles & loop pre-warm
+    for (let i = 0; i < deferredNeighborRequests.length; i++) {
+      const r = deferredNeighborRequests[i];
+      requestEchoTopTileAsync(r.iso, r.z, r.x, r.y, 'low');
     }
 
     if (tilesToDraw.length === 0) return;
@@ -1465,12 +1682,12 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
     const zoom = this.map.getZoom();
     const reliefMult = Math.max(0.65, Math.min(2.0, cfg.terrainExaggeration / 1.35));
     const zoomExag = Math.max(
-      1.65,
-      Math.min(10.5, 1.65 + Math.pow(Math.max(0, 8.8 - zoom), 1.38) * 0.85),
+      1.75,
+      Math.min(9.5, 1.75 + Math.pow(Math.max(0, 8.8 - zoom), 1.35) * 0.82),
     );
     const pitchLift = 1.0 + Math.pow(Math.max(0, (pitch - 28) / 44), 1.25) * 0.52;
     const heightScaleM = ECHO_TOP_MAX_M * zoomExag * reliefMult * pitchLift;
-    const slopeGain = Math.max(3.2, Math.min(8.2, 3.6 + (8.0 - zoom) * 0.6)) * reliefMult;
+    const slopeGain = Math.max(3.4, Math.min(8.2, 3.8 + (8.0 - zoom) * 0.58)) * reliefMult;
 
     gl.useProgram(bundle.program);
     gl.disable(gl.STENCIL_TEST);

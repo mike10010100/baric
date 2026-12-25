@@ -96,45 +96,106 @@ export function decodeEchoTopByteToKft(byteVal: number): number {
 }
 
 /**
- * Applies a single gentle 3x3 scalar smoothing pass strictly in physical height space
- * (ignoring zero/clear pixels at edges while gently feathering peaks) so 3D storm relief
- * normals look smoothly sculpted without jagged 1-pixel stair-steps.
+ * Removes isolated 1-2 pixel NOAA MRMS radar clutter spikes (e.g. solitary 50-70 kft artifacts
+ * embedded inside 10-14 kft winter snow) while 100% preserving real multi-pixel thunderstorm
+ * overshooting tops, then applies two gentle 3x3 Gaussian smoothing passes in physical height
+ * space so 3D storm domes look smoothly sculpted without jagged pyramid spikes.
  */
 export function smoothEchoTopField(raw: Uint8Array, size: number): Uint8Array {
-  const out = new Uint8Array(size * size);
+  const pixelCount = size * size;
+  const despiked = new Uint8Array(pixelCount);
+
+  // Pass 0: 3x3 outlier despiker (10 kft jump tolerance above 2nd-highest of 8 neighbors)
+  const SPIKE_TOL = 36; // ~10 kft in 0..255 (0..70 kft) byte space
+  const CREST_STEP = 18; // ~5 kft gentle local crest cap above neighborhood
+  const SOLO_KILL = 55; // ~15 kft isolated single-pixel clutter cutoff
+
   for (let y = 0; y < size; y++) {
-    const y0 = y > 0 ? y - 1 : 0;
-    const y1 = y < size - 1 ? y + 1 : size - 1;
     const rowOff = y * size;
+    const yMin = y > 0 ? y - 1 : 0;
+    const yMax = y < size - 1 ? y + 1 : size - 1;
     for (let x = 0; x < size; x++) {
       const center = raw[rowOff + x];
       if (center === 0) continue;
-      const x0 = x > 0 ? x - 1 : 0;
-      const x1 = x < size - 1 ? x + 1 : size - 1;
 
-      // Center-weighted Gaussian (weight 4 at center, 2 cardinal, 1 diagonal) over active cells
-      let sum = center * 4;
-      let wSum = 4;
-      const nUp = raw[y0 * size + x];
-      const nDn = raw[y1 * size + x];
-      const nLt = raw[rowOff + x0];
-      const nRt = raw[rowOff + x1];
-      if (nUp > 0) { sum += nUp * 2; wSum += 2; }
-      if (nDn > 0) { sum += nDn * 2; wSum += 2; }
-      if (nLt > 0) { sum += nLt * 2; wSum += 2; }
-      if (nRt > 0) { sum += nRt * 2; wSum += 2; }
+      const xMin = x > 0 ? x - 1 : 0;
+      const xMax = x < size - 1 ? x + 1 : size - 1;
+      let max1 = 0;
+      let max2 = 0;
+      let activeCnt = 0;
 
-      const c00 = raw[y0 * size + x0];
-      const c10 = raw[y0 * size + x1];
-      const c01 = raw[y1 * size + x0];
-      const c11 = raw[y1 * size + x1];
-      if (c00 > 0) { sum += c00; wSum += 1; }
-      if (c10 > 0) { sum += c10; wSum += 1; }
-      if (c01 > 0) { sum += c01; wSum += 1; }
-      if (c11 > 0) { sum += c11; wSum += 1; }
+      for (let ny = yMin; ny <= yMax; ny++) {
+        const nRow = ny * size;
+        for (let nx = xMin; nx <= xMax; nx++) {
+          if (nx === x && ny === y) continue;
+          const v = raw[nRow + nx];
+          if (v > 0) {
+            activeCnt++;
+            if (v >= max1) {
+              max2 = max1;
+              max1 = v;
+            } else if (v > max2) {
+              max2 = v;
+            }
+          }
+        }
+      }
 
-      out[rowOff + x] = Math.round(sum / wSum);
+      if (activeCnt === 0) {
+        // Completely isolated 1-pixel speckle surrounded by clear sky
+        despiked[rowOff + x] = center > SOLO_KILL ? 0 : Math.min(center, 36);
+      } else if (activeCnt === 1 && center > max1 + SPIKE_TOL) {
+        despiked[rowOff + x] = Math.min(center, max1 + CREST_STEP);
+      } else if (center > max2 + SPIKE_TOL) {
+        // At least 6-7 of 8 neighbors are >10 kft lower -> 1-2 px clutter spike
+        despiked[rowOff + x] = Math.min(center, max2 + CREST_STEP);
+      } else {
+        despiked[rowOff + x] = center;
+      }
     }
   }
+
+  // Pass 1 & 2: Two gentle 3x3 active-cell Gaussian smoothing passes
+  const pass1 = new Uint8Array(pixelCount);
+  const out = new Uint8Array(pixelCount);
+
+  const gaussianPass = (src: Uint8Array, dst: Uint8Array) => {
+    for (let y = 0; y < size; y++) {
+      const y0 = y > 0 ? y - 1 : 0;
+      const y1 = y < size - 1 ? y + 1 : size - 1;
+      const rowOff = y * size;
+      for (let x = 0; x < size; x++) {
+        const center = src[rowOff + x];
+        if (center === 0) continue;
+        const x0 = x > 0 ? x - 1 : 0;
+        const x1 = x < size - 1 ? x + 1 : size - 1;
+
+        let sum = center * 4;
+        let wSum = 4;
+        const nUp = src[y0 * size + x];
+        const nDn = src[y1 * size + x];
+        const nLt = src[rowOff + x0];
+        const nRt = src[rowOff + x1];
+        if (nUp > 0) { sum += nUp * 2; wSum += 2; }
+        if (nDn > 0) { sum += nDn * 2; wSum += 2; }
+        if (nLt > 0) { sum += nLt * 2; wSum += 2; }
+        if (nRt > 0) { sum += nRt * 2; wSum += 2; }
+
+        const c00 = src[y0 * size + x0];
+        const c10 = src[y0 * size + x1];
+        const c01 = src[y1 * size + x0];
+        const c11 = src[y1 * size + x1];
+        if (c00 > 0) { sum += c00; wSum += 1; }
+        if (c10 > 0) { sum += c10; wSum += 1; }
+        if (c01 > 0) { sum += c01; wSum += 1; }
+        if (c11 > 0) { sum += c11; wSum += 1; }
+
+        dst[rowOff + x] = Math.round(sum / wSum);
+      }
+    }
+  };
+
+  gaussianPass(despiked, pass1);
+  gaussianPass(pass1, out);
   return out;
 }
