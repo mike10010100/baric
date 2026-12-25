@@ -363,8 +363,8 @@ export function CrossSectionPanel(props: CrossSectionPanelProps) {
         <Scissors size={14} className="accent" aria-hidden="true" />
         <span className="rhi-picker-text">
           {points.length === 0
-            ? 'Click point A then B on the map to slice vertically'
-            : 'Click point B to complete the vertical slice'}
+            ? 'Tap point A then B on the map to slice vertically'
+            : 'Tap point B to complete the vertical slice'}
         </span>
         <button
           type="button"
@@ -495,7 +495,7 @@ export function CrossSectionPanel(props: CrossSectionPanelProps) {
             title="Re-center slice through strongest reflectivity core"
           >
             <Sparkles size={11} aria-hidden="true" />
-            <span className="hide-sm">Auto Core</span>
+            <span>Auto Core</span>
           </button>
           <button
             type="button"
@@ -504,7 +504,7 @@ export function CrossSectionPanel(props: CrossSectionPanelProps) {
             title="Draw a new A → B cross-section line on the map"
           >
             <Crosshair size={11} aria-hidden="true" />
-            <span className="hide-sm">New Line</span>
+            <span>New Line</span>
           </button>
           <button
             type="button"

@@ -292,127 +292,132 @@ export function TimelineDock(props: TimelineDockProps) {
 
         {/* Timestamp, status pills, Future Radar toggle & speed */}
         <div className="time-meta">
-          <div className="time-readout">
-            <span className="time-local">
-              {new Intl.DateTimeFormat(undefined, {
-                hour: 'numeric',
-                minute: '2-digit',
-              }).format(new Date(displayTs))}
-            </span>
-            <span className="time-utc">{formatUtcTime(displayTs)}</span>
-          </div>
-          <div className="timeline-status-slot">
-            {useLevel2Timeline ? (
-              isL2Streaming ? (
-                <span
-                  className="buffer-pill"
-                  title={`Buffering NOAA S3 Level II volume scans (${level2ReadyIndices.length} of ${level2Scans.length} ready)`}
-                >
-                  <Loader2 size={10} className="spin" aria-hidden="true" />
-                  L2 {level2ReadyIndices.length}/{level2Scans.length}
+          <div className="time-info-stack">
+            <div className="time-readout">
+              <span className="time-local">
+                {new Intl.DateTimeFormat(undefined, {
+                  hour: 'numeric',
+                  minute: '2-digit',
+                }).format(new Date(displayTs))}
+              </span>
+              <span className="time-utc">{formatUtcTime(displayTs)}</span>
+            </div>
+            <div className="timeline-status-slot">
+              {useLevel2Timeline ? (
+                isL2Streaming ? (
+                  <span
+                    className="buffer-pill"
+                    title={`Buffering NOAA S3 Level II volume scans (${level2ReadyIndices.length} of ${level2Scans.length} ready)`}
+                  >
+                    <Loader2 size={10} className="spin" aria-hidden="true" />
+                    L2 {level2ReadyIndices.length}/{level2Scans.length}
+                  </span>
+                ) : currentIdx === level2Scans.length - 1 ? (
+                  <>
+                    <span className="live-pill">LIVE</span>
+                    <span
+                      className="quality-pill is-hd"
+                      title={`${level2Scans.length} NEXRAD Level II volume scans cached for 60 FPS playback`}
+                    >
+                      L2
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <span className="delta-pill">-{minsDelta}m</span>
+                    <span
+                      className="quality-pill is-hd"
+                      title={`${level2Scans.length} NEXRAD Level II volume scans cached for 60 FPS playback`}
+                    >
+                      L2
+                    </span>
+                  </>
+                )
+              ) : isBuffering ? (
+                <span className="buffer-pill" title="Buffering historical radar frames">
+                  <Loader2 size={10} className="spin" />
+                  {readyCount}/{frames.length}
                 </span>
-              ) : currentIdx === level2Scans.length - 1 ? (
-                <>
-                  <span className="live-pill">LIVE</span>
-                  <span
-                    className="quality-pill is-hd"
-                    title={`${level2Scans.length} NEXRAD Level II volume scans cached for 60 FPS playback`}
-                  >
-                    L2
-                  </span>
-                </>
+              ) : isForecastFrame && activeFrame?.kind === 'nowcast' ? (
+                <span
+                  className="forecast-pill is-nowcast"
+                  title="Browser Optical-Flow Nowcast extrapolated directly from live radar scans"
+                >
+                  FLOW {forecastDeltaLabel}
+                </span>
+              ) : isForecastFrame && activeFrame?.kind === 'hrrr' ? (
+                <span
+                  className="forecast-pill is-hrrr"
+                  title={`NOAA HRRR 3 km Physics-Model Forecast${hrrrRunShort ? ` (${hrrrRunShort} run)` : ''}`}
+                >
+                  HRRR {forecastDeltaLabel}
+                </span>
+              ) : activeFrame?.isLive && !isSingleWsr ? (
+                <span className="live-pill">LIVE</span>
               ) : (
-                <>
-                  <span className="delta-pill">-{minsDelta}m</span>
-                  <span
-                    className="quality-pill is-hd"
-                    title={`${level2Scans.length} NEXRAD Level II volume scans cached for 60 FPS playback`}
-                  >
-                    L2
-                  </span>
-                </>
-              )
-            ) : isBuffering ? (
-              <span className="buffer-pill" title="Buffering historical radar frames">
-                <Loader2 size={10} className="spin" />
-                {readyCount}/{frames.length}
-              </span>
-            ) : isForecastFrame && activeFrame?.kind === 'nowcast' ? (
-              <span
-                className="forecast-pill is-nowcast"
-                title="Browser Optical-Flow Nowcast extrapolated directly from live radar scans"
-              >
-                FLOW {forecastDeltaLabel}
-              </span>
-            ) : isForecastFrame && activeFrame?.kind === 'hrrr' ? (
-              <span
-                className="forecast-pill is-hrrr"
-                title={`NOAA HRRR 3 km Physics-Model Forecast${hrrrRunShort ? ` (${hrrrRunShort} run)` : ''}`}
-              >
-                HRRR {forecastDeltaLabel}
-              </span>
-            ) : activeFrame?.isLive && !isSingleWsr ? (
-              <span className="live-pill">LIVE</span>
-            ) : (
-              <span className="delta-pill">-{minsDelta}m</span>
-            )}
-            {!isSingleWsr && !isBuffering && !isForecastFrame && (
-              <span
-                className={`quality-pill is-${radarQuality}`}
-                aria-live="polite"
-                title={
-                  radarQuality === 'hd'
-                    ? 'Full-resolution 512px HD radar loaded'
+                <span className="delta-pill">-{minsDelta}m</span>
+              )}
+              {!isSingleWsr && !isBuffering && !isForecastFrame && (
+                <span
+                  className={`quality-pill is-${radarQuality}`}
+                  aria-live="polite"
+                  title={
+                    radarQuality === 'hd'
+                      ? 'Full-resolution 512px HD radar loaded'
+                      : radarQuality === 'sharpening'
+                        ? 'Fast preview visible — streaming crisp 512px HD tiles'
+                        : radarQuality === 'preview'
+                          ? 'Playing smooth 60 FPS radar loop (pauses sharpen to 512px HD)'
+                          : 'Loading live radar tiles'
+                  }
+                >
+                  {(radarQuality === 'loading' || radarQuality === 'sharpening') && (
+                    <Loader2 size={10} className="spin" aria-hidden="true" />
+                  )}
+                  {radarQuality === 'hd'
+                    ? 'HD'
                     : radarQuality === 'sharpening'
-                      ? 'Fast preview visible — streaming crisp 512px HD tiles'
+                      ? 'SD→HD'
                       : radarQuality === 'preview'
-                        ? 'Playing smooth 60 FPS radar loop (pauses sharpen to 512px HD)'
-                        : 'Loading live radar tiles'
-                }
-              >
-                {(radarQuality === 'loading' || radarQuality === 'sharpening') && (
-                  <Loader2 size={10} className="spin" aria-hidden="true" />
-                )}
-                {radarQuality === 'hd'
-                  ? 'HD'
-                  : radarQuality === 'sharpening'
-                    ? 'SD→HD'
-                    : radarQuality === 'preview'
-                      ? 'LOOP'
-                      : 'SYNC'}
-              </span>
-            )}
+                        ? 'LOOP'
+                        : 'SYNC'}
+                </span>
+              )}
+            </div>
           </div>
-          {!isSingleWsr && (
+          <div className="timeline-action-group">
+            {!isSingleWsr && (
+              <button
+                type="button"
+                className={`future-btn ${futureEnabled ? 'is-on' : ''}`}
+                onClick={onToggleFuture}
+                aria-pressed={futureEnabled}
+                title="Toggle Future Radar (+15m–45m Optical-Flow Nowcast + 1h–6h NOAA HRRR Forecast) (F)"
+              >
+                <Sparkles size={11} aria-hidden="true" />
+                <span>+6h</span>
+              </button>
+            )}
             <button
               type="button"
-              className={`future-btn ${futureEnabled ? 'is-on' : ''}`}
-              onClick={onToggleFuture}
-              aria-pressed={futureEnabled}
-              title="Toggle Future Radar (+15m–45m Optical-Flow Nowcast + 1h–6h NOAA HRRR Forecast) (F)"
+              className="speed-btn"
+              onClick={onCycleSpeed}
+              title="Change playback speed"
+              aria-label={`Playback speed ${speed}x`}
             >
-              <Sparkles size={11} aria-hidden="true" />
-              <span>+6h</span>
+              {speed}×
             </button>
-          )}
-          <button
-            type="button"
-            className="speed-btn"
-            onClick={onCycleSpeed}
-            title="Change playback speed"
-            aria-label={`Playback speed ${speed}x`}
-          >
-            {speed}×
-          </button>
-          <button
-            type="button"
-            className="icon-mini-btn"
-            onClick={onRefresh}
-            title="Refresh live radar timestamps"
-            aria-label="Refresh radar feed"
-          >
-            <RefreshCw size={14} />
-          </button>
+            <button
+              type="button"
+              className="icon-mini-btn timeline-refresh-btn"
+              onClick={onRefresh}
+              title="Refresh live radar timestamps"
+              aria-label="Refresh radar feed"
+            >
+              <RefreshCw size={14} aria-hidden="true" />
+              <span className="show-mobile-lbl">Sync</span>
+            </button>
+          </div>
         </div>
       </div>
 

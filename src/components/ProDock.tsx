@@ -287,6 +287,7 @@ export function ProDock(props: ProDockProps) {
                   title="Volumetric 3D Storm Raymarcher (V)"
                 >
                   <Box size={13} aria-hidden="true" />
+                  <span className="show-mobile-lbl">Vol 3D</span>
                 </button>
                 <button
                   type="button"
@@ -297,6 +298,7 @@ export function ProDock(props: ProDockProps) {
                   title="Dual-Pane Split View (S)"
                 >
                   <Columns2 size={13} aria-hidden="true" />
+                  <span className="show-mobile-lbl">Split</span>
                 </button>
                 <button
                   type="button"
@@ -307,6 +309,7 @@ export function ProDock(props: ProDockProps) {
                   title="3D Vertical Cross-Section RHI (X)"
                 >
                   <Scissors size={13} aria-hidden="true" />
+                  <span className="show-mobile-lbl">Slice</span>
                 </button>
               </>
             )}
@@ -330,6 +333,7 @@ export function ProDock(props: ProDockProps) {
               title="Exit single-site dome"
             >
               <X size={13} aria-hidden="true" />
+              <span className="show-mobile-lbl">Exit</span>
             </button>
           </>
         ) : (
@@ -351,6 +355,7 @@ export function ProDock(props: ProDockProps) {
               title="Exit Pro Mode"
             >
               <X size={13} aria-hidden="true" />
+              <span className="show-mobile-lbl">Exit</span>
             </button>
           </>
         )}
@@ -408,7 +413,7 @@ export function ProDock(props: ProDockProps) {
         {!selectedStation ? (
           <div className="dome-empty">
             <p className="pro-hint">
-              Click any dome on the map (cyan = WSR-88D Level II, violet = FAA TDWR) or
+              Tap or click any dome on the map (cyan = WSR-88D Level II, violet = FAA TDWR) or
               inspect a live site:
             </p>
             <div className="chip-row">

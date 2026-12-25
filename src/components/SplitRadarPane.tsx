@@ -681,6 +681,7 @@ export function SplitRadarPane(props: SplitRadarPaneProps) {
           title="Close Split View"
         >
           <X size={13} aria-hidden="true" />
+          <span className="show-mobile-lbl">Exit</span>
         </button>
       </div>
     </div>

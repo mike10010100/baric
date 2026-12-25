@@ -1936,6 +1936,9 @@ export function RadarMap(props: RadarMapProps) {
             <circle cx="16" cy="16" r="1.7" fill="currentColor" />
           </g>
         </svg>
+        <span className="compass-reset-lbl">
+          {isRotated ? 'North' : 'Flat 2D'}
+        </span>
       </button>
     </div>
   );
