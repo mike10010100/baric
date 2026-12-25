@@ -9,7 +9,12 @@ import {
   FLOW_VERTS,
   MAX_FLOW_UV,
   buildPaddedField,
+  type OpticalFlowPrior,
 } from '../providers/opticalFlow';
+import {
+  buildTileFlowPrior,
+  hasSteeringData,
+} from '../providers/steeringFlow';
 import {
   getCachedFlowRgba,
   getCachedTileField,
@@ -741,6 +746,8 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
     ringA: Array<Uint8Array | undefined>,
     ringB: Array<Uint8Array | undefined>,
     resPx: number,
+    fallbackKey?: string,
+    buildPrior?: () => OpticalFlowPrior | null,
   ): GpuTexEntry | null {
     const existing = this.flowTextures.get(flowKey);
     if (existing) {
@@ -751,10 +758,27 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
     const cached = getCachedFlowRgba(flowKey);
     if (!cached) {
       if (!this.interacting) {
-        requestFlowRgbaAsync(flowKey, ringA, ringB, resPx, () => {
-          this.terrainTileRevision++;
-          this.map?.triggerRepaint();
-        });
+        const prior = buildPrior ? buildPrior() : null;
+        requestFlowRgbaAsync(
+          flowKey,
+          ringA,
+          ringB,
+          resPx,
+          () => {
+            this.terrainTileRevision++;
+            this.map?.triggerRepaint();
+          },
+          prior,
+        );
+      }
+      // While a newly steering-guided flow computes off-thread (~3ms), keep rendering any
+      // already-resident unguided GPU flow texture so playback never drops advection for a frame!
+      if (fallbackKey) {
+        const fb = this.flowTextures.get(fallbackKey);
+        if (fb) {
+          fb.lastUsed = ++this.useCounter;
+          return fb;
+        }
       }
       return null;
     }
@@ -1031,8 +1055,24 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
           blendT = rawFrac;
 
           if (allowOpticalFlow && resA === resB && ringA.some(Boolean) && ringB.some(Boolean)) {
-            const fKey = `gpuflow:${mode}/${wTag}/${resA}/${frameA.isoTime || 'live'}:${frameA.iemOffset}->${frameB.isoTime || 'live'}:${frameB.iemOffset}/${z}/${x}/${y}`;
-            const flowEntry = this.getOrRequestFlowTexture(gl, fKey, ringA, ringB, resA);
+            const hourFloat = Math.max(0, (frameA.forecastMinutes ?? 0) / 60);
+            const dtSec = Math.max(
+              60,
+              Math.min(3600, (frameB.timestampMs - frameA.timestampMs) / 1000),
+            );
+            const wantGuided = hasSteeringData(hourFloat);
+            const baseKey = `gpuflow:${mode}/${wTag}/${resA}/${frameA.isoTime || 'live'}:${frameA.iemOffset}->${frameB.isoTime || 'live'}:${frameB.iemOffset}/${z}/${x}/${y}`;
+            const fKey = `${baseKey}/${wantGuided ? 'sg' : 's0'}`;
+            const fbKey = wantGuided ? `${baseKey}/s0` : undefined;
+            const flowEntry = this.getOrRequestFlowTexture(
+              gl,
+              fKey,
+              ringA,
+              ringB,
+              resA,
+              fbKey,
+              wantGuided ? () => buildTileFlowPrior(z, x, y, dtSec, hourFloat) : undefined,
+            );
             if (flowEntry) {
               flowTex = flowEntry.tex;
               hasFlow = 1;
@@ -1286,6 +1326,13 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
     const mode = cfg.compositeMode;
     const winter = cfg.winterPrecip;
     const wTag = winter ? 'w1' : 'w0';
+    const hourFloat = Math.max(0, (frameFrom.forecastMinutes ?? 0) / 60);
+    const dtSec = Math.max(
+      60,
+      Math.min(3600, (frameTo.timestampMs - frameFrom.timestampMs) / 1000),
+    );
+    const wantGuided = hasSteeringData(hourFloat);
+    const sTag = wantGuided ? 'sg' : 's0';
 
     for (let y = yMin; y <= yMax; y++) {
       for (let x = xMin; x <= xMax; x++) {
@@ -1313,7 +1360,7 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
         const resTo = entryTo?.packedField ? entryTo.resPx : 256;
         if (resFrom !== resTo) continue;
 
-        const fKey = `gpuflow:${mode}/${wTag}/${resFrom}/${frameFrom.isoTime || 'live'}:${frameFrom.iemOffset}->${frameTo.isoTime || 'live'}:${frameTo.iemOffset}/${z}/${x}/${y}`;
+        const fKey = `gpuflow:${mode}/${wTag}/${resFrom}/${frameFrom.isoTime || 'live'}:${frameFrom.iemOffset}->${frameTo.isoTime || 'live'}:${frameTo.iemOffset}/${z}/${x}/${y}/${sTag}`;
         if (this.flowTextures.has(fKey) || getCachedFlowRgba(fKey)) continue;
 
         const ringFrom = getNeighborTileFields(
@@ -1340,10 +1387,20 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
         );
         if (!ringTo.some(Boolean)) continue;
 
-        requestFlowRgbaAsync(fKey, ringFrom, ringTo, resFrom, () => {
-          this.terrainTileRevision++;
-          this.map?.triggerRepaint();
-        });
+        const prior = wantGuided
+          ? buildTileFlowPrior(z, x, y, dtSec, hourFloat)
+          : null;
+        requestFlowRgbaAsync(
+          fKey,
+          ringFrom,
+          ringTo,
+          resFrom,
+          () => {
+            this.terrainTileRevision++;
+            this.map?.triggerRepaint();
+          },
+          prior,
+        );
       }
     }
   }

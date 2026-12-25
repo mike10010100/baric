@@ -21,6 +21,7 @@ import {
   buildPaddedField,
   encodeFlowToRgba,
   estimatePaddedOpticalFlow,
+  type OpticalFlowPrior,
 } from './opticalFlow';
 import type { UpstreamTileTask } from './registry';
 
@@ -128,6 +129,7 @@ export type TileWorkerRequest =
       scale: number;
       decay: number;
       paletteId: PaletteId;
+      prior?: OpticalFlowPrior | null;
     }
   | {
       type: 'flow';
@@ -135,6 +137,7 @@ export type TileWorkerRequest =
       ringA: Array<Uint8Array | undefined>;
       ringB: Array<Uint8Array | undefined>;
       resPx: number;
+      prior?: OpticalFlowPrior | null;
     }
   | {
       type: 'echo-tops';
@@ -274,7 +277,7 @@ self.onmessage = async (ev: MessageEvent<TileWorkerRequest>) => {
     const padPx = Math.round(msg.resPx * PAD_RATIO);
     const padA = buildPaddedField(msg.ringA, msg.resPx, padPx);
     const padB = buildPaddedField(msg.ringB, msg.resPx, padPx);
-    const flow = estimatePaddedOpticalFlow(padA, padB);
+    const flow = estimatePaddedOpticalFlow(padA, padB, msg.prior);
     const flowRgba = encodeFlowToRgba(flow);
     const res: TileWorkerResponse = {
       type: 'flow-done',
@@ -379,7 +382,7 @@ self.onmessage = async (ev: MessageEvent<TileWorkerRequest>) => {
     let advected: Uint8Array;
     if (msg.prevRing.some(Boolean)) {
       const prevPadded = buildPaddedField(msg.prevRing, msg.resPx, padPx);
-      const flow = estimatePaddedOpticalFlow(prevPadded, currPadded);
+      const flow = estimatePaddedOpticalFlow(prevPadded, currPadded, msg.prior);
       advected = advectPaddedNowcastField(currPadded, flow, msg.scale, msg.decay);
     } else {
       advected = msg.currRing[4] ? new Uint8Array(msg.currRing[4]) : new Uint8Array(msg.resPx * msg.resPx);

@@ -30,6 +30,17 @@ const MS_TO_KMH = 3.6;
 const MS_TO_KT = 1.943844;
 const DEG2RAD = Math.PI / 180;
 const RAD2DEG = 180 / Math.PI;
+const EARTH_CIRCUMFERENCE_M = 40075016.68557849;
+const FLOW_GRID_STEPS = 8;
+const FLOW_RING_DIM = FLOW_GRID_STEPS + 3; // 11×11 ring (-1..9) matching opticalFlow.ts
+
+export interface TileFlowPrior {
+  /** Number of ring vertices per axis (11 -> tile fractions -1/8 .. +9/8) */
+  dim: number;
+  /** Physical displacement from prev -> curr in normalized tile UV space (NaN where uncovered) */
+  du: Float32Array;
+  dv: Float32Array;
+}
 
 let sharedStormTracks: StormTracksBundle | null = null;
 let sharedWindGrid: WindGrid | null = null;
@@ -73,6 +84,16 @@ export function getSharedWindGrid(): WindGrid | null {
 
 export function getSteeringRevision(): number {
   return steeringRevision;
+}
+
+/** O(1) zero-allocation check for whether steering data is resident in RAM for `hourFloat`. */
+export function hasSteeringData(hourFloat = 0): boolean {
+  if (sharedWindGrid !== null) return true;
+  return (
+    sharedStormTracks !== null &&
+    sharedStormTracks.cells.length > 0 &&
+    hourFloat <= 1.0
+  );
 }
 
 function fastDistKm(lat1: number, lon1: number, lat2: number, lon2: number): number {
@@ -241,4 +262,61 @@ export function computeBunkersRightMover(
     speedKt: Math.max(4, Math.min(90, Math.round(speedMs * MS_TO_KT))),
     shearKt: Math.round(shearMag * MS_TO_KT),
   };
+}
+
+/**
+ * Evaluates a world-aligned 11×11 ring (`-1/8 .. +9/8`) physical optical-flow prior in
+ * normalized tile UV space for Web Mercator tile `(z, x, y)` over frame interval `dtSec`.
+ *
+ * Uses exact integer-rational Mercator vertex coordinates `(x * 8 + gx) / (8 * 2^z)` so adjacent
+ * tiles share BIT-FOR-BIT IDENTICAL prior values across every shared boundary vertex AND its
+ * 3×3 smoothing ring. Uncovered vertices are encoded as `NaN` so `estimatePaddedOpticalFlow`
+ * falls back locally without breaking seam invariance.
+ */
+export function buildTileFlowPrior(
+  z: number,
+  x: number,
+  y: number,
+  dtSec: number,
+  hourFloat = 0,
+): TileFlowPrior | null {
+  if (!Number.isFinite(dtSec) || dtSec <= 0) return null;
+  const hasCells =
+    sharedStormTracks !== null && sharedStormTracks.cells.length > 0 && hourFloat <= 1.0;
+  if (!sharedWindGrid && !hasCells) return null;
+
+  const n = 2 ** z;
+  const worldSubTotal = FLOW_GRID_STEPS * n;
+  const total = FLOW_RING_DIM * FLOW_RING_DIM;
+  const du = new Float32Array(total);
+  const dv = new Float32Array(total);
+  du.fill(Number.NaN);
+  dv.fill(Number.NaN);
+
+  let validCount = 0;
+
+  for (let ry = 0; ry < FLOW_RING_DIM; ry++) {
+    const gy = ry - 1; // -1..9
+    const wy = y * FLOW_GRID_STEPS + gy;
+    const my = Math.max(1e-6, Math.min(1 - 1e-6, wy / worldSubTotal));
+    const latRad = Math.atan(Math.sinh(Math.PI * (1 - 2 * my)));
+    const lat = latRad * RAD2DEG;
+    const metersPerTile = (EARTH_CIRCUMFERENCE_M * Math.max(0.15, Math.cos(latRad))) / n;
+    const invMetersPerTile = dtSec / metersPerTile;
+    const rowOff = ry * FLOW_RING_DIM;
+
+    for (let rx = 0; rx < FLOW_RING_DIM; rx++) {
+      const gx = rx - 1; // -1..9
+      const wx = ((x * FLOW_GRID_STEPS + gx) % worldSubTotal + worldSubTotal) % worldSubTotal;
+      const lon = (wx / worldSubTotal) * 360 - 180;
+      const vec = sampleSteeringVectorAt(lat, lon, { hourFloat });
+      if (!vec) continue;
+      du[rowOff + rx] = vec.uMs * invMetersPerTile;
+      // Image / Web Mercator Y grows southward, while meteorological vMs grows northward
+      dv[rowOff + rx] = -vec.vMs * invMetersPerTile;
+      validCount++;
+    }
+  }
+
+  return validCount > 0 ? { dim: FLOW_RING_DIM, du, dv } : null;
 }

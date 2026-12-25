@@ -882,10 +882,11 @@ export function buildForecastFrames(
   const forecast: TimelineFrame[] = [];
 
   // Tier 1: Global Browser Optical-Flow Nowcast (+15m, +30m, +45m)
+  const dtSec = Math.round(dtMin * 60);
   for (const leadMin of [15, 30, 45]) {
     const scale = Number((leadMin / dtMin).toFixed(2));
     const ts = live.timestampMs + leadMin * 60 * 1000;
-    const encodedTime = `nowcast:${scale}|${baseIso || 'live'}|${prevIso || 'live'}`;
+    const encodedTime = `nowcast:${scale}|${baseIso || 'live'}|${prevIso || 'live'}|${dtSec}`;
     forecast.push({
       id: `nowcast-${leadMin}`,
       timestampMs: ts,
