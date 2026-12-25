@@ -1085,6 +1085,7 @@ export function RadarMap(props: RadarMapProps) {
         : (windGridRef.current?.altitude ?? cur.windAltitude);
 
       if (windGridCoversViewport(windGridRef.current, vp, requiredAlt)) {
+        gpuSatLayerRef.current?.setWindGrid(windGridRef.current, forecastHour);
         if (cur.windEnabled) {
           windLayer.setConfig({
             enabled: true,
@@ -1111,6 +1112,7 @@ export function RadarMap(props: RadarMapProps) {
           const latest = latestRef.current;
           const af = latest.frames[latest.activeFrameIndex];
           const hr = Math.max(0, (af?.forecastMinutes ?? 0) / 60);
+          gpuSatLayerRef.current?.setWindGrid(grid, hr);
           windLayer.setConfig({
             enabled: latest.windEnabled,
             view3D: latest.view3D,
@@ -1314,7 +1316,12 @@ export function RadarMap(props: RadarMapProps) {
         pitch: map.getPitch(),
         userInitiated: Boolean((ev as { originalEvent?: unknown }).originalEvent),
       });
-      if (latestRef.current.windEnabled || latestRef.current.isobarsEnabled) {
+      if (
+        latestRef.current.windEnabled ||
+        latestRef.current.isobarsEnabled ||
+        latestRef.current.isPlaying ||
+        latestRef.current.frames.some((f) => f.kind !== 'observed')
+      ) {
         if (windTimer) window.clearTimeout(windTimer);
         windTimer = window.setTimeout(refreshWind, 750);
       }
