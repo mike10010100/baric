@@ -573,12 +573,14 @@ const JMA_HRPNS_TABLE: AgencyStop[] = [
 ];
 
 // NOAA CMORPH2 Global 1-Hour Satellite-Merged Precipitation (c2accum1hr via UW-Madison SSEC RealEarth)
-// Exact 10-level ramp verified from live RealEarth tiles (60S-60N global fallback)
+// Exact 10-level ramp verified from live RealEarth tiles (60S-60N global fallback).
+// Suppress the lowest trace/speckle floor (101,222,251) to intensity 0 so open-ocean satellite noise
+// stays clean while genuine organized rain & storm bands render smoothly.
 const CMORPH2_GLOBAL_TABLE: AgencyStop[] = [
-  { r: 101, g: 222, b: 251, intensity: 0.20 },
-  { r: 72, g: 163, b: 182, intensity: 0.29 },
-  { r: 117, g: 249, b: 87, intensity: 0.39 },
-  { r: 83, g: 181, b: 53, intensity: 0.48 },
+  { r: 101, g: 222, b: 251, intensity: 0.0 },
+  { r: 72, g: 163, b: 182, intensity: 0.18 },
+  { r: 117, g: 249, b: 87, intensity: 0.34 },
+  { r: 83, g: 181, b: 53, intensity: 0.46 },
   { r: 255, g: 253, b: 84, intensity: 0.58 },
   { r: 222, g: 204, b: 68, intensity: 0.67 },
   { r: 154, g: 121, b: 38, intensity: 0.75 },
