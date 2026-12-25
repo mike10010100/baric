@@ -52,7 +52,13 @@ import {
   type ActiveSatelliteMode,
 } from './providers/satellite';
 import { computePrecipEta } from './providers/precipEta';
-import { onSteeringUpdated, setSharedStormTracks } from './providers/steeringFlow';
+import {
+  computeSrvStormMotionAt,
+  onSteeringUpdated,
+  setSharedStormTracks,
+  type SteeringVector,
+} from './providers/steeringFlow';
+import { formatWindCompass } from './providers/wind';
 import { fetchNexradStormTracks } from './providers/stormTracks';
 import {
   buildForecastFrames,
@@ -436,8 +442,9 @@ export function App() {
   const [measureMode, setMeasureMode] = useState(false);
   const [measurePoints, setMeasurePoints] = useState<MeasurePoint[]>([]);
   const [measurePreview, setMeasurePreview] = useState<MeasurePoint | null>(null);
-  const [measureLiveWindKmh, setMeasureLiveWindKmh] = useState<number | null>(null);
-  // Presets in km/h (~35 mph default, ~50 mph fast squall, ~20 mph slow cell; 0 = live wind when available)
+  const [measureSteering, setMeasureSteering] = useState<SteeringVector | null>(null);
+  const [steeringTick, setSteeringTick] = useState(0);
+  // Presets: [0 = live storm steering when available, then 35 mph / 50 mph / 20 mph]
   const [measureSpeedPresetIdx, setMeasureSpeedPresetIdx] = useState(0);
   const [pointWeather, setPointWeather] = useState<PointWeather | null>(null);
   const [weatherLoading, setWeatherLoading] = useState(false);
@@ -980,36 +987,34 @@ export function App() {
     setSharedStormTracks(stormTracksBundle);
   }, [stormTracksBundle]);
 
-  // Auto-seed SRV storm motion vector from nearby live NEXRAD Storm Tracks (unless user manually tuned sliders)
+  // Wake Pro SRV Bunkers RM auto-seed immediately whenever shared WindGrid or Storm Tracks update
   useEffect(() => {
-    if (!selectedStation || !stormTracksBundle || stormMotion.source === 'manual') return;
-    const nearby = stormTracksBundle.cells.filter(
-      (c) =>
-        c.speedKt >= 5 &&
-        (c.stationId === selectedStation.id ||
-          (Math.abs(c.lat - selectedStation.lat) < 2.2 &&
-            Math.abs(c.lon - selectedStation.lon) < 2.6)),
-    );
-    if (nearby.length === 0) return;
-    let sumSin = 0;
-    let sumCos = 0;
-    let sumSpd = 0;
-    const sample = nearby.slice(0, 8);
-    for (const c of sample) {
-      const rad = (c.motionFromDeg * Math.PI) / 180;
-      sumSin += Math.sin(rad);
-      sumCos += Math.cos(rad);
-      sumSpd += c.speedKt;
+    if (!proMode || !selectedStation) return;
+    return onSteeringUpdated(() => setSteeringTick((t) => t + 1));
+  }, [proMode, selectedStation]);
+
+  // Auto-seed SRV storm motion vector (Storm Cells -> Bunkers Right-Mover -> 700 hPa)
+  // unless the user manually adjusted the SRV sliders
+  useEffect(() => {
+    if (!selectedStation || selectedStation.stationType !== 'WSR-88D' || stormMotion.source === 'manual') {
+      return;
     }
-    const meanDeg = ((Math.atan2(sumSin, sumCos) * 180) / Math.PI + 360) % 360;
-    const roundedDeg = Math.round(meanDeg / 5) * 5 % 360;
-    const roundedKt = Math.max(4, Math.min(80, Math.round(sumSpd / sample.length)));
-    setStormMotion({
-      fromDeg: roundedDeg,
-      speedKt: roundedKt,
-      source: 'storm-cell',
+    const autoVec = computeSrvStormMotionAt(selectedStation.lat, selectedStation.lon, {
+      stationId: selectedStation.id,
     });
-  }, [selectedStation, stormTracksBundle, stormMotion.source]);
+    if (!autoVec) return;
+    setStormMotion((prev) => {
+      if (
+        prev.source === autoVec.source &&
+        prev.fromDeg === autoVec.fromDeg &&
+        prev.speedKt === autoVec.speedKt &&
+        prev.shearKt === autoVec.shearKt
+      ) {
+        return prev;
+      }
+      return autoVec;
+    });
+  }, [selectedStation, stormTracksBundle, steeringTick, stormMotion.source]);
 
   const handleToggleSplitView = useCallback(() => {
     setSplitView((prev) => {
@@ -1089,8 +1094,17 @@ export function App() {
   }, []);
 
   const handleResetStormMotionAuto = useCallback(() => {
+    if (selectedStation && selectedStation.stationType === 'WSR-88D') {
+      const autoVec = computeSrvStormMotionAt(selectedStation.lat, selectedStation.lon, {
+        stationId: selectedStation.id,
+      });
+      if (autoVec) {
+        setStormMotion(autoVec);
+        return;
+      }
+    }
     setStormMotion({ fromDeg: 245, speedKt: 30, source: 'default' });
-  }, []);
+  }, [selectedStation]);
 
   const handleExitPro = useCallback(() => {
     setIsPlaying(false);
@@ -1254,6 +1268,18 @@ export function App() {
       urlDirtyRef.current = true;
       setSelectedStation(station);
       setIsPlaying(false);
+      // Reset SRV storm motion when entering/switching domes so manual vectors never leak across stations
+      if (!station) {
+        setStormMotion({ fromDeg: 245, speedKt: 30, source: 'default' });
+      } else if (station.stationType === 'WSR-88D') {
+        setStormMotion(
+          computeSrvStormMotionAt(station.lat, station.lon, { stationId: station.id }) ?? {
+            fromDeg: 245,
+            speedKt: 30,
+            source: 'default',
+          },
+        );
+      }
       if (!station) {
         requestIdRef.current++;
         workerRef.current?.postMessage({ type: 'cancel' } satisfies WorkerRequest);
@@ -1852,6 +1878,9 @@ export function App() {
       if (prev) {
         setMeasurePoints([]);
         setMeasurePreview(null);
+        setMeasureSteering(null);
+      } else {
+        setMeasureSpeedPresetIdx(0);
       }
       return !prev;
     });
@@ -1868,23 +1897,53 @@ export function App() {
     });
   }, []);
 
-  // Measure speed options: [live wind if loaded, 35 mph / 56 km/h, 50 mph / 80 km/h, 20 mph / 32 km/h]
+  // Measure speed options: [live storm steering (Cells / 700–500 hPa), 35 mph, 50 mph, 20 mph]
   const measureSpeedOptions = useMemo(() => {
-    const opts: Array<{ kmh: number; label: string }> = [];
-    if (measureLiveWindKmh != null && measureLiveWindKmh >= 8) {
-      const val =
+    const opts: Array<{
+      kmh: number;
+      label: string;
+      isSteering: boolean;
+      steeringToDeg: number | null;
+      tooltip?: string;
+    }> = [];
+    if (measureSteering && measureSteering.speedKmh >= 6) {
+      const spdStr =
         units === 'imperial'
-          ? `${Math.round(measureLiveWindKmh * 0.621371)} mph wind`
-          : `${Math.round(measureLiveWindKmh)} km/h wind`;
-      opts.push({ kmh: measureLiveWindKmh, label: val });
+          ? `${Math.round(measureSteering.speedKmh * 0.621371)} mph`
+          : `${Math.round(measureSteering.speedKmh)} km/h`;
+      const travelCompass = formatWindCompass(measureSteering.toDeg);
+      const srcTag =
+        measureSteering.source === 'storm-cells' ? 'Cells' : measureSteering.sourceLabel;
+      opts.push({
+        kmh: measureSteering.speedKmh,
+        label: `${spdStr} ${travelCompass} · ${srcTag}`,
+        isSteering: true,
+        steeringToDeg: measureSteering.toDeg,
+        tooltip: `Live storm motion toward ${travelCompass} (${Math.round(measureSteering.toDeg)}°) from ${measureSteering.sourceLabel} — tap to cycle manual presets`,
+      });
     }
     opts.push(
-      { kmh: 56.3, label: units === 'imperial' ? '35 mph' : '55 km/h' },
-      { kmh: 80.5, label: units === 'imperial' ? '50 mph' : '80 km/h' },
-      { kmh: 32.2, label: units === 'imperial' ? '20 mph' : '30 km/h' },
+      {
+        kmh: 56.3,
+        label: units === 'imperial' ? '35 mph' : '55 km/h',
+        isSteering: false,
+        steeringToDeg: null,
+      },
+      {
+        kmh: 80.5,
+        label: units === 'imperial' ? '50 mph' : '80 km/h',
+        isSteering: false,
+        steeringToDeg: null,
+      },
+      {
+        kmh: 32.2,
+        label: units === 'imperial' ? '20 mph' : '30 km/h',
+        isSteering: false,
+        steeringToDeg: null,
+      },
     );
     return opts;
-  }, [measureLiveWindKmh, units]);
+  }, [measureSteering, units]);
   const activeMeasureSpeed =
     measureSpeedOptions[measureSpeedPresetIdx % measureSpeedOptions.length];
 
@@ -2004,7 +2063,7 @@ export function App() {
           measurePreview={measurePreview}
           onMeasureClick={handleMeasureClick}
           onMeasurePreview={setMeasurePreview}
-          onMeasureWindSpeedChange={setMeasureLiveWindKmh}
+          onMeasureSteeringChange={setMeasureSteering}
           cameraCommand={cameraCommand}
           onMapClick={(lat, lon) => inspectPoint(lat, lon)}
           onSelectStation={handleSelectStation}
@@ -2151,10 +2210,14 @@ export function App() {
         units={units}
         speedKmh={activeMeasureSpeed.kmh}
         speedLabel={activeMeasureSpeed.label}
+        isSteeringSpeed={activeMeasureSpeed.isSteering}
+        steeringToDeg={activeMeasureSpeed.steeringToDeg}
+        steeringTooltip={activeMeasureSpeed.tooltip}
         onCycleSpeed={() => setMeasureSpeedPresetIdx((i) => i + 1)}
         onReset={() => {
           setMeasurePoints([]);
           setMeasurePreview(null);
+          setMeasureSteering(null);
         }}
         onClose={handleToggleMeasureMode}
       />

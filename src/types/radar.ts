@@ -23,7 +23,9 @@ export interface StormMotionVector {
   fromDeg: number;
   /** Storm translation speed in knots */
   speedKt: number;
-  source: 'storm-cell' | 'wind' | 'default' | 'manual';
+  source: 'storm-cell' | 'bunkers-rm' | 'steering-700' | 'wind' | 'default' | 'manual';
+  /** Optional 0–6 km bulk vertical wind shear in knots when derived via Bunkers Right-Mover */
+  shearKt?: number;
 }
 
 export interface CrossSectionBaseline {
@@ -65,6 +67,9 @@ export interface WindGrid {
   u: Float32Array;
   /** Flattened [hour * rows * cols + row * cols + col], northward m/s */
   v: Float32Array;
+  /** Surface 10 m wind vectors (reuses u/v when altitude is 10m/stacked) for Bunkers 0–6 km shear */
+  u10?: Float32Array;
+  v10?: Float32Array;
   /** Mid-level 700 hPa (~10,000 ft) storm-steering wind vectors, eastward/northward m/s */
   u700?: Float32Array;
   v700?: Float32Array;

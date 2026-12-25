@@ -95,3 +95,19 @@ export function formatStormEta(km: number, speedKmh: number): string {
   if (hrs >= 24) return `>${hrs}h`;
   return mins === 0 ? `~${hrs}h` : `~${hrs}h ${mins}m`;
 }
+
+/**
+ * Compares a drawn A→B measurement bearing against storm travel direction (`toDeg`).
+ * Returns minimal angular separation in [0, 180] and flags `isMovingAway` when the
+ * storm motion vector opposes the A→B line by more than 110°.
+ */
+export function classifyMeasureSteeringAlignment(
+  lineBearingDeg: number,
+  stormToDeg: number,
+): { angleDiffDeg: number; isMovingAway: boolean } {
+  const diff = Math.abs((((stormToDeg - lineBearingDeg) % 360) + 540) % 360 - 180);
+  return {
+    angleDiffDeg: Math.round(diff),
+    isMovingAway: diff > 110,
+  };
+}

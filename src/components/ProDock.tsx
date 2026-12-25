@@ -627,17 +627,48 @@ export function ProDock(props: ProDockProps) {
                             type="button"
                             className="srv-reset-btn"
                             onClick={onResetStormMotionAuto}
-                            title="Reset storm motion to auto-detected vector"
+                            title="Manual override active — click to restore auto storm motion (Storm Cells / Bunkers RM / 700 hPa)"
                           >
-                            <RotateCcw size={10} aria-hidden="true" /> Auto
+                            <RotateCcw size={10} aria-hidden="true" /> Manual · Auto
                           </button>
                         ) : (
-                          <span className="micro-badge">
-                            {stormMotion.source === 'storm-cell' ? 'Auto Cell' : 'Auto'}
+                          <span
+                            className={`micro-badge ${
+                              stormMotion.source === 'bunkers-rm' || stormMotion.source === 'storm-cell'
+                                ? 'is-steering'
+                                : ''
+                            }`}
+                            title={
+                              stormMotion.source === 'storm-cell'
+                                ? 'Auto-seeded from nearby live NEXRAD tracked storm cells'
+                                : stormMotion.source === 'bunkers-rm'
+                                  ? `Bunkers (2000) Right-Moving Supercell motion from 10 m & 500 hPa wind${
+                                      typeof stormMotion.shearKt === 'number'
+                                        ? ` (0–6 km shear: ${stormMotion.shearKt} kt)`
+                                        : ''
+                                    }`
+                                  : stormMotion.source === 'steering-700'
+                                    ? 'Auto-seeded from 700 hPa (~10,000 ft) steering wind'
+                                    : 'Default storm motion (waiting for nearby cells or steering wind)'
+                            }
+                          >
+                            {stormMotion.source === 'storm-cell'
+                              ? 'Storm Cells'
+                              : stormMotion.source === 'bunkers-rm'
+                                ? 'Bunkers RM'
+                                : stormMotion.source === 'steering-700'
+                                  ? '700 hPa'
+                                  : 'Default'}
                           </span>
                         )}
                       </div>
                     </div>
+                    {stormMotion.source === 'bunkers-rm' &&
+                      typeof stormMotion.shearKt === 'number' && (
+                        <div className="srv-shear-note">
+                          0–6 km shear: {stormMotion.shearKt} kt · Right-Mover
+                        </div>
+                      )}
                     <div className="srv-slider-grid">
                       <label className="srv-slider-row">
                         <span>From</span>

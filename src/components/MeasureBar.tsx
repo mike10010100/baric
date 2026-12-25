@@ -1,6 +1,7 @@
 import { RotateCcw, Ruler, X } from 'lucide-react';
 import {
   bearingDeg,
+  classifyMeasureSteeringAlignment,
   formatMeasureBearing,
   formatMeasureDistance,
   formatStormEta,
@@ -15,6 +16,9 @@ interface MeasureBarProps {
   units: UnitsSystem;
   speedKmh: number;
   speedLabel: string;
+  isSteeringSpeed?: boolean;
+  steeringToDeg?: number | null;
+  steeringTooltip?: string;
   onCycleSpeed: () => void;
   onReset: () => void;
   onClose: () => void;
@@ -28,6 +32,9 @@ export function MeasureBar(props: MeasureBarProps) {
     units,
     speedKmh,
     speedLabel,
+    isSteeringSpeed = false,
+    steeringToDeg = null,
+    steeringTooltip,
     onCycleSpeed,
     onReset,
     onClose,
@@ -40,6 +47,10 @@ export function MeasureBar(props: MeasureBarProps) {
   const hasLine = Boolean(origin && target);
   const distKm = hasLine ? haversineKm(origin!, target!) : 0;
   const brg = hasLine ? bearingDeg(origin!, target!) : 0;
+  const alignment =
+    hasLine && isSteeringSpeed && steeringToDeg !== null
+      ? classifyMeasureSteeringAlignment(brg, steeringToDeg)
+      : null;
 
   return (
     <div className="measure-bar glass-pill" role="region" aria-label="Distance and storm ETA ruler">
@@ -51,15 +62,23 @@ export function MeasureBar(props: MeasureBarProps) {
       ) : (
         <div className="measure-metrics">
           <strong className="measure-dist">{formatMeasureDistance(distKm, units)}</strong>
-          <span className="measure-sep" aria-hidden="true">·</span>
+          <span className="measure-sep measure-brg-sep" aria-hidden="true">·</span>
           <span className="measure-brg">{formatMeasureBearing(brg)}</span>
           <span className="measure-sep" aria-hidden="true">·</span>
           <span className="measure-eta">ETA {formatStormEta(distKm, speedKmh)}</span>
+          {alignment?.isMovingAway && (
+            <span
+              className="measure-away"
+              title={`Storm steering opposes drawn A→B bearing by ${alignment.angleDiffDeg}°`}
+            >
+              (moving away)
+            </span>
+          )}
           <button
             type="button"
-            className="measure-speed-chip"
+            className={`measure-speed-chip ${isSteeringSpeed ? 'is-steering' : ''}`}
             onClick={onCycleSpeed}
-            title="Tap to cycle storm steering speed"
+            title={steeringTooltip ?? 'Tap to cycle storm steering speed'}
           >
             @ {speedLabel}
           </button>

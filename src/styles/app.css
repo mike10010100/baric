@@ -1910,6 +1910,19 @@ input[type="range"].baric-range:focus-visible {
   flex-shrink: 0;
 }
 
+.srv-shear-note {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-muted);
+  letter-spacing: 0.01em;
+}
+
+.micro-badge.is-steering {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--border));
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+
 .srv-reset-btn {
   display: inline-flex;
   align-items: center;
@@ -3208,11 +3221,29 @@ input[type="range"].baric-range:focus-visible {
   border: 1px solid var(--border);
   background: var(--surface-sub);
   color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.measure-speed-chip.is-steering {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+  background: color-mix(in srgb, var(--accent) 11%, var(--surface-sub));
+  color: var(--text);
 }
 
 .measure-speed-chip:hover {
   border-color: var(--accent);
   color: var(--text);
+}
+
+.measure-away {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #f59e0b;
+  white-space: nowrap;
+}
+
+:root[data-theme='light'] .measure-away {
+  color: #b45309;
 }
 
 .drawer-title {
@@ -4155,7 +4186,7 @@ input[type="range"].baric-range:focus-visible {
   }
 
   .pro-collapsed-bar.has-measure-bar {
-    top: calc(180px + env(safe-area-inset-top, 0px));
+    top: calc(220px + env(safe-area-inset-top, 0px));
   }
 
   .pro-collapsed-bar > * {
@@ -4257,8 +4288,10 @@ input[type="range"].baric-range:focus-visible {
 
   .measure-bar {
     top: calc(128px + env(safe-area-inset-top, 0px));
-    padding: 5px 8px 5px 11px;
+    padding: 6px 8px 6px 11px;
     gap: 6px;
+    white-space: normal;
+    border-radius: 16px;
   }
 
   .measure-action-btn {
@@ -4277,10 +4310,14 @@ input[type="range"].baric-range:focus-visible {
 
   .measure-metrics {
     font-size: 11.5px;
-    gap: 4px;
+    line-height: 1.3;
+    gap: 3px 4px;
+    flex-wrap: wrap;
+    min-width: 0;
   }
 
-  .measure-brg {
+  .measure-brg,
+  .measure-brg-sep {
     display: none;
   }
 
