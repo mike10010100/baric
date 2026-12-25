@@ -65,6 +65,12 @@ export interface WindGrid {
   u: Float32Array;
   /** Flattened [hour * rows * cols + row * cols + col], northward m/s */
   v: Float32Array;
+  /** Mid-level 700 hPa (~10,000 ft) storm-steering wind vectors, eastward/northward m/s */
+  u700?: Float32Array;
+  v700?: Float32Array;
+  /** Mid-upper 500 hPa (~18,000 ft) steering & shear wind vectors, eastward/northward m/s */
+  u500?: Float32Array;
+  v500?: Float32Array;
   /** Upper-level (250 hPa Jet Stream) wind vectors when `altitude === 'stacked'` */
   uUpper?: Float32Array;
   vUpper?: Float32Array;
@@ -238,6 +244,9 @@ export interface PointWeather {
   windSpeedKmh: number;
   windDirectionDeg: number;
   windGustKmh: number;
+  /** Mid-level 700 hPa storm-steering wind (piggybacked on point weather call, 0 extra requests) */
+  steeringWindKmh?: number;
+  steeringWindFromDeg?: number;
   precipMm: number;
   pressureHpa?: number | null;
   pressureTrend?: 'rising' | 'falling' | 'steady';

@@ -1,4 +1,13 @@
-import { sampleCompositeAt } from './tileHarmonizer';
+import {
+  sampleSteeringVectorAt,
+  type SteeringVector,
+} from './steeringFlow';
+import { destinationPoint } from './stormTracks';
+import {
+  sampleCompositeAt,
+  sampleLiveFieldFineAt,
+  type FineRadarSample,
+} from './tileHarmonizer';
 import type { PointWeather, PrecipType, TimelineFrame } from '../types/radar';
 
 export interface PrecipEtaBar {
@@ -17,6 +26,29 @@ export interface PrecipEtaSummary {
   sourceLabel: string;
   bars: PrecipEtaBar[];
 }
+
+export interface PrecipEtaOptions {
+  sampleLiveFine?: (
+    lat: number,
+    lon: number,
+    zoom: number,
+    winterPrecip?: boolean,
+  ) => FineRadarSample;
+  steeringOverride?: SteeringVector | null;
+}
+
+interface FineRaySlot {
+  offsetMin: number;
+  covered: boolean;
+  dbz: number;
+  level01: number;
+  precipType: PrecipType;
+}
+
+const RAY_STEP_MIN = 5;
+const RAY_SLOTS = 13; // 0, 5, 10, ..., 60 min
+const RAY_MIN_DBZ = 14; // Ignore faint <14 dBZ ground clutter / clear-air chaff
+const RAY_SOLID_DBZ = 20; // Single-step confident echo threshold
 
 function precipTypeFromWmo(code: number, snowCm: number, rainMm: number): PrecipType {
   if (code === 56 || code === 57 || code === 66 || code === 67) return 'ice';
@@ -63,15 +95,90 @@ function precipMm15ToLevel01(mm15: number, snowCm15: number): number {
 }
 
 /**
- * Synthesizes a 6-hour, 15-minute resolution precipitation arrival/ending countdown by fusing:
- * 1. Live radar & cached Optical-Flow Nowcast (+15m/+30m/+45m) + HRRR radar tiles at the pin
- * 2. Open-Meteo's 15-minute HRRR/NWP precipitation timeline (fetched on the same weather call!)
+ * Marches a 1D upwind ray across 0..60 min in 5-minute steps through already-cached
+ * high-resolution live radar tiles along the physical storm steering vector
+ * (NEXRAD 3D cell motion -> 700/500 hPa mid-level steering wind).
+ * Samples a narrow 3-point cross-track spread (±1.5..4 km) to absorb minor heading drift
+ * while costing <0.15 ms CPU and zero extra network requests.
+ */
+function traceUpwindRadarRay(
+  lat: number,
+  lon: number,
+  mapZoom: number,
+  winterPrecip: boolean,
+  steering: SteeringVector | null,
+  sampleFn: (
+    lat: number,
+    lon: number,
+    zoom: number,
+    winterPrecip?: boolean,
+  ) => FineRadarSample,
+): FineRaySlot[] | null {
+  if (!steering || steering.speedKmh < 6) return null;
+
+  const slots: FineRaySlot[] = [];
+  const perpLeft = (steering.fromDeg + 270) % 360;
+  const perpRight = (steering.fromDeg + 90) % 360;
+  let anyCovered = false;
+
+  for (let i = 0; i < RAY_SLOTS; i++) {
+    const offsetMin = i * RAY_STEP_MIN;
+    const distKm = (steering.speedKmh * offsetMin) / 60;
+    const [cLon, cLat] =
+      distKm > 0.05
+        ? destinationPoint(lat, lon, steering.fromDeg, distKm)
+        : [lon, lat];
+
+    const center = sampleFn(cLat, cLon, mapZoom, winterPrecip);
+    let covered = center.covered;
+    let bestDbz = center.dbz;
+    let bestType = center.precipType;
+
+    // For lead times > 0, check ±1.5..4 km cross-track so narrow squall bands aren't missed
+    if (i > 0) {
+      const spreadKm = Math.min(4.0, 1.5 + offsetMin * 0.045);
+      const [lLon, lLat] = destinationPoint(cLat, cLon, perpLeft, spreadKm);
+      const [rLon, rLat] = destinationPoint(cLat, cLon, perpRight, spreadKm);
+      const left = sampleFn(lLat, lLon, mapZoom, winterPrecip);
+      const right = sampleFn(rLat, rLon, mapZoom, winterPrecip);
+      covered = covered || left.covered || right.covered;
+      if (left.dbz > bestDbz) {
+        bestDbz = left.dbz;
+        bestType = left.precipType;
+      }
+      if (right.dbz > bestDbz) {
+        bestDbz = right.dbz;
+        bestType = right.precipType;
+      }
+    }
+
+    if (covered) anyCovered = true;
+    const cleanDbz = bestDbz >= RAY_MIN_DBZ ? bestDbz : 0;
+    slots.push({
+      offsetMin,
+      covered,
+      dbz: cleanDbz,
+      level01: dbzToLevel01(cleanDbz),
+      precipType: bestType,
+    });
+  }
+
+  return anyCovered ? slots : null;
+}
+
+/**
+ * Synthesizes a 6-hour precipitation arrival/ending countdown (5-minute precision inside
+ * the first hour when live radar & steering flow cover upwind skies!) by fusing:
+ * 1. Live high-res radar upwind raycast along NEXRAD cell / 700–500 hPa steering flow (0–60m, 5m steps)
+ * 2. Cached Optical-Flow Nowcast (+15m/+30m/+45m) + HRRR radar tiles when Future Radar is active
+ * 3. Open-Meteo's 15-minute HRRR/NWP precipitation timeline (fetched on the same weather call!)
  */
 export function computePrecipEta(
   weather: PointWeather,
   frames: TimelineFrame[],
   mapZoom: number,
   winterPrecip: boolean,
+  options?: PrecipEtaOptions,
 ): PrecipEtaSummary {
   const slots = 24; // 0m .. +345m in 15-min steps (6 hours)
   const activeFlags = new Array<boolean>(slots).fill(false);
@@ -81,12 +188,42 @@ export function computePrecipEta(
 
   const minutely = weather.minutely15 ?? [];
   let usedRadarFlow = false;
+  let usedUpwindRay = false;
+
+  const sampleFine = options?.sampleLiveFine ?? sampleLiveFieldFineAt;
+  const steering =
+    options?.steeringOverride !== undefined
+      ? options.steeringOverride
+      : sampleSteeringVectorAt(weather.lat, weather.lon, {
+          hourFloat: 0,
+          fallbackPointWind:
+            weather.steeringWindKmh != null && weather.steeringWindFromDeg != null
+              ? {
+                  speedKmh: weather.steeringWindKmh,
+                  fromDeg: weather.steeringWindFromDeg,
+                }
+              : null,
+        });
+
+  const upwindRay = traceUpwindRadarRay(
+    weather.lat,
+    weather.lon,
+    mapZoom,
+    winterPrecip,
+    steering,
+    sampleFine,
+  );
 
   // Map cached radar/nowcast/HRRR frames by nearest 15-minute slot
   const radarBySlot = new Map<number, { dbz: number; precipType: PrecipType; kind: string }>();
-  const liveSample = sampleCompositeAt(weather.lat, weather.lon, mapZoom, '', winterPrecip);
-  if (liveSample) {
-    radarBySlot.set(0, { ...liveSample, kind: 'live' });
+  const liveFine0 = sampleFine(weather.lat, weather.lon, mapZoom, winterPrecip);
+  if (liveFine0.covered && liveFine0.dbz >= RAY_MIN_DBZ) {
+    radarBySlot.set(0, { dbz: liveFine0.dbz, precipType: liveFine0.precipType, kind: 'live' });
+  } else {
+    const liveSample = sampleCompositeAt(weather.lat, weather.lon, mapZoom, '', winterPrecip);
+    if (liveSample) {
+      radarBySlot.set(0, { ...liveSample, kind: 'live' });
+    }
   }
   for (const f of frames) {
     if (f.kind === 'observed' || !f.forecastMinutes) continue;
@@ -108,19 +245,49 @@ export function computePrecipEta(
     const mLevel = precipMm15ToLevel01(mPrecip, mSnow);
     const mType = precipTypeFromWmo(mCode, mSnow, mRain);
 
+    // Aggregate 5-min upwind ray sub-slots inside each 15-min bucket:
+    // bucket 0 (Now) uses ONLY offset 0m so rain arriving in 5–10m never marks "Now" as wet;
+    // buckets 1..4 (15m..60m) cover (5..15m), (20..30m), (35..45m), (50..60m).
+    let rayMaxLevel = 0;
+    let rayType: PrecipType = mType;
+    let rayCoveredAll = false;
+    if (upwindRay && i <= 4) {
+      const s0 = i === 0 ? 0 : (i - 1) * 3 + 1;
+      const sEnd = i === 0 ? 0 : Math.min(upwindRay.length - 1, s0 + 2);
+      rayCoveredAll = true;
+      for (let s = s0; s <= sEnd; s++) {
+        const rs = upwindRay[s];
+        if (!rs.covered) rayCoveredAll = false;
+        if (rs.level01 > rayMaxLevel) {
+          rayMaxLevel = rs.level01;
+          rayType = rs.precipType;
+        }
+      }
+      if (rayMaxLevel > 0 && i > 0) usedUpwindRay = true;
+    }
+
     const rHit = radarBySlot.get(i);
     const rLevel = rHit ? dbzToLevel01(rHit.dbz) : 0;
+    const bestRadarLevel = Math.max(rayMaxLevel, rLevel);
+    const bestRadarType =
+      rayMaxLevel >= rLevel && rayMaxLevel > 0 ? rayType : (rHit?.precipType ?? mType);
 
-    if (rLevel > 0) {
-      if (i > 0) usedRadarFlow = true;
-      levels[i] = Math.max(rLevel, mLevel);
-      types[i] = winterPrecip ? rHit!.precipType : mType;
+    if (bestRadarLevel > 0) {
+      if (i > 0 && rLevel > 0) usedRadarFlow = true;
+      levels[i] = Math.max(bestRadarLevel, mLevel);
+      types[i] = winterPrecip ? bestRadarType : mType;
       activeFlags[i] = true;
       fromRadar[i] = true;
     } else if (mLevel > 0) {
-      levels[i] = mLevel;
-      types[i] = mType;
-      activeFlags[i] = true;
+      // If high-res upwind radar covers this near-term slot completely and sees clear sky,
+      // dampen ghost NWP drizzle slightly in bars while still honoring strong NWP signals
+      if (rayCoveredAll && i === 0 && weather.precipMm < 0.05 && mLevel < 0.25) {
+        levels[i] = 0;
+      } else {
+        levels[i] = mLevel;
+        types[i] = mType;
+        activeFlags[i] = true;
+      }
     } else if (i === 0 && weather.precipMm > 0.05) {
       levels[0] = precipMm15ToLevel01(weather.precipMm * 0.25, 0);
       types[0] = precipTypeFromWmo(weather.weatherCode, 0, weather.precipMm);
@@ -158,17 +325,99 @@ export function computePrecipEta(
     });
   }
 
-  const sourceLabel = usedRadarFlow
-    ? 'Radar Flow + 15m HRRR'
-    : fromRadar[0]
-      ? 'Live Radar + 15m'
-      : '15m Forecast';
+  // Check if fine 5-minute upwind ray gives sharper onset / ending timing inside 0..60 min
+  let fineEndMin: number | null = null;
+  let fineStartMin: number | null = null;
+  let fineStartDurMin: number | null = null;
+  let fineStartType: PrecipType | null = null;
+  let fineStartHeavy = false;
+
+  if (upwindRay) {
+    const rayNowWet = upwindRay[0].dbz >= RAY_MIN_DBZ;
+    if (activeFlags[0] && rayNowWet) {
+      // Require 2 consecutive verified-dry 5-min upwind slots (10-min clear break)
+      for (let i = 1; i < upwindRay.length - 1; i++) {
+        if (
+          upwindRay[i].covered &&
+          upwindRay[i + 1].covered &&
+          upwindRay[i].dbz === 0 &&
+          upwindRay[i + 1].dbz === 0
+        ) {
+          fineEndMin = upwindRay[i].offsetMin;
+          usedUpwindRay = true;
+          break;
+        }
+      }
+    } else if (!activeFlags[0]) {
+      // Scan 5..60 min for incoming upwind echo (solid >= 20 dBZ or 2 adjacent >= 14 dBZ slots)
+      for (let i = 1; i < upwindRay.length; i++) {
+        const cur = upwindRay[i];
+        const next = upwindRay[i + 1];
+        const confirmed =
+          cur.dbz >= RAY_SOLID_DBZ ||
+          (cur.dbz >= RAY_MIN_DBZ && Boolean(next && next.dbz >= RAY_MIN_DBZ));
+        if (confirmed) {
+          fineStartMin = cur.offsetMin;
+          const bucketIdx = Math.min(4, Math.ceil(i / 3));
+          const fallbackType: PrecipType =
+            types[bucketIdx] !== 'rain'
+              ? types[bucketIdx]
+              : weather.temperatureC <= 0.5
+                ? 'snow'
+                : 'rain';
+          fineStartType = winterPrecip ? cur.precipType : fallbackType;
+          let peakDbz = cur.dbz;
+          let count = 0;
+          for (let j = i; j < upwindRay.length && upwindRay[j].dbz >= RAY_MIN_DBZ; j++) {
+            count++;
+            if (upwindRay[j].dbz > peakDbz) peakDbz = upwindRay[j].dbz;
+          }
+          fineStartHeavy = peakDbz >= 40;
+          fineStartDurMin = Math.max(10, count * RAY_STEP_MIN);
+          usedUpwindRay = true;
+          break;
+        }
+      }
+    }
+  }
+
+  const sourceLabel = usedUpwindRay
+    ? `Upwind · ${steering?.sourceLabel ?? 'Radar'}`
+    : usedRadarFlow
+      ? 'Radar Flow + 15m HRRR'
+      : fromRadar[0]
+        ? 'Live Radar + 15m'
+        : '15m Forecast';
 
   // Case 1: Active precipitation right now
   if (activeFlags[0]) {
     const nowType = types[0];
     const isHeavy = levels[0] >= 0.62;
     const prefix = isHeavy ? `Heavy ${precipTypeWord(nowType, false)}` : precipTypeWord(nowType, true);
+
+    if (fineEndMin !== null) {
+      // Check if another wave arrives later within 6h
+      let resumeMin: number | null = null;
+      const resumeSlotStart = Math.ceil((fineEndMin + 20) / 15);
+      for (let j = Math.max(1, resumeSlotStart); j < slots; j++) {
+        if (activeFlags[j]) {
+          resumeMin = j * 15;
+          break;
+        }
+      }
+      const subline =
+        resumeMin !== null
+          ? `Dry break near ${formatClockFromOffset(fineEndMin)} · another wave ~${formatClockFromOffset(resumeMin)}`
+          : `Expected to taper off around ${formatClockFromOffset(fineEndMin)}`;
+      return {
+        status: 'active',
+        headline: `${prefix} ending in ~${formatDurationShort(fineEndMin)}`,
+        subline,
+        precipType: nowType,
+        sourceLabel,
+        bars,
+      };
+    }
 
     // Require 2 consecutive dry 15-min slots (30 min break) to declare precipitation ending
     let endIdx = -1;
@@ -182,7 +431,6 @@ export function computePrecipEta(
 
     if (endIdx !== -1) {
       const endMins = endIdx * 15;
-      // Check if another wave arrives later within 6h
       let resumeIdx = -1;
       for (let j = endIdx + 2; j < slots; j++) {
         if (activeFlags[j]) {
@@ -214,7 +462,36 @@ export function computePrecipEta(
     };
   }
 
-  // Case 2: Dry right now — scan forward for incoming precipitation
+  // Case 2: Dry right now — prefer fine 5-min upwind radar arrival if detected inside 60 min
+  if (fineStartMin !== null) {
+    const inType = fineStartType ?? 'rain';
+    const word = fineStartHeavy
+      ? `Heavy ${precipTypeWord(inType, false)}`
+      : precipTypeWord(inType, true);
+    const durMins = fineStartDurMin ?? 15;
+    const stillActiveAt60 = upwindRay != null && upwindRay[upwindRay.length - 1].dbz >= RAY_MIN_DBZ;
+    let totalDurMins = durMins;
+    if (stillActiveAt60) {
+      // Extend duration through 15-min forecast slots past +60 min
+      let extraSlots = 0;
+      for (let j = 4; j < slots && activeFlags[j]; j++) extraSlots++;
+      totalDurMins = Math.max(durMins, 60 - fineStartMin + extraSlots * 15);
+    }
+    const subline =
+      totalDurMins >= 240
+        ? `Arriving around ${formatClockFromOffset(fineStartMin)} · lasting several hours`
+        : `Arriving near ${formatClockFromOffset(fineStartMin)} · lasts ~${formatDurationShort(totalDurMins)}`;
+    return {
+      status: 'incoming',
+      headline: `${word} starting in ~${formatDurationShort(fineStartMin)}`,
+      subline,
+      precipType: inType,
+      sourceLabel,
+      bars,
+    };
+  }
+
+  // Fallback to 15-minute model scan for +15m..+6h incoming precipitation
   let startIdx = -1;
   for (let i = 1; i < slots; i++) {
     if (activeFlags[i]) {

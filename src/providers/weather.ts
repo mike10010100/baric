@@ -92,7 +92,7 @@ export async function fetchPointWeather(
     `https://api.open-meteo.com/v1/forecast?latitude=${lat.toFixed(4)}&longitude=${lon.toFixed(4)}` +
     `&current=temperature_2m,relative_humidity_2m,apparent_temperature,is_day,precipitation,pressure_msl,weather_code,wind_speed_10m,wind_direction_10m,wind_gusts_10m` +
     `&minutely_15=precipitation,rain,snowfall,weather_code&forecast_minutely_15=24` +
-    `&hourly=temperature_2m,precipitation_probability,precipitation,pressure_msl&forecast_hours=18&timezone=auto`;
+    `&hourly=temperature_2m,precipitation_probability,precipitation,pressure_msl,wind_speed_700hPa,wind_direction_700hPa&forecast_hours=18&timezone=auto`;
 
   const [omRes, nwsPoint] = await Promise.all([
     fetch(omUrl).then((r) => (r.ok ? r.json() : null)),
@@ -109,6 +109,16 @@ export async function fetchPointWeather(
   const hourlyProb: number[] = omRes.hourly?.precipitation_probability ?? [];
   const hourlyPrecip: number[] = omRes.hourly?.precipitation ?? [];
   const hourlyPress: number[] = omRes.hourly?.pressure_msl ?? [];
+  const hourly700Spd: number[] = omRes.hourly?.wind_speed_700hPa ?? [];
+  const hourly700Dir: number[] = omRes.hourly?.wind_direction_700hPa ?? [];
+  const steeringWindKmh =
+    typeof hourly700Spd[0] === 'number' && Number.isFinite(hourly700Spd[0])
+      ? hourly700Spd[0]
+      : undefined;
+  const steeringWindFromDeg =
+    typeof hourly700Dir[0] === 'number' && Number.isFinite(hourly700Dir[0])
+      ? hourly700Dir[0]
+      : undefined;
 
   const m15Times: string[] = omRes.minutely_15?.time ?? [];
   const m15Precip: number[] = omRes.minutely_15?.precipitation ?? [];
@@ -158,6 +168,8 @@ export async function fetchPointWeather(
     windSpeedKmh: cur.wind_speed_10m,
     windDirectionDeg: cur.wind_direction_10m,
     windGustKmh: cur.wind_gusts_10m ?? cur.wind_speed_10m,
+    steeringWindKmh,
+    steeringWindFromDeg,
     precipMm: cur.precipitation ?? 0,
     pressureHpa,
     pressureTrend,

@@ -41,6 +41,7 @@ import {
   registerBaricTileProtocol,
   sampleCompositeAt,
 } from '../providers/tileHarmonizer';
+import { setSharedWindGrid } from '../providers/steeringFlow';
 import {
   computeVectorShearKt,
   fetchWindGrid,
@@ -1102,6 +1103,7 @@ export function RadarMap(props: RadarMapProps) {
         .then((grid) => {
           if (ctrl.signal.aborted) return;
           windGridRef.current = grid;
+          setSharedWindGrid(grid);
           const latest = latestRef.current;
           const af = latest.frames[latest.activeFrameIndex];
           const hr = Math.max(0, (af?.forecastMinutes ?? 0) / 60);

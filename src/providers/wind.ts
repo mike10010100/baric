@@ -160,9 +160,21 @@ export async function fetchWindGrid(
   const primaryAltKey = isStacked ? '10m' : altitude;
   const speedKey = `wind_speed_${primaryAltKey}`;
   const dirKey = `wind_direction_${primaryAltKey}`;
-  const hourlyFields = isStacked
-    ? 'wind_speed_10m,wind_direction_10m,wind_speed_250hPa,wind_direction_250hPa,pressure_msl'
-    : `${speedKey},${dirKey},pressure_msl`;
+  // Piggyback 700 hPa & 500 hPa mid-level steering winds onto the exact same Open-Meteo call (0 extra requests!)
+  const hourlyFieldSet = new Set<string>([
+    speedKey,
+    dirKey,
+    'wind_speed_700hPa',
+    'wind_direction_700hPa',
+    'wind_speed_500hPa',
+    'wind_direction_500hPa',
+    'pressure_msl',
+  ]);
+  if (isStacked) {
+    hourlyFieldSet.add('wind_speed_250hPa');
+    hourlyFieldSet.add('wind_direction_250hPa');
+  }
+  const hourlyFields = Array.from(hourlyFieldSet).join(',');
 
   const params = new URLSearchParams({
     latitude: lats.join(','),
@@ -189,6 +201,14 @@ export async function fetchWindGrid(
   const cellCount = GRID_ROWS * GRID_COLS;
   const u = new Float32Array(FORECAST_HOURS * cellCount);
   const v = new Float32Array(FORECAST_HOURS * cellCount);
+  const u700 = new Float32Array(FORECAST_HOURS * cellCount);
+  const v700 = new Float32Array(FORECAST_HOURS * cellCount);
+  const u500 = new Float32Array(FORECAST_HOURS * cellCount);
+  const v500 = new Float32Array(FORECAST_HOURS * cellCount);
+  u700.fill(Number.NaN);
+  v700.fill(Number.NaN);
+  u500.fill(Number.NaN);
+  v500.fill(Number.NaN);
   const uUpper = isStacked ? new Float32Array(FORECAST_HOURS * cellCount) : undefined;
   const vUpper = isStacked ? new Float32Array(FORECAST_HOURS * cellCount) : undefined;
   const pressureHpa = new Float32Array(FORECAST_HOURS * cellCount);
@@ -200,6 +220,10 @@ export async function fetchWindGrid(
     const pt = points[idx];
     const hSpeeds = pt.hourly?.[speedKey] ?? [];
     const hDirs = pt.hourly?.[dirKey] ?? [];
+    const h700Spd = pt.hourly?.wind_speed_700hPa ?? [];
+    const h700Dir = pt.hourly?.wind_direction_700hPa ?? [];
+    const h500Spd = pt.hourly?.wind_speed_500hPa ?? [];
+    const h500Dir = pt.hourly?.wind_direction_500hPa ?? [];
     const hUpperSpeeds = isStacked ? (pt.hourly?.wind_speed_250hPa ?? []) : [];
     const hUpperDirs = isStacked ? (pt.hourly?.wind_direction_250hPa ?? []) : [];
     const hPress = pt.hourly?.pressure_msl ?? [];
@@ -228,6 +252,22 @@ export async function fetchWindGrid(
         v[offset] = -spd * Math.cos(rad);
       }
 
+      const s7 = h700Spd[h];
+      const d7 = h700Dir[h];
+      if (typeof s7 === 'number' && typeof d7 === 'number' && Number.isFinite(s7) && Number.isFinite(d7)) {
+        const r7 = (d7 * Math.PI) / 180;
+        u700[offset] = -s7 * Math.sin(r7);
+        v700[offset] = -s7 * Math.cos(r7);
+      }
+
+      const s5 = h500Spd[h];
+      const d5 = h500Dir[h];
+      if (typeof s5 === 'number' && typeof d5 === 'number' && Number.isFinite(s5) && Number.isFinite(d5)) {
+        const r5 = (d5 * Math.PI) / 180;
+        u500[offset] = -s5 * Math.sin(r5);
+        v500[offset] = -s5 * Math.cos(r5);
+      }
+
       if (isStacked && uUpper && vUpper) {
         const uSpd = hUpperSpeeds[h];
         const uDir = hUpperDirs[h];
@@ -251,6 +291,10 @@ export async function fetchWindGrid(
     hours: FORECAST_HOURS,
     u,
     v,
+    u700,
+    v700,
+    u500,
+    v500,
     uUpper,
     vUpper,
     maxSpeedUpperMs: isStacked ? maxSpeedUpperMs : undefined,
@@ -320,6 +364,9 @@ function sampleWindArraysAt(
 
   const [uA, vA] = sampleSlice(h0);
   const [uB, vB] = h1 === h0 ? [uA, vA] : sampleSlice(h1);
+  if (!Number.isFinite(uA) || !Number.isFinite(vA) || !Number.isFinite(uB) || !Number.isFinite(vB)) {
+    return null;
+  }
   const u = uA + (uB - uA) * th;
   const v = vA + (vB - vA) * th;
   const speedMs = Math.hypot(u, v);
@@ -345,6 +392,32 @@ export function sampleWindAt(
   hourFloat = 0,
 ): WindSample | null {
   return sampleWindArraysAt(grid, grid.u, grid.v, lat, lon, hourFloat);
+}
+
+/**
+ * Samples the mid-level 700 hPa (~10,000 ft) storm-steering wind from a cached WindGrid.
+ */
+export function sampleWind700At(
+  grid: WindGrid,
+  lat: number,
+  lon: number,
+  hourFloat = 0,
+): WindSample | null {
+  if (!grid.u700 || !grid.v700) return null;
+  return sampleWindArraysAt(grid, grid.u700, grid.v700, lat, lon, hourFloat);
+}
+
+/**
+ * Samples the mid-upper 500 hPa (~18,000 ft) steering & shear wind from a cached WindGrid.
+ */
+export function sampleWind500At(
+  grid: WindGrid,
+  lat: number,
+  lon: number,
+  hourFloat = 0,
+): WindSample | null {
+  if (!grid.u500 || !grid.v500) return null;
+  return sampleWindArraysAt(grid, grid.u500, grid.v500, lat, lon, hourFloat);
 }
 
 /**
