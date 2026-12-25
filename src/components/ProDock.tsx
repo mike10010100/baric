@@ -950,7 +950,9 @@ export function ProDock(props: ProDockProps) {
             Global &amp; GOES Satellite
           </span>
           {overlays.satellite !== 'off' && (
-            <span className="micro-badge">{SATELLITE_LAYERS[overlays.satellite].chipLabel}</span>
+            <span className="micro-badge">
+              {SATELLITE_LAYERS[overlays.satellite].chipLabel} · Synced
+            </span>
           )}
         </div>
         <div className="sat-mode-grid" role="radiogroup" aria-label="Satellite cloud band">
@@ -976,6 +978,31 @@ export function ProDock(props: ProDockProps) {
               {lbl}
             </button>
           ))}
+        </div>
+        <div className="sat-pro-group">
+          <span className="sat-pro-label">Pro Meteorologist RGBs</span>
+          <div className="sat-mode-grid sat-mode-grid-2" role="radiogroup" aria-label="Pro satellite RGB composites">
+            {(
+              [
+                ['night-fog', 'Night Fog'],
+                ['convection', 'Convection'],
+                ['fire', 'Fire / Smoke'],
+                ['airmass', 'Air Mass'],
+              ] as Array<[SatelliteMode, string]>
+            ).map(([val, lbl]) => (
+              <button
+                key={val}
+                type="button"
+                role="radio"
+                aria-checked={overlays.satellite === val}
+                className={`seg-btn ${overlays.satellite === val ? 'is-active' : ''}`}
+                title={SATELLITE_LAYERS[val as Exclude<SatelliteMode, 'off'>].description}
+                onClick={() => onUpdateOverlays({ satellite: val })}
+              >
+                {lbl}
+              </button>
+            ))}
+          </div>
         </div>
         {overlays.satellite !== 'off' && (
           <p className="sat-mode-desc">{SATELLITE_LAYERS[overlays.satellite].description}</p>

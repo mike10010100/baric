@@ -107,7 +107,18 @@ const VALID_PALETTES = new Set<PaletteId>([
   'colorblind',
 ]);
 
-const VALID_SATS = new Set<SatelliteMode>(['off', 'clouds', 'ir', 'geocolor', 'vis', 'wv']);
+const VALID_SATS = new Set<SatelliteMode>([
+  'off',
+  'clouds',
+  'ir',
+  'geocolor',
+  'vis',
+  'wv',
+  'night-fog',
+  'convection',
+  'fire',
+  'airmass',
+]);
 
 const VALID_WIND_ALTS = new Set<WindAltitude>(['10m', '850hPa', '250hPa', 'stacked']);
 

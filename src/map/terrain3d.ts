@@ -53,6 +53,7 @@ export function buildSkySpecification(theme: ResolvedTheme): maplibregl.SkySpeci
  * and strictly underneath satellite clouds, radar, coastline highlights, highways, and labels.
  */
 function findHillshadeAnchor(map: maplibregl.Map, radarAnchor?: string): string | undefined {
+  if (map.getLayer('baric-gpu-satellite')) return 'baric-gpu-satellite';
   if (map.getLayer('baric-satellite-layer')) return 'baric-satellite-layer';
   const layers = map.getStyle()?.layers ?? [];
   for (const l of layers) {
