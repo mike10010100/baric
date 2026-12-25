@@ -24,6 +24,11 @@ import {
 } from './providers/alerts';
 import { clearEchoTopsCache } from './providers/echoTops';
 import { clearBaricGlmCache } from './providers/lightning';
+import {
+  SATELLITE_MODE_ORDER,
+  clearBaricSatCache,
+  type ActiveSatelliteMode,
+} from './providers/satellite';
 import { computePrecipEta } from './providers/precipEta';
 import { fetchNexradStormTracks } from './providers/stormTracks';
 import {
@@ -63,6 +68,7 @@ import type {
   RadarStation,
   RegionPreset,
   ResolvedTheme,
+  SatelliteMode,
   SavedLocation,
   SearchResult,
   SingleSiteProduct,
@@ -302,6 +308,14 @@ export function App() {
   const [lightningBucket, setLightningBucket] = useState<number>(() =>
     Math.floor(Date.now() / 120_000),
   );
+  const [satelliteBucket, setSatelliteBucket] = useState<number>(() =>
+    Math.floor(Date.now() / 600_000),
+  );
+  const lastSatModeRef = useRef<ActiveSatelliteMode>(
+    initialUrl.satellite && initialUrl.satellite !== 'off'
+      ? initialUrl.satellite
+      : 'clouds',
+  );
 
   // Pro Single-Site State (WSR-88D Level II Progressive Loop Worker + FAA TDWR)
   const [selectedStation, setSelectedStation] = useState<RadarStation | null>(null);
@@ -341,7 +355,7 @@ export function App() {
   const [volExaggeration, setVolExaggeration] = useState<number>(
     initialUrl.volExaggeration ?? 2.2,
   );
-  const [volDensity, setVolDensity] = useState<number>(initialUrl.volDensity ?? 0.95);
+  const [volDensity, setVolDensity] = useState<number>(initialUrl.volDensity ?? 1.1);
   const dualPaneSyncBusRef = useRef(createDualPaneSyncBus());
   const [tdwrProduct, setTdwrProduct] = useState<TdwrProduct>(
     initialUrl.tdwrProduct ?? 'bref1',
@@ -408,6 +422,8 @@ export function App() {
   stormTracksEnabledRef.current = overlays.stormTracks;
   const lightningEnabledRef = useRef(overlays.lightning);
   lightningEnabledRef.current = overlays.lightning;
+  const satelliteModeRef = useRef(overlays.satellite);
+  satelliteModeRef.current = overlays.satellite;
 
   // Sync <meta name="color-scheme">, <meta name="theme-color">, localStorage & cross-tab storage
   useEffect(() => {
@@ -512,9 +528,13 @@ export function App() {
       clearBaricTileCache();
       clearEchoTopsCache();
       clearBaricGlmCache();
+      clearBaricSatCache();
     }
     if (lightningEnabledRef.current || clearCache) {
       setLightningBucket(Math.floor(Date.now() / 120_000));
+    }
+    if (satelliteModeRef.current !== 'off' || clearCache) {
+      setSatelliteBucket(Math.floor(Date.now() / 600_000));
     }
     if (stormTracksEnabledRef.current) {
       fetchNexradStormTracks()
@@ -657,6 +677,32 @@ export function App() {
     }
   }, []);
 
+  const handleChangeSatelliteMode = useCallback((mode: SatelliteMode) => {
+    if (mode !== 'off') {
+      lastSatModeRef.current = mode;
+    }
+    setOverlays((o) => ({ ...o, satellite: mode }));
+  }, []);
+
+  const handleToggleClouds = useCallback(() => {
+    setOverlays((o) => ({
+      ...o,
+      satellite: o.satellite === 'off' ? lastSatModeRef.current : 'off',
+    }));
+  }, []);
+
+  const handleCycleSatelliteMode = useCallback(() => {
+    setOverlays((o) => {
+      if (o.satellite === 'off') {
+        return { ...o, satellite: lastSatModeRef.current };
+      }
+      const idx = SATELLITE_MODE_ORDER.indexOf(o.satellite);
+      const next = SATELLITE_MODE_ORDER[(idx + 1) % SATELLITE_MODE_ORDER.length];
+      lastSatModeRef.current = next;
+      return { ...o, satellite: next };
+    });
+  }, []);
+
   // On-demand fetch for Pro overlays (SPC Day 1 & Local Storm Reports)
   useEffect(() => {
     if (proMode && overlays.spcOutlook && !spcGeoJson) {
@@ -706,6 +752,18 @@ export function App() {
     }, 2 * 60 * 1000);
     return () => window.clearInterval(timer);
   }, [overlays.lightning]);
+
+  // Keep Global / GOES Satellite fresh every 10 minutes while active and tab is visible
+  useEffect(() => {
+    if (overlays.satellite === 'off') return;
+    setSatelliteBucket(Math.floor(Date.now() / 600_000));
+    const timer = window.setInterval(() => {
+      if (pageVisibleRef.current) {
+        setSatelliteBucket(Math.floor(Date.now() / 600_000));
+      }
+    }, 10 * 60 * 1000);
+    return () => window.clearInterval(timer);
+  }, [overlays.satellite]);
 
   // Dedicated NEXRAD Level II Progressive Multi-Scan Loop Web Worker
   useEffect(() => {
@@ -1037,6 +1095,8 @@ export function App() {
         handleTogglePro();
       } else if (e.key.toLowerCase() === 'w' && !e.metaKey && !e.ctrlKey) {
         setWindEnabled((v) => !v);
+      } else if (e.key.toLowerCase() === 'c' && !e.metaKey && !e.ctrlKey) {
+        handleToggleClouds();
       } else if (e.key.toLowerCase() === 'i' && !e.metaKey && !e.ctrlKey) {
         setIsobarsEnabled((v) => !v);
       } else if (e.key.toLowerCase() === 'm' && !e.metaKey && !e.ctrlKey) {
@@ -1088,6 +1148,7 @@ export function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
     frames.length,
+    handleToggleClouds,
     handleToggleFuture,
     handleTogglePro,
     handleToggleRhi,
@@ -1677,6 +1738,7 @@ export function App() {
           stormTracksBundle={stormTracksBundle}
           selectedStormCellId={selectedStormCell?.id ?? null}
           lightningBucket={lightningBucket}
+          satelliteBucket={satelliteBucket}
           selectedPin={selectedPin}
           userLocation={userLocation}
           measureMode={measureMode}
@@ -1777,6 +1839,10 @@ export function App() {
         windAltitude={windAltitude}
         onToggleWind={() => setWindEnabled((v) => !v)}
         onCycleWindAltitude={handleCycleWindAltitude}
+        satelliteMode={overlays.satellite}
+        onToggleClouds={handleToggleClouds}
+        onCycleSatelliteMode={handleCycleSatelliteMode}
+        onChangeSatelliteMode={handleChangeSatelliteMode}
         isobarsEnabled={isobarsEnabled}
         onToggleIsobars={() => setIsobarsEnabled((v) => !v)}
         colorSchemePref={colorSchemePref}
@@ -1868,7 +1934,12 @@ export function App() {
           palette={palette}
           onChangePalette={setPalette}
           overlays={overlays}
-          onUpdateOverlays={(patch) => setOverlays((o) => ({ ...o, ...patch }))}
+          onUpdateOverlays={(patch) => {
+            if (patch.satellite && patch.satellite !== 'off') {
+              lastSatModeRef.current = patch.satellite;
+            }
+            setOverlays((o) => ({ ...o, ...patch }));
+          }}
           stormSevereCount={
             stormTracksBundle
               ? stormTracksBundle.tvsCount +

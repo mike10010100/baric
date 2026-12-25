@@ -308,32 +308,43 @@ void main() {
   vec3 sunDir = normalize(vec3(-0.56, -0.44, 0.70));
   float ndl = clamp(dot(N, sunDir), 0.0, 1.0);
 
-  // Subtle sculpted cloud relief: sunlit NW flanks glow, leeward walls carry deep atmospheric shading
-  float reliefShade = mix(0.58, 1.24, ndl);
+  // Sculpted 3D cloud relief with vivid chroma preservation (no milky white washout or muddy gray walls)
+  float luma = dot(color.rgb, vec3(0.299, 0.587, 0.114));
+  vec3 vividRgb = clamp(mix(vec3(luma), color.rgb, u_isDark > 0.5 ? 1.20 : 1.24), 0.0, 1.0);
+
+  float reliefShade = mix(0.76, 1.22, ndl);
   float wallFactor = clamp(1.0 - N.z, 0.0, 1.0);
 
-  // Upper-troposphere sunlit anvil crest gleam on tall storm towers (>= 25 kft)
-  float anvilLift = smoothstep(0.26, 0.72, v_heightNorm) * u_pitchBlend;
-  vec3 crestTint = u_isDark > 0.5 ? vec3(0.95, 0.98, 1.0) : vec3(1.0, 1.0, 1.0);
+  // Upper-troposphere sunlit anvil highlight on tall storm towers (>= 25 kft) without bleaching color
+  float anvilLift = smoothstep(0.28, 0.78, v_heightNorm) * u_pitchBlend;
 
-  vec3 shadedRgb = color.rgb * mix(1.0, reliefShade, u_pitchBlend);
-  // Subtle deeper cool-slate atmospheric shadow on steep leeward cloud skirts
-  vec3 skirtShadow = u_isDark > 0.5 ? vec3(0.08, 0.16, 0.28) : vec3(0.30, 0.40, 0.52);
-  shadedRgb = mix(shadedRgb, shadedRgb * 0.70 + skirtShadow * 0.24, wallFactor * 0.42 * u_pitchBlend);
-  // Brighten towering storm anvils softly so height contrast pops across continental views
-  shadedRgb = mix(shadedRgb, crestTint, anvilLift * (u_isDark > 0.5 ? 0.28 : 0.22));
+  vec3 shadedRgb = vividRgb * mix(1.0, reliefShade, u_pitchBlend);
+  // Subtle chromatic depth on steep leeward cloud skirts without desaturating toward gray
+  shadedRgb *= mix(1.0, 0.82, wallFactor * 0.45 * u_pitchBlend);
+  // Crisp sunlit top highlight preserving saturated storm hues
+  shadedRgb = clamp(
+    shadedRgb * (1.0 + anvilLift * (u_isDark > 0.5 ? 0.16 : 0.08)) +
+      vec3(0.04, 0.05, 0.07) * anvilLift * (u_isDark > 0.5 ? 1.0 : 0.32),
+    0.0,
+    1.0
+  );
 
   // Optional severe-core atmospheric glow on dark mode
   if (u_bloom > 0.5 && intensity > 0.56) {
     float coreGlow = smoothstep(0.56, 0.85, intensity);
-    shadedRgb += vec3(0.16, 0.08, 0.14) * coreGlow;
+    shadedRgb = clamp(shadedRgb + vec3(0.16, 0.08, 0.14) * coreGlow, 0.0, 1.0);
   }
 
   // Feather smoothly to zero outside measured Echo Tops coverage so border tiles have zero seam!
-  float coverageMask = u_heightMode < 1.5 ? smoothstep(0.015, 0.09, v_heightNorm) : smoothstep(0.01, 0.06, v_heightNorm);
-  // Slightly richer opacity on tall sculpted cores & flanks so 3D towers read solidly over ground footprint
-  float heightAlphaBoost = 1.0 + v_heightNorm * 0.24 + wallFactor * 0.16;
-  float finalAlpha = clamp(color.a * u_opacity * heightAlphaBoost * u_pitchBlend * v_horizonVis * coverageMask, 0.0, 0.94);
+  float coverageMask = u_heightMode < 1.5 ? smoothstep(0.012, 0.065, v_heightNorm) : smoothstep(0.01, 0.05, v_heightNorm);
+  // Lift translucent light-to-moderate rain alpha so sculpted 3D storms look solid & vivid, never ghostly
+  float solidAlpha = pow(clamp(color.a, 0.0, 1.0), 0.62);
+  float heightAlphaBoost = 1.08 + v_heightNorm * 0.26 + wallFactor * 0.22;
+  float finalAlpha = clamp(
+    solidAlpha * min(1.0, u_opacity * 1.15) * heightAlphaBoost * u_pitchBlend * v_horizonVis * coverageMask,
+    0.0,
+    0.98
+  );
 
   if (u_depthOnly > 0.5) {
     if (finalAlpha < 0.08) discard;

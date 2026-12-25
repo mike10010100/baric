@@ -34,7 +34,11 @@ import {
   onGlmFlashesUpdated,
   registerBaricGlmProtocol,
 } from '../providers/lightning';
-import { SATELLITE_LAYERS } from '../providers/satellite';
+import {
+  SATELLITE_LAYERS,
+  buildBaricSatTileUrl,
+  registerBaricSatProtocol,
+} from '../providers/satellite';
 import {
   buildBaricTileUrl,
   onTileFieldCached,
@@ -150,6 +154,7 @@ interface RadarMapProps {
   stormTracksBundle: StormTracksBundle | null;
   selectedStormCellId: string | null;
   lightningBucket: number;
+  satelliteBucket: number;
   selectedPin: { lat: number; lon: number } | null;
   userLocation: { lat: number; lon: number } | null;
   measureMode: boolean;
@@ -352,6 +357,7 @@ export function RadarMap(props: RadarMapProps) {
     stormTracksBundle,
     selectedStormCellId,
     lightningBucket,
+    satelliteBucket,
     selectedPin,
     userLocation,
     measureMode,
@@ -420,6 +426,7 @@ export function RadarMap(props: RadarMapProps) {
   useEffect(() => {
     registerBaricTileProtocol();
     registerBaricGlmProtocol();
+    registerBaricSatProtocol();
     if (!containerRef.current) return;
 
     const map = new maplibregl.Map({
@@ -856,7 +863,7 @@ export function RadarMap(props: RadarMapProps) {
         cur.compositeMode !== 'us-ptype';
       const groundOpacity =
         stormReliefActive && map.getPitch() >= 8
-          ? effectiveOpacity * 0.68
+          ? effectiveOpacity * 0.86
           : effectiveOpacity;
 
       const wantGpu =
@@ -1811,6 +1818,7 @@ export function RadarMap(props: RadarMapProps) {
     stormTracksBundle,
     selectedStormCellId,
     lightningBucket,
+    satelliteBucket,
     selectedPin,
     userLocation,
     measureMode,
@@ -3071,7 +3079,7 @@ function renderPolarLoopAtPlayhead(
   }
 
   // When Volumetric 3D Cloud Mode is active, drive the WebGL2 TEXTURE_3D raymarcher directly
-  // above the 3D terrain and soften the terrain-draped polar footprint to a 24% ground shadow!
+  // above the 3D terrain while keeping a crisp 45% terrain-draped polar footprint beneath it!
   if (volumetric3D) {
     volumetric.setVolumeInput({
       stationId: selectedStation.id,
@@ -3084,7 +3092,7 @@ function renderPolarLoopAtPlayhead(
       volumeB: volB,
       mix,
       palette,
-      opacity: Math.min(1, radarOpacity * 1.12),
+      opacity: Math.min(1, radarOpacity * 1.15),
       cutoffDbz: volCutoffDbz,
       verticalExaggeration: volExaggeration,
       density: volDensity,
@@ -3103,7 +3111,7 @@ function renderPolarLoopAtPlayhead(
     sweepB,
     mix,
     palette,
-    opacity: volumetric3D ? radarOpacity * 0.24 : radarOpacity,
+    opacity: volumetric3D ? radarOpacity * 0.45 : radarOpacity,
     smooth: smoothRadar,
   });
 }
@@ -3215,6 +3223,7 @@ function syncOverlaysAndVectors(
     stormTracksBundle,
     selectedStormCellId,
     lightningBucket,
+    satelliteBucket,
     selectedPin,
     userLocation,
     measureMode,
@@ -3259,22 +3268,37 @@ function syncOverlaysAndVectors(
     }
   }
 
-  // Satellite (beneath composite radar frames)
-  const firstCompLayer = map.getLayer(`${COMP_PREFIX}0`) ? `${COMP_PREFIX}0` : anchor;
+  // Global & GOES Cloud Coverage / Satellite (strictly beneath ALL composite, Canada, hi-res & single-site radar layers!)
+  const styleLayers = map.getStyle()?.layers ?? [];
+  let satBeforeLayer: string | undefined = anchor;
+  for (const l of styleLayers) {
+    if (
+      l.id.startsWith(COMP_PREFIX) ||
+      l.id.startsWith(CA_PREFIX) ||
+      l.id === HIRES_ACTIVE ||
+      l.id === 'baric-gpu-composite' ||
+      l.id === 'baric-polar-l2' ||
+      l.id === TDWR_LAYER
+    ) {
+      satBeforeLayer = l.id;
+      break;
+    }
+  }
   if (overlays.satellite === 'off') {
     if (map.getLayer(SAT_LAYER)) map.removeLayer(SAT_LAYER);
     if (map.getSource(SAT_SOURCE)) map.removeSource(SAT_SOURCE);
   } else {
     const spec = SATELLITE_LAYERS[overlays.satellite];
+    const satUrl = buildBaricSatTileUrl(overlays.satellite, theme, satelliteBucket);
     const existing = map.getSource(SAT_SOURCE) as unknown as { tiles?: string[] } | undefined;
-    if (existing?.tiles?.[0] !== spec.tileUrl) {
+    if (existing?.tiles?.[0] !== satUrl || !map.getLayer(SAT_LAYER)) {
       if (map.getLayer(SAT_LAYER)) map.removeLayer(SAT_LAYER);
       if (map.getSource(SAT_SOURCE)) map.removeSource(SAT_SOURCE);
       map.addSource(SAT_SOURCE, {
         type: 'raster',
-        tiles: [spec.tileUrl],
-        tileSize: 256,
-        maxzoom: 8,
+        tiles: [satUrl],
+        tileSize: 512,
+        maxzoom: spec.maxzoom,
       });
       map.addLayer(
         {
@@ -3283,11 +3307,14 @@ function syncOverlaysAndVectors(
           source: SAT_SOURCE,
           paint: {
             'raster-opacity': spec.opacity,
+            'raster-fade-duration': 180,
             'raster-resampling': 'linear',
           },
         },
-        firstCompLayer,
+        satBeforeLayer,
       );
+    } else {
+      map.setPaintProperty(SAT_LAYER, 'raster-opacity', spec.opacity);
     }
   }
 

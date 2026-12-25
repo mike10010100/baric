@@ -162,48 +162,50 @@ void main() {
       lutX = clamp(lutX - u_srv.x * cos(az - u_srv.y), 0.0, 1.0);
     }
 
-    // Core isolation & optical density transfer function
+    // Core isolation & optical density transfer function (rich volumetric body, never wispy ghost mist)
     float densityWeight = 1.0;
     if (u_momentMode < 0.5) {
-      // REF: smoothly peel away light rain below cutoff slider & make intense cores denser
-      float keep = smoothstep(u_cutoffNorm - 0.045, u_cutoffNorm + 0.055, lutX);
+      // REF: smoothly peel away light rain below cutoff slider & keep moderate-to-intense cells substantial
+      float keep = smoothstep(u_cutoffNorm - 0.04, u_cutoffNorm + 0.045, lutX);
       if (keep < 0.01) continue;
-      densityWeight = keep * mix(0.42, 2.65, pow(lutX, 1.42));
+      densityWeight = keep * mix(0.95, 3.85, pow(lutX, 1.08));
     } else if (u_momentMode < 1.5) {
       // VEL / SRV: reveal strongest inbound/outbound rotation columns away from 0 kt
       float mag = abs(lutX - 0.5) * 2.0;
       float velFloor = max(0.06, u_cutoffNorm * 0.65);
       float keep = smoothstep(velFloor - 0.04, velFloor + 0.08, mag);
       if (keep < 0.01) continue;
-      densityWeight = keep * mix(0.45, 2.1, mag);
+      densityWeight = keep * mix(0.85, 2.8, mag);
     } else {
       // Dual-pol (CC / ZDR / SW / PHI)
       float keep = smoothstep(u_cutoffNorm * 0.6 - 0.04, u_cutoffNorm * 0.6 + 0.06, lutX);
       if (keep < 0.01) continue;
-      densityWeight = keep * 1.25;
+      densityWeight = keep * 1.75;
     }
 
     vec4 lutCol = texture(u_lutTex, vec2(lutX, 0.5));
     if (lutCol.a < 0.02) continue;
 
-    // Sculptural 3D cloud lighting: crisp sunlit tops, shadowed cloud bases & hot core glow
+    // Vivid chroma preservation + crisp sunlit 3D cloud lighting (keeps lower storm bases legible)
+    float luma = dot(lutCol.rgb, vec3(0.299, 0.587, 0.114));
+    vec3 vividCol = clamp(mix(vec3(luma), lutCol.rgb, 1.18), 0.0, 1.0);
     float sunSample = sampleRawVolume(clamp(uvw + sunStep, vec3(0.0), vec3(1.0)));
-    float occlusion = clamp((sunSample - rawVal * 0.48) * 2.4, 0.0, 1.0);
-    float altShade = mix(0.58, 1.32, smoothstep(0.04, 0.56, p.z));
-    float light = altShade * mix(1.12, 0.50, occlusion);
+    float occlusion = clamp((sunSample - rawVal * 0.52) * 2.0, 0.0, 1.0);
+    float altShade = mix(0.80, 1.28, smoothstep(0.04, 0.58, p.z));
+    float light = altShade * mix(1.16, 0.66, occlusion);
 
     // Edge feather near outer 210 km perimeter so clouds never slice abruptly at the rim
     float rimFade = 1.0 - smoothstep(0.84, 0.995, r2);
-    vec3 shadedRgb = lutCol.rgb * light;
+    vec3 shadedRgb = clamp(vividCol * light, 0.0, 1.0);
 
     // Subtle internal emissive boost for severe convective cores (> ~42 dBZ)
-    if (u_momentMode < 0.5 && lutX > 0.56) {
-      float coreGlow = smoothstep(0.56, 0.86, lutX);
-      shadedRgb = mix(shadedRgb, lutCol.rgb * 1.36 + vec3(0.16, 0.09, 0.18), coreGlow * 0.68);
+    if (u_momentMode < 0.5 && lutX > 0.54) {
+      float coreGlow = smoothstep(0.54, 0.84, lutX);
+      shadedRgb = clamp(mix(shadedRgb, vividCol * 1.32 + vec3(0.14, 0.08, 0.16), coreGlow * 0.62), 0.0, 1.0);
     }
 
     // Physical extinction along ray segment length in normalized box units
-    float sigma = densityWeight * lutCol.a * u_density * rimFade * 9.4;
+    float sigma = densityWeight * pow(lutCol.a, 0.72) * u_density * rimFade * 17.5;
     float stepAlpha = 1.0 - exp(-sigma * dt);
 
     accumRgb += (1.0 - accumAlpha) * shadedRgb * stepAlpha;

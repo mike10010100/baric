@@ -90,6 +90,15 @@ export const RADAR_PROVIDERS: RadarProviderInfo[] = [
     status: 'live',
   },
   {
+    id: 'global-sat-clouds',
+    name: 'Global IR, Enhanced IR, GeoColor, Visible & Water Vapor',
+    agency: 'UW-Madison SSEC RealEarth · NOAA GOES-19/18',
+    region: 'Global 24/7 + GOES Americas',
+    bounds: { west: -180.0, south: -75.0, east: 180.0, north: 75.0 },
+    resolution: '5–15 min Global Composite',
+    status: 'live',
+  },
+  {
     id: 'dwd-germany',
     name: 'Germany / Central Europe Radar (WN)',
     agency: 'Deutscher Wetterdienst (DWD)',

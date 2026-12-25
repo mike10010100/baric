@@ -82,20 +82,20 @@ void main() {
   float alpha = v_color.a * u_pitchBlend * v_horizonVis;
 
   if (kind < 0.5) {
-    // 3D Translucent Storm Pillar shaft: warm ground anchor -> bright upper updraft core -> glowing rim
-    float verticalGrad = mix(0.42, 1.0, pow(vNorm, 0.65));
-    float midBand = exp(-pow((vNorm - 0.55) / 0.16, 2.0)) * 0.25;
-    float crownRim = smoothstep(0.86, 1.0, vNorm) * 0.42;
-    float pulse = phase > 0.01 ? (0.86 + 0.14 * sin(u_time * 3.4 + phase)) : 1.0;
-    col = mix(col, vec3(1.0), (midBand + crownRim) * (u_isDark > 0.5 ? 0.68 : 0.42));
+    // 3D Storm Pillar shaft: grounded base -> vivid saturated updraft core -> glowing rim
+    float verticalGrad = mix(0.54, 1.0, pow(vNorm, 0.58));
+    float midBand = exp(-pow((vNorm - 0.55) / 0.16, 2.0)) * 0.22;
+    float crownRim = smoothstep(0.86, 1.0, vNorm) * 0.38;
+    float pulse = phase > 0.01 ? (0.88 + 0.12 * sin(u_time * 3.4 + phase)) : 1.0;
+    col = mix(col, vec3(1.0), (midBand + crownRim) * (u_isDark > 0.5 ? 0.48 : 0.26));
     alpha *= verticalGrad * pulse;
   } else if (kind < 1.5) {
     // Glowing top anvil crown cap (radial fade: vNorm = 0 center -> 1 outer edge)
     float core = 1.0 - smoothstep(0.0, 1.0, vNorm);
     float ring = exp(-pow((vNorm - 0.78) / 0.16, 2.0));
-    float pulse = phase > 0.01 ? (0.85 + 0.15 * sin(u_time * 3.4 + phase)) : 1.0;
-    col = mix(col, vec3(1.0), (core * 0.55 + ring * 0.45) * (u_isDark > 0.5 ? 0.82 : 0.55));
-    alpha *= (core * 0.58 + ring * 0.85) * pulse;
+    float pulse = phase > 0.01 ? (0.88 + 0.12 * sin(u_time * 3.4 + phase)) : 1.0;
+    col = mix(col, vec3(1.0), (core * 0.42 + ring * 0.35) * (u_isDark > 0.5 ? 0.68 : 0.42));
+    alpha *= (core * 0.68 + ring * 0.90) * pulse;
   } else if (kind < 2.5) {
     // Elevated GLM lightning vertical discharge filament (soft electric gold-white pulse)
     float pulse = 0.55 + 0.45 * sin(u_time * 4.2 + phase);
@@ -444,15 +444,15 @@ export class StormColumns3DLayer implements maplibregl.CustomLayerInterface {
         const [r, g, b] = hexToRgbNorm(cell.color);
         const baseAlpha =
           tier === 'tvs'
-            ? 0.72
+            ? 0.84
             : tier === 'meso'
-              ? 0.64
+              ? 0.78
               : tier === 'hail'
-                ? 0.58
+                ? 0.72
                 : tier === 'strong'
-                  ? 0.48
-                  : 0.36;
-        const alpha = Math.min(0.9, baseAlpha * (isSelected ? 1.3 : 1.0));
+                  ? 0.62
+                  : 0.48;
+        const alpha = Math.min(0.95, baseAlpha * (isSelected ? 1.25 : 1.0));
         const shouldPulse = isSelected || tier === 'tvs' || tier === 'meso';
         if (shouldPulse) needsPulse = true;
         const phase = shouldPulse ? 1.0 + (i % 19) * 0.65 : 0.0;

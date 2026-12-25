@@ -107,7 +107,7 @@ const VALID_PALETTES = new Set<PaletteId>([
   'colorblind',
 ]);
 
-const VALID_SATS = new Set<SatelliteMode>(['off', 'ir', 'vis', 'wv']);
+const VALID_SATS = new Set<SatelliteMode>(['off', 'clouds', 'ir', 'geocolor', 'vis', 'wv']);
 
 const VALID_WIND_ALTS = new Set<WindAltitude>(['10m', '850hPa', '250hPa', 'stacked']);
 
@@ -275,7 +275,6 @@ export function parseUrlHash(hash: string): ParsedUrlState {
   const satRaw = params.get('sat');
   if (satRaw && VALID_SATS.has(satRaw as SatelliteMode)) {
     out.satellite = satRaw as SatelliteMode;
-    if (satRaw !== 'off') out.proMode = true;
     out.hasAnyParam = true;
   }
 
@@ -424,7 +423,7 @@ export function parseUrlHash(hash: string): ParsedUrlState {
   if (vDensRaw !== null) {
     const n = Number(vDensRaw);
     if (Number.isFinite(n)) {
-      out.volDensity = Math.round(clamp(n, 0.4, 1.4) * 100) / 100;
+      out.volDensity = Math.round(clamp(n, 0.4, 1.6) * 100) / 100;
       out.hasAnyParam = true;
     }
   }
@@ -521,7 +520,7 @@ export function serializeUrlHash(state: ShareableAppState): string {
         if (Math.abs(state.volExaggeration - 2.2) >= 0.1) {
           parts.push(`vexag=${state.volExaggeration.toFixed(1)}`);
         }
-        if (Math.abs(state.volDensity - 0.95) >= 0.04) {
+        if (Math.abs(state.volDensity - 1.1) >= 0.04) {
           parts.push(`vdens=${state.volDensity.toFixed(2)}`);
         }
       }
