@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Bell,
+  BellRing,
   Box,
   Check,
   Cloud,
@@ -72,6 +74,9 @@ interface TopBarProps {
   alertsCount: number;
   alertsEnabled: boolean;
   onToggleAlerts: () => void;
+  personalAlertsCount: number;
+  alertCenterOpen: boolean;
+  onToggleAlertCenter: () => void;
   windEnabled: boolean;
   windAltitude: WindAltitude;
   onToggleWind: () => void;
@@ -143,6 +148,9 @@ export function TopBar(props: TopBarProps) {
     alertsCount,
     alertsEnabled,
     onToggleAlerts,
+    personalAlertsCount,
+    alertCenterOpen,
+    onToggleAlertCenter,
     windEnabled,
     windAltitude,
     onToggleWind,
@@ -231,7 +239,7 @@ export function TopBar(props: TopBarProps) {
       ro.disconnect();
       window.removeEventListener('resize', update);
     };
-  }, [satelliteMode, windEnabled, alertsCount, proMode, view3D, basemap, activeRegionId]);
+  }, [satelliteMode, windEnabled, alertsCount, personalAlertsCount, proMode, view3D, basemap, activeRegionId]);
 
   // Copy-button feedback following modern-web-guidance/copy-button:
   // never disables the button, uses sibling role="status" bubble shown via opacity,
@@ -640,18 +648,47 @@ export function TopBar(props: TopBarProps) {
             <span className="action-label">Isobars</span>
           </button>
 
-          {/* Live Multi-Agency Weather Alerts toggle */}
-          <button
-            type="button"
-            className={`action-btn alerts-btn action-item-alerts ${alertsEnabled ? 'is-on' : ''}`}
-            onClick={onToggleAlerts}
-            title="Toggle live Weather Alerts (US NWS · Canada ECCC · MET Norway)"
-            aria-pressed={alertsEnabled}
+          {/* Live Multi-Agency Weather Alerts toggle + Personal Dark Sky My Alerts Bell */}
+          <div
+            className={`alerts-btn-group action-item-alerts ${alertsEnabled ? 'is-on' : ''} ${
+              personalAlertsCount > 0 ? 'has-personal' : ''
+            }`}
           >
-            <AlertTriangle size={15} aria-hidden="true" />
-            <span className="action-label">Alerts</span>
-            {alertsCount > 0 && <span className="count-chip">{alertsCount}</span>}
-          </button>
+            <button
+              type="button"
+              className={`action-btn alerts-btn ${alertsEnabled ? 'is-on' : ''}`}
+              onClick={onToggleAlerts}
+              title="Toggle live Weather Alerts (US NWS · Canada ECCC · MET Norway)"
+              aria-pressed={alertsEnabled}
+            >
+              <AlertTriangle size={15} aria-hidden="true" />
+              <span className="action-label">Alerts</span>
+              {alertsCount > 0 && <span className="count-chip">{alertsCount}</span>}
+            </button>
+            <button
+              type="button"
+              className={`my-alerts-chip ${alertCenterOpen ? 'is-open' : ''} ${
+                personalAlertsCount > 0 ? 'has-active' : ''
+              }`}
+              onClick={onToggleAlertCenter}
+              aria-pressed={alertCenterOpen}
+              aria-label={
+                personalAlertsCount > 0
+                  ? `Open My Weather Alerts, ${personalAlertsCount} active`
+                  : 'Open My Weather Alerts and rules'
+              }
+              title="My Weather Alerts — Dark Sky rain onset, lightning & warning rules (A)"
+            >
+              {personalAlertsCount > 0 ? (
+                <BellRing size={13} aria-hidden="true" />
+              ) : (
+                <Bell size={13} aria-hidden="true" />
+              )}
+              {personalAlertsCount > 0 && (
+                <span className="my-alerts-dot">{personalAlertsCount}</span>
+              )}
+            </button>
+          </div>
 
           {/* 3D Terrain & Camera Pitch Toggle */}
           <button

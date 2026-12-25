@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AlertCenterPanel } from './components/AlertCenterPanel';
 import { AlertDialog } from './components/AlertDialog';
 import { CrossSectionPanel } from './components/CrossSectionPanel';
+import { DarkSkyBanner } from './components/DarkSkyBanner';
 import { InstallBanner } from './components/InstallBanner';
 import { LocationDrawer } from './components/LocationDrawer';
 import { MeasureBar } from './components/MeasureBar';
@@ -23,6 +25,18 @@ import {
   fetchSpcDay1Outlook,
   findAlertsAtPoint,
 } from './providers/alerts';
+import {
+  buildWatchedPlaces,
+  dispatchNewWatchdogAlerts,
+  evaluateAllWatchedPlaces,
+  loadWatchdogLog,
+  loadWatchdogRules,
+  persistWatchdogLog,
+  persistWatchdogRules,
+  pickHeadlineAlert,
+  syncWatchdogToServiceWorker,
+  type WatchedPlaceStatus,
+} from './providers/alertWatchdog';
 import { clearEchoTopsCache } from './providers/echoTops';
 import { clearBaricGlmCache } from './providers/lightning';
 import {
@@ -57,6 +71,7 @@ import {
   type ParsedUrlState,
 } from './utils/urlState';
 import type {
+  AlertWatchdogRules,
   BasemapStyle,
   ColorSchemePreference,
   CompositeMode,
@@ -81,6 +96,7 @@ import type {
   TdwrProduct,
   TimelineFrame,
   UnitsSystem,
+  WatchdogLogEntry,
   WeatherAlertFeature,
   WindAltitude,
 } from './types/radar';
@@ -420,6 +436,13 @@ export function App() {
   const [weatherLoading, setWeatherLoading] = useState(false);
   const [weatherError, setWeatherError] = useState<string | null>(null);
   const [activeAlert, setActiveAlert] = useState<WeatherAlertFeature | null>(null);
+  const [alertRules, setAlertRules] = useState<AlertWatchdogRules>(loadWatchdogRules);
+  const [alertCenterOpen, setAlertCenterOpen] = useState(false);
+  const [watchedStatuses, setWatchedStatuses] = useState<WatchedPlaceStatus[]>([]);
+  const [watchdogChecking, setWatchdogChecking] = useState(false);
+  const [alertLog, setAlertLog] = useState<WatchdogLogEntry[]>(loadWatchdogLog);
+  const [dismissedBannerKey, setDismissedBannerKey] = useState<string | null>(null);
+  const [watchdogRefreshNonce, setWatchdogRefreshNonce] = useState(0);
   const [telemetry, setTelemetry] = useState<CursorTelemetry | null>(null);
   const [isStandalonePwa, setIsStandalonePwa] = useState<boolean>(isRunningStandalone);
   const [installPromptEvent, setInstallPromptEvent] =
@@ -1138,6 +1161,8 @@ export function App() {
         setWindEnabled((v) => !v);
       } else if (e.key.toLowerCase() === 'c' && !e.metaKey && !e.ctrlKey) {
         handleToggleClouds();
+      } else if (e.key.toLowerCase() === 'a' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        setAlertCenterOpen((v) => !v);
       } else if (e.key.toLowerCase() === 'i' && !e.metaKey && !e.ctrlKey) {
         setIsobarsEnabled((v) => !v);
       } else if (e.key.toLowerCase() === 'm' && !e.metaKey && !e.ctrlKey) {
@@ -1635,6 +1660,141 @@ export function App() {
     setSavedLocations((prev) => removeSavedLocationFromList(prev, id));
   }, []);
 
+  const handleUpdateAlertRules = useCallback((patch: Partial<AlertWatchdogRules>) => {
+    setAlertRules((prev) => {
+      const next = { ...prev, ...patch };
+      persistWatchdogRules(next);
+      return next;
+    });
+  }, []);
+
+  const handleClearAlertLog = useCallback(() => {
+    setAlertLog([]);
+    persistWatchdogLog([]);
+  }, []);
+
+  const watchedPlaces = useMemo(
+    () => buildWatchedPlaces(userLocation, savedLocations),
+    [userLocation, savedLocations],
+  );
+
+  // Sync watched locations & alert rules to Service Worker Cache Storage + Periodic Background Sync
+  useEffect(() => {
+    void syncWatchdogToServiceWorker(watchedPlaces, alertRules);
+  }, [watchedPlaces, alertRules]);
+
+  // Listen for Service Worker notification clicks so tapping an OS alert flies straight to that spot
+  useEffect(() => {
+    if (!('serviceWorker' in navigator)) return;
+    const onSwMessage = (ev: MessageEvent) => {
+      const msg = ev.data as { type?: string; lat?: number; lon?: number } | undefined;
+      if (
+        msg?.type === 'BARIC_FOCUS_ALERT' &&
+        typeof msg.lat === 'number' &&
+        typeof msg.lon === 'number'
+      ) {
+        userInteractedCameraRef.current = true;
+        setCameraCommand({
+          center: [msg.lon, msg.lat],
+          zoom: 8.4,
+          nonce: Date.now(),
+        });
+        inspectPoint(msg.lat, msg.lon);
+      }
+    };
+    navigator.serviceWorker.addEventListener('message', onSwMessage);
+    return () => navigator.serviceWorker.removeEventListener('message', onSwMessage);
+  }, [inspectPoint]);
+
+  // Dark Sky Hyperlocal Watchdog evaluator: checks watched places politely every 5 minutes
+  // while tab is visible (and reactively on new official alerts, lightning, or rule changes).
+  useEffect(() => {
+    if (watchedPlaces.length === 0) {
+      setWatchedStatuses([]);
+      return;
+    }
+    const ctrl = new AbortController();
+    let active = true;
+
+    const runCheck = async () => {
+      if (!active) return;
+      setWatchdogChecking(true);
+      try {
+        const nextStatuses = await evaluateAllWatchedPlaces({
+          places: watchedPlaces,
+          rules: alertRules,
+          alertsList,
+          frames,
+          mapZoom: cameraViewRef.current.zoom,
+          winterPrecip,
+          lightningBucket,
+          units,
+          signal: ctrl.signal,
+        });
+        if (!active || ctrl.signal.aborted) return;
+        setWatchedStatuses(nextStatuses);
+
+        const newlyFired = await dispatchNewWatchdogAlerts(nextStatuses, alertRules);
+        if (active && newlyFired.length > 0) {
+          setAlertLog((prev) => {
+            const merged = [...newlyFired, ...prev].slice(0, 20);
+            persistWatchdogLog(merged);
+            return merged;
+          });
+        }
+      } finally {
+        if (active) setWatchdogChecking(false);
+      }
+    };
+
+    const bootTimer = window.setTimeout(runCheck, 1200);
+    const pollTimer = window.setInterval(() => {
+      if (pageVisibleRef.current) {
+        void runCheck();
+      }
+    }, 5 * 60 * 1000);
+
+    return () => {
+      active = false;
+      ctrl.abort();
+      window.clearTimeout(bootTimer);
+      window.clearInterval(pollTimer);
+    };
+  }, [
+    watchedPlaces,
+    alertRules,
+    alertsList,
+    frames,
+    winterPrecip,
+    lightningBucket,
+    units,
+    watchdogRefreshNonce,
+  ]);
+
+  const personalAlertsCount = useMemo(
+    () => watchedStatuses.reduce((sum, s) => sum + s.activeAlerts.length, 0),
+    [watchedStatuses],
+  );
+
+  const headlineWatchdog = useMemo(
+    () => pickHeadlineAlert(watchedStatuses),
+    [watchedStatuses],
+  );
+
+  const handleFlyToWatchedPlace = useCallback(
+    (lat: number, lon: number, name: string) => {
+      setAlertCenterOpen(false);
+      userInteractedCameraRef.current = true;
+      setCameraCommand({
+        center: [lon, lat],
+        zoom: 8.2,
+        nonce: Date.now(),
+      });
+      inspectPoint(lat, lon, name);
+    },
+    [inspectPoint],
+  );
+
   const handleToggleMeasureMode = useCallback(() => {
     setMeasureMode((prev) => {
       if (prev) {
@@ -1882,6 +2042,9 @@ export function App() {
         onToggleAlerts={() =>
           setOverlays((o) => ({ ...o, nwsAlerts: !o.nwsAlerts }))
         }
+        personalAlertsCount={personalAlertsCount}
+        alertCenterOpen={alertCenterOpen}
+        onToggleAlertCenter={() => setAlertCenterOpen((v) => !v)}
         windEnabled={windEnabled}
         windAltitude={windAltitude}
         onToggleWind={() => setWindEnabled((v) => !v)}
@@ -1951,6 +2114,8 @@ export function App() {
               weatherLoading ||
               weatherError ||
               activeAlert ||
+              alertCenterOpen ||
+              (headlineWatchdog && dismissedBannerKey !== headlineWatchdog.alert.dedupeKey) ||
               selectedStormCell ||
               measureMode ||
               splitViewActive ||
@@ -2109,6 +2274,7 @@ export function App() {
         precipEta={pointPrecipEta}
         isSaved={isCurrentPinSaved}
         onToggleSave={handleToggleSaveCurrentPin}
+        onOpenAlertCenter={() => setAlertCenterOpen(true)}
         units={units}
         onClose={() => {
           setPointWeather(null);
@@ -2176,6 +2342,52 @@ export function App() {
         level2ReadyIndices={level2ReadyIndices}
         level2LoadingScanKey={level2LoadingScanKey}
         onChangeLevel2Index={handleSelectLevel2Index}
+      />
+
+      {headlineWatchdog &&
+        !alertCenterOpen &&
+        dismissedBannerKey !== headlineWatchdog.alert.dedupeKey && (
+          <DarkSkyBanner
+            alert={headlineWatchdog.alert}
+            status={headlineWatchdog.status}
+            onSelect={() => {
+              if (headlineWatchdog.alert.officialAlert) {
+                setActiveAlert(headlineWatchdog.alert.officialAlert);
+              } else {
+                handleFlyToWatchedPlace(
+                  headlineWatchdog.alert.lat,
+                  headlineWatchdog.alert.lon,
+                  headlineWatchdog.alert.placeName,
+                );
+              }
+            }}
+            onDismiss={() => setDismissedBannerKey(headlineWatchdog.alert.dedupeKey)}
+          />
+        )}
+
+      <AlertCenterPanel
+        open={alertCenterOpen}
+        onClose={() => setAlertCenterOpen(false)}
+        rules={alertRules}
+        onUpdateRules={handleUpdateAlertRules}
+        statuses={watchedStatuses}
+        checking={watchdogChecking}
+        onRefreshNow={() => setWatchdogRefreshNonce((n) => n + 1)}
+        logEntries={alertLog}
+        onClearLog={handleClearAlertLog}
+        units={units}
+        hasUserLocation={Boolean(userLocation)}
+        locating={locating}
+        onLocateMe={handleLocateMe}
+        canPinSelectedSpot={Boolean(pointWeather && !isCurrentPinSaved)}
+        selectedSpotName={pointWeather?.placeName ?? null}
+        onPinSelectedSpot={handleToggleSaveCurrentPin}
+        onFlyToPlace={handleFlyToWatchedPlace}
+        onRemoveSavedLocation={handleRemoveSavedLocation}
+        onOpenOfficialAlert={(a) => {
+          setAlertCenterOpen(false);
+          setActiveAlert(a);
+        }}
       />
 
       <AlertDialog alert={activeAlert} onClose={() => setActiveAlert(null)} />
