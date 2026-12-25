@@ -104,7 +104,8 @@ export function LocationDrawer(props: LocationDrawerProps) {
               aria-label={isSaved ? 'Remove from Saved Places' : 'Save location'}
               title={isSaved ? 'Remove from Saved Places' : 'Pin to Saved Places'}
             >
-              <Star size={16} fill={isSaved ? 'currentColor' : 'none'} />
+              <Star size={15} fill={isSaved ? 'currentColor' : 'none'} aria-hidden="true" />
+              <span className="show-mobile-lbl">{isSaved ? 'Saved' : 'Save'}</span>
             </button>
           )}
           <button
@@ -114,7 +115,8 @@ export function LocationDrawer(props: LocationDrawerProps) {
             aria-label={expanded ? 'Shrink weather sheet' : 'Expand weather sheet'}
             title={expanded ? 'Compact view' : 'Expand details'}
           >
-            {expanded ? <ChevronDown size={17} /> : <ChevronUp size={17} />}
+            {expanded ? <ChevronDown size={16} aria-hidden="true" /> : <ChevronUp size={16} aria-hidden="true" />}
+            <span className="show-mobile-lbl">{expanded ? 'Less' : 'More'}</span>
           </button>
           <button
             type="button"
@@ -123,7 +125,7 @@ export function LocationDrawer(props: LocationDrawerProps) {
             aria-label="Close weather details"
             title="Close (Esc)"
           >
-            <X size={17} />
+            <X size={17} aria-hidden="true" />
           </button>
         </div>
       </div>

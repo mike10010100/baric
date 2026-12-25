@@ -45,9 +45,9 @@ export function MeasureBar(props: MeasureBarProps) {
     <div className="measure-bar glass-pill" role="region" aria-label="Distance and storm ETA ruler">
       <Ruler size={14} className="measure-icon" aria-hidden="true" />
       {!origin ? (
-        <span className="measure-hint">Click map to set storm or origin point</span>
+        <span className="measure-hint">Tap map to set origin point</span>
       ) : !hasLine ? (
-        <span className="measure-hint">Click destination to measure distance &amp; ETA</span>
+        <span className="measure-hint">Tap destination for distance &amp; ETA</span>
       ) : (
         <div className="measure-metrics">
           <strong className="measure-dist">{formatMeasureDistance(distKm, units)}</strong>
@@ -59,7 +59,7 @@ export function MeasureBar(props: MeasureBarProps) {
             type="button"
             className="measure-speed-chip"
             onClick={onCycleSpeed}
-            title="Click to cycle storm steering speed"
+            title="Tap to cycle storm steering speed"
           >
             @ {speedLabel}
           </button>
@@ -69,22 +69,23 @@ export function MeasureBar(props: MeasureBarProps) {
       {origin && (
         <button
           type="button"
-          className="icon-mini-btn"
+          className="icon-mini-btn measure-action-btn"
           onClick={onReset}
           aria-label="Reset measurement"
           title="Start new measurement"
         >
-          <RotateCcw size={13} />
+          <RotateCcw size={13} aria-hidden="true" />
+          <span className="show-mobile-lbl">Reset</span>
         </button>
       )}
       <button
         type="button"
-        className="icon-mini-btn"
+        className="icon-mini-btn measure-action-btn"
         onClick={onClose}
         aria-label="Exit measure mode"
         title="Exit measure mode (Esc)"
       >
-        <X size={14} />
+        <X size={14} aria-hidden="true" />
       </button>
     </div>
   );

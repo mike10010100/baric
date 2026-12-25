@@ -179,11 +179,18 @@ export function TopBar(props: TopBarProps) {
   const [results, setResults] = useState<SearchResult[]>([]);
   const [searchOpen, setSearchOpen] = useState(false);
   const [regionOpen, setRegionOpen] = useState(false);
+  const [regionAnchor, setRegionAnchor] = useState<{ top: number; left: number } | null>(null);
+  const [railOverflow, setRailOverflow] = useState<{ left: boolean; right: boolean }>({
+    left: false,
+    right: false,
+  });
   const [shareState, setShareState] = useState<'idle' | 'copied' | 'failed'>('idle');
   const [shareMessage, setShareMessage] = useState('');
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const searchWrapRef = useRef<HTMLDivElement | null>(null);
-  const regionWrapRef = useRef<HTMLDivElement | null>(null);
+  const regionBtnRef = useRef<HTMLButtonElement | null>(null);
+  const regionMenuRef = useRef<HTMLDivElement | null>(null);
+  const actionsRailRef = useRef<HTMLDivElement | null>(null);
   const opacityRef = useRef<HTMLInputElement | null>(null);
   const shareTimerRef = useRef<number | null>(null);
   const lastShareMsgRef = useRef('');
@@ -193,6 +200,29 @@ export function TopBar(props: TopBarProps) {
       if (shareTimerRef.current !== null) window.clearTimeout(shareTimerRef.current);
     };
   }, []);
+
+  // Track horizontal overflow on the mobile swipeable action rail for adaptive edge fade hints
+  useEffect(() => {
+    const el = actionsRailRef.current;
+    if (!el) return;
+    const update = () => {
+      const left = el.scrollLeft > 4;
+      const right = el.scrollLeft + el.clientWidth < el.scrollWidth - 4;
+      setRailOverflow((prev) =>
+        prev.left === left && prev.right === right ? prev : { left, right },
+      );
+    };
+    update();
+    el.addEventListener('scroll', update, { passive: true });
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    window.addEventListener('resize', update);
+    return () => {
+      el.removeEventListener('scroll', update);
+      ro.disconnect();
+      window.removeEventListener('resize', update);
+    };
+  }, [satelliteMode, windEnabled, alertsCount, proMode, view3D, activeRegionId]);
 
   // Copy-button feedback following modern-web-guidance/copy-button:
   // never disables the button, uses sibling role="status" bubble shown via opacity,
@@ -248,7 +278,11 @@ export function TopBar(props: TopBarProps) {
       if (searchWrapRef.current && !searchWrapRef.current.contains(target)) {
         setSearchOpen(false);
       }
-      if (regionWrapRef.current && !regionWrapRef.current.contains(target)) {
+      if (
+        regionBtnRef.current &&
+        !regionBtnRef.current.contains(target) &&
+        (!regionMenuRef.current || !regionMenuRef.current.contains(target))
+      ) {
         setRegionOpen(false);
       }
     };
@@ -325,7 +359,13 @@ export function TopBar(props: TopBarProps) {
             </g>
           </svg>
           <div className="brand-text">
-            <span className="brand-name">Baric</span>
+            <span className="brand-name">
+              <span>Baric</span>
+              <span
+                className={`status-dot brand-dot-mobile ${isLoading ? 'is-loading' : 'is-live'}`}
+                aria-hidden="true"
+              />
+            </span>
             <span className="brand-status">
               <span
                 className={`status-dot ${isLoading ? 'is-loading' : 'is-live'}`}
@@ -351,7 +391,7 @@ export function TopBar(props: TopBarProps) {
                 setSearchOpen(true);
               }
             }}
-            placeholder="City, ZIP, or radar (KLOT)…"
+            placeholder="City, ZIP, radar…"
             aria-label="Search city, ZIP code, or radar station"
             autoComplete="off"
           />
@@ -458,189 +498,184 @@ export function TopBar(props: TopBarProps) {
           }
           aria-label="Center on my location"
         >
-          <Crosshair size={16} />
+          <Crosshair size={16} aria-hidden="true" />
+          <span className="show-mobile-lbl">{locating ? 'Finding…' : 'Locate'}</span>
         </button>
       </div>
 
-      {/* Right Action Cluster */}
-      <div className="glass-pill actions-cluster">
-        {/* Region switcher */}
-        <div className="dropdown-wrap" ref={regionWrapRef}>
-          <button
-            type="button"
-            className="action-btn region-btn"
-            onClick={() => setRegionOpen((v) => !v)}
-            aria-expanded={regionOpen}
-            aria-haspopup="menu"
-            aria-label={`Region: ${activeRegion.label}`}
-            title={`Region: ${activeRegion.label}`}
-          >
-            <Globe2 size={15} aria-hidden="true" />
-            <span className="region-label">{activeRegion.shortLabel}</span>
-          </button>
+      {/* Right Action Cluster (swipeable labeled chip rail on mobile) */}
+      <div
+        className="glass-pill actions-cluster"
+        role="region"
+        aria-label="Map layers and controls"
+      >
+        <div
+          ref={actionsRailRef}
+          className={`actions-rail ${railOverflow.left ? 'has-more-left' : ''} ${railOverflow.right ? 'has-more-right' : ''}`}
+        >
+          {/* Region switcher */}
+          <div className="dropdown-wrap action-item-region">
+            <button
+              ref={regionBtnRef}
+              type="button"
+              className="action-btn region-btn"
+              onClick={() => {
+                if (!regionOpen && regionBtnRef.current) {
+                  const rect = regionBtnRef.current.getBoundingClientRect();
+                  const menuW = 220;
+                  const left = Math.max(10, Math.min(rect.left, window.innerWidth - menuW - 10));
+                  setRegionAnchor({ top: rect.bottom + 10, left });
+                }
+                setRegionOpen((v) => !v);
+              }}
+              aria-expanded={regionOpen}
+              aria-haspopup="menu"
+              aria-label={`Region: ${activeRegion.label}`}
+              title={`Region: ${activeRegion.label}`}
+            >
+              <Globe2 size={15} aria-hidden="true" />
+              <span className="region-label">{activeRegion.shortLabel}</span>
+            </button>
+          </div>
 
-          {regionOpen && (
-            <div className="floating-menu region-menu" role="menu">
-              <div className="menu-heading">Jump to Region</div>
-              {REGION_PRESETS.map((r) => (
-                <button
-                  key={r.id}
-                  type="button"
-                  role="menuitem"
-                  className={`menu-row ${r.id === activeRegionId ? 'is-active' : ''}`}
-                  onClick={() => {
-                    onSelectRegion(r);
-                    setRegionOpen(false);
-                  }}
-                >
-                  <span className="row-title">{r.label}</span>
-                  {r.badge && <span className="micro-badge">{r.badge}</span>}
-                  {r.id === activeRegionId && <Check size={14} className="accent" />}
-                </button>
-              ))}
-            </div>
-          )}
-        </div>
-
-        {/* Global Cloud Coverage & Satellite Overlay toggle + Band quick-cycle */}
-        <div className={`sat-btn-group ${satelliteMode !== 'off' ? 'is-on' : ''}`}>
-          <button
-            type="button"
-            className={`action-btn sat-btn ${satelliteMode !== 'off' ? 'is-on' : ''}`}
-            onClick={onToggleClouds}
-            aria-pressed={satelliteMode !== 'off'}
-            title={
-              satelliteMode !== 'off'
-                ? `Cloud/Satellite active: ${SATELLITE_LAYERS[satelliteMode].label} — click to hide (C)`
-                : 'Toggle live Global Cloud Coverage & GOES Satellite overlay (C)'
-            }
-          >
-            <Cloud size={15} aria-hidden="true" />
-            <span className="hide-sm">Clouds</span>
-          </button>
-          {satelliteMode !== 'off' && (
+          {/* Global Cloud Coverage & Satellite Overlay toggle + Band quick-cycle */}
+          <div className={`sat-btn-group action-item-clouds ${satelliteMode !== 'off' ? 'is-on' : ''}`}>
             <button
               type="button"
-              className="sat-mode-chip"
-              onClick={onCycleSatelliteMode}
-              title={`${SATELLITE_LAYERS[satelliteMode].label}: ${SATELLITE_LAYERS[satelliteMode].description} — click to cycle bands`}
-              aria-label={`Cycle satellite band, current ${SATELLITE_LAYERS[satelliteMode].label}`}
+              className={`action-btn sat-btn ${satelliteMode !== 'off' ? 'is-on' : ''}`}
+              onClick={onToggleClouds}
+              aria-pressed={satelliteMode !== 'off'}
+              title={
+                satelliteMode !== 'off'
+                  ? `Cloud/Satellite active: ${SATELLITE_LAYERS[satelliteMode].label} — click to hide (C)`
+                  : 'Toggle live Global Cloud Coverage & GOES Satellite overlay (C)'
+              }
             >
-              {SATELLITE_LAYERS[satelliteMode].chipLabel}
+              <Cloud size={15} aria-hidden="true" />
+              <span className="action-label">Clouds</span>
             </button>
-          )}
-        </div>
+            {satelliteMode !== 'off' && (
+              <button
+                type="button"
+                className="sat-mode-chip"
+                onClick={onCycleSatelliteMode}
+                title={`${SATELLITE_LAYERS[satelliteMode].label}: ${SATELLITE_LAYERS[satelliteMode].description} — click to cycle bands`}
+                aria-label={`Cycle satellite band, current ${SATELLITE_LAYERS[satelliteMode].label}`}
+              >
+                {SATELLITE_LAYERS[satelliteMode].chipLabel}
+              </button>
+            )}
+          </div>
 
-        {/* Animated GPU Wind Streamlines toggle + Altitude quick-cycle */}
-        <div className={`wind-btn-group ${windEnabled ? 'is-on' : ''}`}>
-          <button
-            type="button"
-            className={`action-btn wind-btn ${windEnabled ? 'is-on' : ''}`}
-            onClick={onToggleWind}
-            aria-pressed={windEnabled}
-            title="Toggle 60 FPS animated GPU wind streamlines (W)"
-          >
-            <Wind size={15} aria-hidden="true" />
-            <span className="hide-sm">Wind</span>
-          </button>
-          {windEnabled && (
+          {/* Animated GPU Wind Streamlines toggle + Altitude quick-cycle */}
+          <div className={`wind-btn-group action-item-wind ${windEnabled ? 'is-on' : ''}`}>
             <button
               type="button"
-              className="wind-alt-chip"
-              onClick={onCycleWindAltitude}
-              title={`Wind altitude: ${WIND_ALTITUDES[windAltitude].label} (${WIND_ALTITUDES[windAltitude].approxHeight}) — click to cycle`}
-              aria-label={`Cycle wind altitude, current ${WIND_ALTITUDES[windAltitude].label}`}
+              className={`action-btn wind-btn ${windEnabled ? 'is-on' : ''}`}
+              onClick={onToggleWind}
+              aria-pressed={windEnabled}
+              title="Toggle 60 FPS animated GPU wind streamlines (W)"
             >
-              {WIND_ALTITUDES[windAltitude].shortLabel}
+              <Wind size={15} aria-hidden="true" />
+              <span className="action-label">Wind</span>
             </button>
-          )}
-        </div>
+            {windEnabled && (
+              <button
+                type="button"
+                className="wind-alt-chip"
+                onClick={onCycleWindAltitude}
+                title={`Wind altitude: ${WIND_ALTITUDES[windAltitude].label} (${WIND_ALTITUDES[windAltitude].approxHeight}) — click to cycle`}
+                aria-label={`Cycle wind altitude, current ${WIND_ALTITUDES[windAltitude].label}`}
+              >
+                {WIND_ALTITUDES[windAltitude].shortLabel}
+              </button>
+            )}
+          </div>
 
-        {/* Live Baric Isobars & H/L Pressure Centers toggle */}
-        <button
-          type="button"
-          className={`action-btn isobars-btn ${isobarsEnabled ? 'is-on' : ''}`}
-          onClick={onToggleIsobars}
-          aria-pressed={isobarsEnabled}
-          title="Toggle live Baric Isobars & High/Low pressure centers (I)"
-        >
-          <svg
-            width="15"
-            height="15"
-            viewBox="0 0 24 24"
-            fill="none"
-            aria-hidden="true"
-          >
-            <g transform="rotate(-24 12 12)">
-              <ellipse
-                cx="12"
-                cy="12"
-                rx="9.5"
-                ry="7.6"
-                stroke="currentColor"
-                strokeWidth="1.7"
-                strokeOpacity="0.58"
-              />
-              <ellipse
-                cx="13"
-                cy="11.6"
-                rx="5.4"
-                ry="4.2"
-                stroke="currentColor"
-                strokeWidth="1.8"
-              />
-              <circle cx="13.8" cy="11.4" r="1.5" fill="currentColor" />
-            </g>
-          </svg>
-          <span className="hide-sm">Isobars</span>
-        </button>
-
-        {/* Live Multi-Agency Weather Alerts toggle */}
-        <button
-          type="button"
-          className={`action-btn alerts-btn ${alertsEnabled ? 'is-on' : ''}`}
-          onClick={onToggleAlerts}
-          title="Toggle live Weather Alerts (US NWS · Canada ECCC · MET Norway)"
-          aria-pressed={alertsEnabled}
-        >
-          <AlertTriangle size={15} aria-hidden="true" />
-          <span className="hide-sm">Alerts</span>
-          {alertsCount > 0 && <span className="count-chip">{alertsCount}</span>}
-        </button>
-
-        {/* 3D Terrain & Camera Pitch Toggle */}
-        <button
-          type="button"
-          className={`action-btn view3d-btn ${view3D ? 'is-on' : ''}`}
-          onClick={onToggle3D}
-          aria-pressed={view3D}
-          title="Toggle 3D Terrain, Camera Pitch & 3D Buildings (3)"
-        >
-          <Box size={15} aria-hidden="true" />
-          <span>3D</span>
-        </button>
-
-        {/* Pro Mode Toggle */}
-        <button
-          type="button"
-          className={`pro-toggle-btn ${proMode ? 'is-pro' : ''}`}
-          onClick={onTogglePro}
-          aria-pressed={proMode}
-          title="Toggle Pro Mode (NEXRAD Level II, FAA TDWR, Velocity, CC, GOES Satellite)"
-        >
-          {proMode ? (
-            <SlidersHorizontal size={15} aria-hidden="true" />
-          ) : (
-            <Sparkles size={15} aria-hidden="true" />
-          )}
-          <span>Pro</span>
-        </button>
-
-        {/* Shareable Link Copy Button (per modern-web-guidance/copy-button) */}
-        <span className="share-copy-wrap">
+          {/* Live Baric Isobars & H/L Pressure Centers toggle */}
           <button
             type="button"
-            className="icon-btn share-btn"
+            className={`action-btn isobars-btn action-item-isobars ${isobarsEnabled ? 'is-on' : ''}`}
+            onClick={onToggleIsobars}
+            aria-pressed={isobarsEnabled}
+            title="Toggle live Baric Isobars & High/Low pressure centers (I)"
+          >
+            <svg
+              width="15"
+              height="15"
+              viewBox="0 0 24 24"
+              fill="none"
+              aria-hidden="true"
+            >
+              <g transform="rotate(-24 12 12)">
+                <ellipse
+                  cx="12"
+                  cy="12"
+                  rx="9.5"
+                  ry="7.6"
+                  stroke="currentColor"
+                  strokeWidth="1.7"
+                  strokeOpacity="0.58"
+                />
+                <ellipse
+                  cx="13"
+                  cy="11.6"
+                  rx="5.4"
+                  ry="4.2"
+                  stroke="currentColor"
+                  strokeWidth="1.8"
+                />
+                <circle cx="13.8" cy="11.4" r="1.5" fill="currentColor" />
+              </g>
+            </svg>
+            <span className="action-label">Isobars</span>
+          </button>
+
+          {/* Live Multi-Agency Weather Alerts toggle */}
+          <button
+            type="button"
+            className={`action-btn alerts-btn action-item-alerts ${alertsEnabled ? 'is-on' : ''}`}
+            onClick={onToggleAlerts}
+            title="Toggle live Weather Alerts (US NWS · Canada ECCC · MET Norway)"
+            aria-pressed={alertsEnabled}
+          >
+            <AlertTriangle size={15} aria-hidden="true" />
+            <span className="action-label">Alerts</span>
+            {alertsCount > 0 && <span className="count-chip">{alertsCount}</span>}
+          </button>
+
+          {/* 3D Terrain & Camera Pitch Toggle */}
+          <button
+            type="button"
+            className={`action-btn view3d-btn action-item-3d ${view3D ? 'is-on' : ''}`}
+            onClick={onToggle3D}
+            aria-pressed={view3D}
+            title="Toggle 3D Terrain, Camera Pitch & 3D Buildings (3)"
+          >
+            <Box size={15} aria-hidden="true" />
+            <span>3D</span>
+          </button>
+
+          {/* Pro Mode Toggle */}
+          <button
+            type="button"
+            className={`pro-toggle-btn action-item-pro ${proMode ? 'is-pro' : ''}`}
+            onClick={onTogglePro}
+            aria-pressed={proMode}
+            title="Toggle Pro Mode (NEXRAD Level II, FAA TDWR, Velocity, CC, GOES Satellite)"
+          >
+            {proMode ? (
+              <SlidersHorizontal size={15} aria-hidden="true" />
+            ) : (
+              <Sparkles size={15} aria-hidden="true" />
+            )}
+            <span>Pro</span>
+          </button>
+
+          {/* Shareable Link Copy Button (per modern-web-guidance/copy-button) */}
+          <button
+            type="button"
+            className="icon-btn share-btn action-item-share"
             data-copied={shareState === 'copied' ? '' : undefined}
             data-failed={shareState === 'failed' ? '' : undefined}
             aria-label="Copy shareable link to this radar view"
@@ -654,26 +689,64 @@ export function TopBar(props: TopBarProps) {
             ) : (
               <Link2 size={15} aria-hidden="true" />
             )}
+            <span className="show-mobile-lbl">
+              {shareState === 'copied' ? 'Copied' : shareState === 'failed' ? 'Retry' : 'Share'}
+            </span>
           </button>
-          <span
-            className={`copy-tip ${shareState !== 'idle' ? 'is-visible' : ''} ${shareState === 'failed' ? 'is-failed' : ''}`}
-            role="status"
-          >
-            {shareMessage}
-          </span>
-        </span>
 
-        {/* Settings Popover (Native HTML Popover API per modern-web-guidance) */}
-        <button
-          type="button"
-          className="icon-btn"
-          popoverTarget="baric-settings-popover"
-          aria-label="Appearance and radar settings"
-          title="Appearance, units & data sources"
-        >
-          <Settings2 size={16} />
-        </button>
+          {/* Settings Popover (Native HTML Popover API per modern-web-guidance) */}
+          <button
+            type="button"
+            className="icon-btn settings-btn action-item-settings"
+            popoverTarget="baric-settings-popover"
+            aria-label="Appearance and radar settings"
+            title="Appearance, units & data sources"
+          >
+            <Settings2 size={16} aria-hidden="true" />
+            <span className="show-mobile-lbl">Settings</span>
+          </button>
+        </div>
       </div>
+
+      {/* Region Dropdown Menu (rendered outside scrollable rail so overflow-x never clips it) */}
+      {regionOpen && (
+        <div
+          ref={regionMenuRef}
+          className="floating-menu region-menu"
+          role="menu"
+          style={
+            regionAnchor
+              ? { top: `${regionAnchor.top}px`, left: `${regionAnchor.left}px`, right: 'auto' }
+              : undefined
+          }
+        >
+          <div className="menu-heading">Jump to Region</div>
+          {REGION_PRESETS.map((r) => (
+            <button
+              key={r.id}
+              type="button"
+              role="menuitem"
+              className={`menu-row ${r.id === activeRegionId ? 'is-active' : ''}`}
+              onClick={() => {
+                onSelectRegion(r);
+                setRegionOpen(false);
+              }}
+            >
+              <span className="row-title">{r.label}</span>
+              {r.badge && <span className="micro-badge">{r.badge}</span>}
+              {r.id === activeRegionId && <Check size={14} className="accent" />}
+            </button>
+          ))}
+        </div>
+      )}
+
+      {/* Share Live-Region Status Bubble (rendered outside toolbar per modern-web-guidance/toolbar) */}
+      <span
+        className={`copy-tip ${shareState !== 'idle' ? 'is-visible' : ''} ${shareState === 'failed' ? 'is-failed' : ''}`}
+        role="status"
+      >
+        {shareMessage}
+      </span>
 
       {/* Native top-layer Settings Popover */}
       <div
