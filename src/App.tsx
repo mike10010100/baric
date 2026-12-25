@@ -26,6 +26,7 @@ import { clearEchoTopsCache } from './providers/echoTops';
 import { clearBaricGlmCache } from './providers/lightning';
 import {
   SATELLITE_MODE_ORDER,
+  SATELLITE_PRO_MODES,
   clearBaricSatCache,
   type ActiveSatelliteMode,
 } from './providers/satellite';
@@ -696,12 +697,15 @@ export function App() {
       if (o.satellite === 'off') {
         return { ...o, satellite: lastSatModeRef.current };
       }
-      const idx = SATELLITE_MODE_ORDER.indexOf(o.satellite);
-      const next = SATELLITE_MODE_ORDER[(idx + 1) % SATELLITE_MODE_ORDER.length];
+      const order = proMode
+        ? [...SATELLITE_MODE_ORDER, ...SATELLITE_PRO_MODES]
+        : SATELLITE_MODE_ORDER;
+      const idx = order.indexOf(o.satellite);
+      const next = order[(idx + 1 + order.length) % order.length];
       lastSatModeRef.current = next;
       return { ...o, satellite: next };
     });
-  }, []);
+  }, [proMode]);
 
   // On-demand fetch for Pro overlays (SPC Day 1 & Local Storm Reports)
   useEffect(() => {
@@ -753,15 +757,15 @@ export function App() {
     return () => window.clearInterval(timer);
   }, [overlays.lightning]);
 
-  // Keep Global / GOES Satellite fresh every 10 minutes while active and tab is visible
+  // Keep Global / GOES Satellite fresh every 5 minutes (matching GOES-19/18 CONUS 5m cadence)
   useEffect(() => {
     if (overlays.satellite === 'off') return;
-    setSatelliteBucket(Math.floor(Date.now() / 600_000));
+    setSatelliteBucket(Math.floor(Date.now() / 300_000));
     const timer = window.setInterval(() => {
       if (pageVisibleRef.current) {
-        setSatelliteBucket(Math.floor(Date.now() / 600_000));
+        setSatelliteBucket(Math.floor(Date.now() / 300_000));
       }
-    }, 10 * 60 * 1000);
+    }, 5 * 60 * 1000);
     return () => window.clearInterval(timer);
   }, [overlays.satellite]);
 

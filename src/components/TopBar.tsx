@@ -841,7 +841,9 @@ export function TopBar(props: TopBarProps) {
           <div className="setting-label-row">
             <span className="setting-label">Cloud &amp; Satellite Overlay</span>
             <span className="mono-val">
-              {satelliteMode === 'off' ? 'Off' : SATELLITE_LAYERS[satelliteMode].shortLabel}
+              {satelliteMode === 'off'
+                ? 'Off'
+                : `${SATELLITE_LAYERS[satelliteMode].shortLabel} · Synced`}
             </span>
           </div>
           <div className="sat-mode-grid" role="radiogroup" aria-label="Cloud and satellite band">
@@ -868,6 +870,33 @@ export function TopBar(props: TopBarProps) {
               </button>
             ))}
           </div>
+          {proMode && (
+            <div className="sat-pro-group">
+              <span className="sat-pro-label">Pro Meteorologist RGBs</span>
+              <div className="sat-mode-grid sat-mode-grid-2" role="radiogroup" aria-label="Pro satellite RGB composites">
+                {(
+                  [
+                    ['night-fog', 'Night Fog'],
+                    ['convection', 'Convection'],
+                    ['fire', 'Fire / Smoke'],
+                    ['airmass', 'Air Mass'],
+                  ] as Array<[SatelliteMode, string]>
+                ).map(([val, lbl]) => (
+                  <button
+                    key={val}
+                    type="button"
+                    role="radio"
+                    aria-checked={satelliteMode === val}
+                    className={`seg-btn ${satelliteMode === val ? 'is-active' : ''}`}
+                    title={SATELLITE_LAYERS[val as Exclude<SatelliteMode, 'off'>].description}
+                    onClick={() => onChangeSatelliteMode(val)}
+                  >
+                    {lbl}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
           {satelliteMode !== 'off' && (
             <p className="sat-mode-desc">{SATELLITE_LAYERS[satelliteMode].description}</p>
           )}

@@ -34,11 +34,7 @@ import {
   onGlmFlashesUpdated,
   registerBaricGlmProtocol,
 } from '../providers/lightning';
-import {
-  SATELLITE_LAYERS,
-  buildBaricSatTileUrl,
-  registerBaricSatProtocol,
-} from '../providers/satellite';
+import { registerBaricSatProtocol } from '../providers/satellite';
 import {
   buildBaricTileUrl,
   onTileFieldCached,
@@ -77,6 +73,7 @@ import type {
   WindGrid,
 } from '../types/radar';
 import { GpuRadarLayer } from './GpuRadarLayer';
+import { GpuSatelliteLayer } from './GpuSatelliteLayer';
 import { StormColumns3DLayer } from './StormColumns3DLayer';
 import { StormReliefLayer } from './StormReliefLayer';
 import { WindParticleLayer } from './WindParticleLayer';
@@ -184,8 +181,6 @@ interface RadarMapProps {
 const COMP_PREFIX = 'baric-comp-frame-';
 const CA_PREFIX = 'baric-ca-frame-';
 const HIRES_ACTIVE = 'baric-comp-hires';
-const SAT_SOURCE = 'baric-satellite-src';
-const SAT_LAYER = 'baric-satellite-layer';
 const GLM_SOURCE = 'baric-glm-lightning-src';
 const GLM_LAYER = 'baric-glm-lightning-layer';
 const STORM_CONES_SOURCE = 'baric-storm-cones-src';
@@ -357,7 +352,6 @@ export function RadarMap(props: RadarMapProps) {
     stormTracksBundle,
     selectedStormCellId,
     lightningBucket,
-    satelliteBucket,
     selectedPin,
     userLocation,
     measureMode,
@@ -381,6 +375,7 @@ export function RadarMap(props: RadarMapProps) {
   const stormReliefLayerRef = useRef<StormReliefLayer | null>(null);
   const stormColumnsLayerRef = useRef<StormColumns3DLayer | null>(null);
   const gpuLayerRef = useRef<GpuRadarLayer | null>(null);
+  const gpuSatLayerRef = useRef<GpuSatelliteLayer | null>(null);
   const windLayerRef = useRef<WindParticleLayer | null>(null);
   const windGridRef = useRef<WindGrid | null>(null);
   const windAbortRef = useRef<AbortController | null>(null);
@@ -476,6 +471,7 @@ export function RadarMap(props: RadarMapProps) {
     stormReliefLayerRef.current = new StormReliefLayer();
     stormColumnsLayerRef.current = new StormColumns3DLayer();
     gpuLayerRef.current = new GpuRadarLayer();
+    gpuSatLayerRef.current = new GpuSatelliteLayer();
     windLayerRef.current = new WindParticleLayer();
     mapRef.current = map;
 
@@ -903,6 +899,17 @@ export function RadarMap(props: RadarMapProps) {
         liquidFlow: cur.liquidFlow,
       });
 
+      gpuSatLayerRef.current?.setConfig({
+        mode: cur.overlays.satellite,
+        theme: cur.theme,
+        frames: cur.frames,
+        isPlaying: compositePlaying,
+        refreshBucket: cur.satelliteBucket,
+      });
+
+      if (!compositePlaying) {
+        gpuSatLayerRef.current?.setPlayhead(cur.activeFrameIndex);
+      }
       if (!compositePlaying || !cur.liquidFlow) {
         playheadRef.current = cur.activeFrameIndex;
         gpu.setPlayhead(cur.activeFrameIndex);
@@ -1209,6 +1216,7 @@ export function RadarMap(props: RadarMapProps) {
       }
       zoomInteractingRef.current = true;
       gpuLayerRef.current?.setInteracting(true);
+      gpuSatLayerRef.current?.setInteracting(true);
       stormReliefLayerRef.current?.setInteracting(true);
       applyZoomLayerVisibility(true);
       syncGpuVisibility();
@@ -1234,6 +1242,7 @@ export function RadarMap(props: RadarMapProps) {
         zoomSettleTimer = null;
         zoomInteractingRef.current = false;
         gpuLayerRef.current?.setInteracting(false);
+        gpuSatLayerRef.current?.setInteracting(false);
         stormReliefLayerRef.current?.setInteracting(false);
         applyZoomLayerVisibility(false);
         reportReadiness();
@@ -1351,6 +1360,7 @@ export function RadarMap(props: RadarMapProps) {
           setupOverlayLayers(
             map,
             anchor,
+            gpuSatLayerRef.current!,
             gpuLayerRef.current!,
             polarLayerRef.current!,
             stormReliefLayerRef.current!,
@@ -1469,6 +1479,7 @@ export function RadarMap(props: RadarMapProps) {
       lastEmittedFrameRef.current = activeFrameIndex;
       playheadRef.current = activeFrameIndex;
       gpuLayerRef.current?.setPlayhead(activeFrameIndex);
+      gpuSatLayerRef.current?.setPlayhead(activeFrameIndex);
       stormReliefLayerRef.current?.setPlayhead(activeFrameIndex);
     }
     syncCompositeLayers(
@@ -1581,6 +1592,7 @@ export function RadarMap(props: RadarMapProps) {
       if (playheadRef.current < initRange.start || playheadRef.current >= initRange.end) {
         playheadRef.current = initRange.start;
         if (useGpu) gpu.setPlayhead(initRange.start);
+        gpuSatLayerRef.current?.setPlayhead(initRange.start);
         stormReliefLayerRef.current?.setPlayhead(initRange.start);
         if (lastEmittedFrameRef.current !== initRange.start) {
           lastEmittedFrameRef.current = initRange.start;
@@ -1638,6 +1650,7 @@ export function RadarMap(props: RadarMapProps) {
           if (useGpu) {
             gpu.setPlayhead(playheadRef.current);
           }
+          gpuSatLayerRef.current?.setPlayhead(playheadRef.current);
           stormReliefLayerRef.current?.setPlayhead(playheadRef.current);
 
           const floorIdx = Math.max(
@@ -1806,6 +1819,7 @@ export function RadarMap(props: RadarMapProps) {
     const map = mapRef.current;
     if (!map || !styleReadyRef.current) return;
     syncOverlaysAndVectors(map, anchorLayerRef.current, latestRef.current);
+    syncGpuVisibilityRef.current();
   }, [
     theme,
     proMode,
@@ -1818,7 +1832,6 @@ export function RadarMap(props: RadarMapProps) {
     stormTracksBundle,
     selectedStormCellId,
     lightningBucket,
-    satelliteBucket,
     selectedPin,
     userLocation,
     measureMode,
@@ -1947,6 +1960,7 @@ export function RadarMap(props: RadarMapProps) {
 function setupOverlayLayers(
   map: maplibregl.Map,
   anchor: string | undefined,
+  gpuSatLayer: GpuSatelliteLayer,
   gpuLayer: GpuRadarLayer,
   polarLayer: PolarRadarLayer,
   stormReliefLayer: StormReliefLayer,
@@ -1957,6 +1971,11 @@ function setupOverlayLayers(
   units: UnitsSystem,
 ): void {
   const emptyFc: GeoJSON.FeatureCollection = { type: 'FeatureCollection', features: [] };
+
+  // GPU Timeline-Synced Animated Satellite Layer (strictly beneath ALL composite, Canada & single-site radar!)
+  if (!map.getLayer(gpuSatLayer.id)) {
+    map.addLayer(gpuSatLayer, anchor);
+  }
 
   // GPU Composite Shader Layer (60 FPS Liquid Flow, dBZ core filter, storm bloom)
   if (!map.getLayer(gpuLayer.id)) {
@@ -3226,7 +3245,6 @@ function syncOverlaysAndVectors(
     stormTracksBundle,
     selectedStormCellId,
     lightningBucket,
-    satelliteBucket,
     selectedPin,
     userLocation,
     measureMode,
@@ -3271,55 +3289,8 @@ function syncOverlaysAndVectors(
     }
   }
 
-  // Global & GOES Cloud Coverage / Satellite (strictly beneath ALL composite, Canada, hi-res & single-site radar layers!)
-  const styleLayers = map.getStyle()?.layers ?? [];
-  let satBeforeLayer: string | undefined = anchor;
-  for (const l of styleLayers) {
-    if (
-      l.id.startsWith(COMP_PREFIX) ||
-      l.id.startsWith(CA_PREFIX) ||
-      l.id === HIRES_ACTIVE ||
-      l.id === 'baric-gpu-composite' ||
-      l.id === 'baric-polar-l2' ||
-      l.id === TDWR_LAYER
-    ) {
-      satBeforeLayer = l.id;
-      break;
-    }
-  }
-  if (overlays.satellite === 'off') {
-    if (map.getLayer(SAT_LAYER)) map.removeLayer(SAT_LAYER);
-    if (map.getSource(SAT_SOURCE)) map.removeSource(SAT_SOURCE);
-  } else {
-    const spec = SATELLITE_LAYERS[overlays.satellite];
-    const satUrl = buildBaricSatTileUrl(overlays.satellite, theme, satelliteBucket);
-    const existing = map.getSource(SAT_SOURCE) as unknown as { tiles?: string[] } | undefined;
-    if (existing?.tiles?.[0] !== satUrl || !map.getLayer(SAT_LAYER)) {
-      if (map.getLayer(SAT_LAYER)) map.removeLayer(SAT_LAYER);
-      if (map.getSource(SAT_SOURCE)) map.removeSource(SAT_SOURCE);
-      map.addSource(SAT_SOURCE, {
-        type: 'raster',
-        tiles: [satUrl],
-        tileSize: 512,
-        maxzoom: spec.maxzoom,
-      });
-      map.addLayer(
-        {
-          id: SAT_LAYER,
-          type: 'raster',
-          source: SAT_SOURCE,
-          paint: {
-            'raster-opacity': spec.opacity,
-            'raster-fade-duration': 180,
-            'raster-resampling': 'linear',
-          },
-        },
-        satBeforeLayer,
-      );
-    } else {
-      map.setPaintProperty(SAT_LAYER, 'raster-opacity', spec.opacity);
-    }
-  }
+  // Animated global/GOES satellite rendering is now handled by `GpuSatelliteLayer`
+  // (`baric-gpu-satellite`, synced directly to the radar timeline playhead in `syncGpuVisibility`).
 
   // NWS Active Alerts
   const alertsSrc = map.getSource(ALERTS_SOURCE) as maplibregl.GeoJSONSource | undefined;
