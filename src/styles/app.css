@@ -1226,6 +1226,12 @@ select:focus-visible {
 }
 
 .chip-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  white-space: nowrap;
+  flex-shrink: 0;
   border: 1px solid var(--border);
   background: var(--surface-sub);
   border-radius: 999px;
@@ -4828,13 +4834,49 @@ input[type="range"].baric-range:focus-visible {
   color: var(--text-muted);
 }
 
+.alert-card-divider {
+  height: 1px;
+  background: var(--border);
+  margin: 2px 0;
+}
+
+.alert-heading-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.alert-push-error {
+  margin: 0;
+  padding: 6px 9px;
+  border-radius: 8px;
+  background: rgba(244, 63, 94, 0.14);
+  border: 1px solid rgba(244, 63, 94, 0.35);
+  color: #fda4af;
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+:root[data-theme='light'] .alert-push-error {
+  color: #be123c;
+  background: rgba(244, 63, 94, 0.1);
+}
+
 .alert-test-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 8px;
   padding-top: 6px;
   border-top: 1px solid var(--border);
+}
+
+.alert-test-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
 }
 
 .alert-test-btn {
@@ -4851,13 +4893,168 @@ input[type="range"].baric-range:focus-visible {
   cursor: pointer;
 }
 
+.alert-test-btn.is-push {
+  border-color: rgba(52, 211, 153, 0.45);
+  background: rgba(52, 211, 153, 0.13);
+  color: #34d399;
+}
+
+:root[data-theme='light'] .alert-test-btn.is-push {
+  color: #047857;
+}
+
 .alert-test-btn:hover {
   background: rgba(56, 189, 248, 0.22);
+}
+
+.alert-test-btn.is-push:hover {
+  background: rgba(52, 211, 153, 0.22);
 }
 
 .alert-test-note {
   font-size: 10.5px;
   color: var(--text-muted);
+}
+
+.alert-presets-row {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.alert-preset-btn {
+  padding: 7px 8px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface-sub);
+  color: var(--text);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.alert-preset-btn:hover {
+  border-color: rgba(56, 189, 248, 0.45);
+}
+
+.alert-preset-btn.is-active {
+  border-color: rgba(56, 189, 248, 0.65);
+  background: rgba(56, 189, 248, 0.16);
+  color: var(--accent);
+}
+
+.watched-place-card.is-muted {
+  opacity: 0.72;
+}
+
+.watched-place-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.watched-muted-pill {
+  font-size: 9.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.18);
+  color: var(--text-muted);
+}
+
+.icon-mini-btn.is-muted-btn {
+  color: #f59e0b;
+}
+
+.alert-sub-rule {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 9px;
+  border-radius: 10px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+
+.quiet-hours-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.quiet-hour-field {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.quiet-hour-select {
+  color-scheme: inherit;
+  padding: 4px 7px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-sub);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.quiet-hour-dash {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.quiet-bypass-row {
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+
+.alert-sub-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.settings-health-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-top: 6px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: var(--surface-sub);
+  border: 1px solid var(--border);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.health-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.health-dot.is-ok {
+  background: #10b981;
+  box-shadow: 0 0 8px rgba(16, 185, 129, 0.55);
+}
+
+.health-dot.is-degraded {
+  background: #f59e0b;
+  box-shadow: 0 0 8px rgba(245, 158, 11, 0.55);
 }
 
 .alert-section {

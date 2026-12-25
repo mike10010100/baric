@@ -10,24 +10,37 @@ import {
   MapPin,
   Moon,
   Navigation,
+  Radio,
   RefreshCw,
   Send,
+  ShieldAlert,
   Snowflake,
+  Sparkles,
   Trash2,
   Wind,
   X,
   Zap,
 } from 'lucide-react';
 import {
+  ALERT_PRESETS,
+  detectAlertPreset,
+  formatHourLabel,
+  getBackgroundPushCapability,
   getNotificationSupportState,
   requestBrowserNotificationPermission,
+  sendRealBackgroundPushTest,
   sendTestWatchdogNotification,
+  subscribeBackgroundPush,
+  unsubscribeBackgroundPush,
   type NotificationSupportState,
+  type WatchedPlaceInput,
   type WatchedPlaceStatus,
 } from '../providers/alertWatchdog';
 import type {
   AlertWatchdogRules,
+  PrecipMinIntensity,
   UnitsSystem,
+  WarningTier,
   WatchdogLogEntry,
   WeatherAlertFeature,
 } from '../types/radar';
@@ -37,6 +50,8 @@ interface AlertCenterPanelProps {
   onClose: () => void;
   rules: AlertWatchdogRules;
   onUpdateRules: (patch: Partial<AlertWatchdogRules>) => void;
+  onToggleMutePlace: (placeId: string) => void;
+  watchedPlaces: WatchedPlaceInput[];
   statuses: WatchedPlaceStatus[];
   checking: boolean;
   onRefreshNow: () => void;
@@ -53,6 +68,8 @@ interface AlertCenterPanelProps {
   onRemoveSavedLocation: (id: string) => void;
   onOpenOfficialAlert: (alert: WeatherAlertFeature) => void;
 }
+
+const HOURS_24 = Array.from({ length: 24 }, (_, i) => i);
 
 function fmtTemp(c: number, units: UnitsSystem): string {
   return units === 'imperial'
@@ -82,9 +99,9 @@ function fmtRelativeTime(tsMs: number): string {
 
 /**
  * Dark Sky–inspired "My Alerts" Watchdog Drawer:
- * - Live hyperlocal rain/snow countdown cards + 2-hour sparkbars for Current Location & Saved Places
- * - Customizable rules (rain onset, severe warnings, lightning radius, wind gusts, freeze, quiet hours)
- * - Opt-in OS / PWA Notification controls + instant Test Notification + Alert History Log
+ * - One-tap Notification Presets (Essential · Storm Chaser · Severe Only) + fine-grained tuning
+ * - Dual delivery: instant On-Device Alerts while open + optional Closed-App Encrypted Web Push
+ * - Per-location live rain/snow countdowns, 2-hour sparkbars, and 1-tap Mute/Unmute toggles
  */
 export function AlertCenterPanel(props: AlertCenterPanelProps) {
   const {
@@ -92,6 +109,8 @@ export function AlertCenterPanel(props: AlertCenterPanelProps) {
     onClose,
     rules,
     onUpdateRules,
+    onToggleMutePlace,
+    watchedPlaces,
     statuses,
     checking,
     onRefreshNow,
@@ -113,10 +132,16 @@ export function AlertCenterPanel(props: AlertCenterPanelProps) {
     getNotificationSupportState(),
   );
   const [testSent, setTestSent] = useState<'idle' | 'sent' | 'failed'>('idle');
+  const [pushBusy, setPushBusy] = useState(false);
+  const [pushError, setPushError] = useState<string | null>(null);
+  const [pushTestState, setPushTestState] = useState<'idle' | 'sending' | 'sent' | 'failed'>('idle');
+
+  const pushCap = getBackgroundPushCapability();
 
   useEffect(() => {
     if (!open) return;
     setPermState(getNotificationSupportState());
+    setPushError(null);
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
     };
@@ -127,6 +152,7 @@ export function AlertCenterPanel(props: AlertCenterPanelProps) {
   if (!open) return null;
 
   const totalActiveAlerts = statuses.reduce((sum, s) => sum + s.activeAlerts.length, 0);
+  const activePreset = detectAlertPreset(rules);
 
   const handleEnableOsNotifications = async () => {
     if (permState === 'granted') {
@@ -140,6 +166,33 @@ export function AlertCenterPanel(props: AlertCenterPanelProps) {
     }
   };
 
+  const handleToggleBackgroundPush = async () => {
+    setPushError(null);
+    if (rules.backgroundPush) {
+      setPushBusy(true);
+      await unsubscribeBackgroundPush();
+      onUpdateRules({ backgroundPush: false });
+      setPushBusy(false);
+      return;
+    }
+
+    setPushBusy(true);
+    const nextRules: AlertWatchdogRules = {
+      ...rules,
+      enabled: true,
+      browserNotifications: true,
+      backgroundPush: true,
+    };
+    const res = await subscribeBackgroundPush(watchedPlaces, nextRules, units);
+    setPermState(getNotificationSupportState());
+    setPushBusy(false);
+    if (res.ok) {
+      onUpdateRules({ enabled: true, browserNotifications: true, backgroundPush: true });
+    } else {
+      setPushError(res.error ?? 'Could not enable background push.');
+    }
+  };
+
   const handleTestNotification = async () => {
     const primary = statuses[0];
     const ok = await sendTestWatchdogNotification(
@@ -149,6 +202,24 @@ export function AlertCenterPanel(props: AlertCenterPanelProps) {
     );
     setTestSent(ok ? 'sent' : 'failed');
     window.setTimeout(() => setTestSent('idle'), 3000);
+  };
+
+  const handleRealPushTest = async () => {
+    const primary = statuses[0] ?? watchedPlaces[0];
+    setPushError(null);
+    setPushTestState('sending');
+    const res = await sendRealBackgroundPushTest(
+      primary?.name ?? 'Baric',
+      primary?.lat ?? 40.713,
+      primary?.lon ?? -74.006,
+    );
+    if (res.ok) {
+      setPushTestState('sent');
+    } else {
+      setPushTestState('failed');
+      setPushError(res.error ?? 'Push test failed.');
+    }
+    window.setTimeout(() => setPushTestState('idle'), 3500);
   };
 
   const windOptions: Array<{ val: number | null; label: string }> = [
@@ -164,6 +235,17 @@ export function AlertCenterPanel(props: AlertCenterPanelProps) {
     { val: 40, label: units === 'imperial' ? '25 mi' : '40 km' },
   ];
 
+  const warningTierOptions: Array<{ val: WarningTier; label: string }> = [
+    { val: 'all', label: 'All Official' },
+    { val: 'warnings', label: 'Warnings+' },
+    { val: 'extreme', label: 'Extreme Only' },
+  ];
+
+  const precipIntensityOptions: Array<{ val: PrecipMinIntensity; label: string }> = [
+    { val: 'any', label: 'Any Rain / Snow' },
+    { val: 'heavy', label: 'Heavy Only' },
+  ];
+
   return (
     <div
       className="alert-center-backdrop"
@@ -174,7 +256,7 @@ export function AlertCenterPanel(props: AlertCenterPanelProps) {
       <aside
         className="alert-center-panel glass-surface"
         role="dialog"
-        aria-label="Personal Dark Sky weather alerts and watchdog rules"
+        aria-label="Personal Dark Sky weather alerts and notification rules"
       >
         <div className="alert-center-header">
           <div className="alert-center-title-group">
@@ -216,23 +298,23 @@ export function AlertCenterPanel(props: AlertCenterPanelProps) {
         </div>
 
         <div className="alert-center-body">
-          {/* OS / PWA Notification Delivery Card */}
-          <section className="alert-card alert-notify-card" aria-label="Browser notification settings">
+          {/* Notification Delivery Card (On-Device + Closed-App Encrypted Push) */}
+          <section className="alert-card alert-notify-card" aria-label="Notification delivery settings">
             <div className="alert-card-row">
               <div className="alert-card-info">
                 <span className="alert-card-heading">
                   {permState === 'granted' && rules.browserNotifications
-                    ? 'System Alerts Enabled'
+                    ? 'On-Device Alerts Active'
                     : permState === 'denied'
                       ? 'Notifications Blocked in Browser'
-                      : 'Desktop & Mobile Alerts'}
+                      : 'On-Device Alerts (While Open)'}
                 </span>
                 <span className="alert-card-meta">
                   {permState === 'unsupported'
-                    ? 'In-app live banner active (browser lacks Web Notifications).'
+                    ? 'Live in-app Dark Sky banner active (browser lacks Web Notifications).'
                     : permState === 'denied'
-                      ? 'Re-enable notifications in site settings to receive OS alerts.'
-                      : 'Runs 100% on-device while open (+ Android PWA periodic sync).'}
+                      ? 'Re-enable notifications in browser site settings to unlock OS alerts.'
+                      : 'Instant rain onset, lightning & warning popups while Baric is open.'}
                 </span>
               </div>
               {permState !== 'unsupported' && permState !== 'denied' && (
@@ -261,28 +343,118 @@ export function AlertCenterPanel(props: AlertCenterPanelProps) {
               )}
             </div>
 
-            {permState === 'granted' && rules.browserNotifications && (
-              <div className="alert-test-row">
-                <button
-                  type="button"
-                  className="alert-test-btn"
-                  onClick={handleTestNotification}
-                >
-                  {testSent === 'sent' ? (
-                    <>
-                      <CheckCircle2 size={13} aria-hidden="true" /> Test Alert Sent
-                    </>
-                  ) : (
-                    <>
-                      <Send size={13} aria-hidden="true" /> Send Test Alert
-                    </>
-                  )}
-                </button>
-                <span className="alert-test-note">
-                  Zero account · Zero tracking
+            <div className="alert-card-divider" />
+
+            {/* Closed-App Encrypted Web Push via baric-api Cloudflare Worker */}
+            <div className="alert-card-row">
+              <div className="alert-card-info">
+                <span className="alert-card-heading alert-heading-inline">
+                  <Radio size={13} className="accent" aria-hidden="true" />
+                  Background Push (Closed App)
+                </span>
+                <span className="alert-card-meta">
+                  {pushCap.isIosNeedsHomescreen
+                    ? 'On iPhone/iPad, tap Share → Add to Home Screen first to unlock closed-app push.'
+                    : !pushCap.supported
+                      ? 'Push API unavailable in this browser.'
+                      : rules.backgroundPush && permState === 'granted'
+                        ? 'Encrypted Web Push active · checks every 5 min when app is closed.'
+                        : 'Get NWS warnings & rain onset alerts even when Baric is closed. Zero account.'}
                 </span>
               </div>
+              {pushCap.supported && permState !== 'denied' && (
+                <button
+                  type="button"
+                  className={`chip-toggle ${
+                    rules.backgroundPush && permState === 'granted' ? 'is-on' : ''
+                  }`}
+                  onClick={handleToggleBackgroundPush}
+                  disabled={pushBusy}
+                  aria-pressed={rules.backgroundPush && permState === 'granted'}
+                >
+                  {pushBusy ? 'Saving…' : rules.backgroundPush && permState === 'granted' ? 'On' : 'Enable'}
+                </button>
+              )}
+            </div>
+
+            {pushError && (
+              <p className="alert-push-error" role="alert">
+                {pushError}
+              </p>
             )}
+
+            {permState === 'granted' && (rules.browserNotifications || rules.backgroundPush) && (
+              <div className="alert-test-row">
+                <div className="alert-test-btns">
+                  {rules.browserNotifications && (
+                    <button
+                      type="button"
+                      className="alert-test-btn"
+                      onClick={handleTestNotification}
+                    >
+                      {testSent === 'sent' ? (
+                        <>
+                          <CheckCircle2 size={13} aria-hidden="true" /> Local Sent
+                        </>
+                      ) : (
+                        <>
+                          <Send size={13} aria-hidden="true" /> Local Test
+                        </>
+                      )}
+                    </button>
+                  )}
+                  {rules.backgroundPush && (
+                    <button
+                      type="button"
+                      className="alert-test-btn is-push"
+                      onClick={handleRealPushTest}
+                      disabled={pushTestState === 'sending'}
+                    >
+                      {pushTestState === 'sent' ? (
+                        <>
+                          <CheckCircle2 size={13} aria-hidden="true" /> Push Verified
+                        </>
+                      ) : pushTestState === 'sending' ? (
+                        <>Sending…</>
+                      ) : (
+                        <>
+                          <Radio size={13} aria-hidden="true" /> Test Push
+                        </>
+                      )}
+                    </button>
+                  )}
+                </div>
+                <span className="alert-test-note">Zero account · Anonymous</span>
+              </div>
+            )}
+          </section>
+
+          {/* One-Tap Quick Presets */}
+          <section className="alert-section" aria-label="Quick notification profiles">
+            <div className="alert-section-head">
+              <span className="alert-section-title">
+                <Sparkles size={11} aria-hidden="true" style={{ marginRight: 4, verticalAlign: -1 }} />
+                Quick Profile
+              </span>
+              {activePreset === 'custom' && (
+                <span className="micro-badge">Custom</span>
+              )}
+            </div>
+            <div className="alert-presets-row" role="radiogroup" aria-label="Notification preset">
+              {ALERT_PRESETS.map((preset) => (
+                <button
+                  key={preset.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={activePreset === preset.id}
+                  className={`alert-preset-btn ${activePreset === preset.id ? 'is-active' : ''}`}
+                  title={preset.description}
+                  onClick={() => onUpdateRules(preset.patch)}
+                >
+                  {preset.label}
+                </button>
+              ))}
+            </div>
           </section>
 
           {/* Watched Locations Live Dark Sky Status */}
@@ -318,8 +490,8 @@ export function AlertCenterPanel(props: AlertCenterPanelProps) {
               <div className="alert-empty-box">
                 <p>
                   No places watched yet. Click <strong>Use My Location</strong> or tap any city on
-                  the map and hit <strong>Save</strong> to track minute-by-minute rain, lightning &amp;
-                  severe warnings here.
+                  the map and hit <strong>Watch</strong> to track minute-by-minute rain, lightning
+                  &amp; severe warnings here.
                 </p>
               </div>
             ) : (
@@ -327,12 +499,13 @@ export function AlertCenterPanel(props: AlertCenterPanelProps) {
                 {statuses.map((st) => {
                   const eta = st.precipEta;
                   const bars = eta?.bars ?? [];
+                  const isMuted = rules.mutedPlaceIds.includes(st.id);
                   return (
                     <div
                       key={st.id}
                       className={`watched-place-card ${
-                        st.activeAlerts.length > 0 ? 'has-alerts' : ''
-                      }`}
+                        !isMuted && st.activeAlerts.length > 0 ? 'has-alerts' : ''
+                      } ${isMuted ? 'is-muted' : ''}`}
                     >
                       <div className="watched-place-top">
                         <button
@@ -350,18 +523,35 @@ export function AlertCenterPanel(props: AlertCenterPanelProps) {
                           {st.tempC !== null && (
                             <span className="watched-place-temp">{fmtTemp(st.tempC, units)}</span>
                           )}
+                          {isMuted && <span className="watched-muted-pill">Muted</span>}
                         </button>
-                        {!st.isCurrentLocation && (
+                        <div className="watched-place-actions">
                           <button
                             type="button"
-                            className="icon-mini-btn"
-                            onClick={() => onRemoveSavedLocation(st.id)}
-                            aria-label={`Stop watching ${st.name}`}
-                            title={`Stop watching ${st.name}`}
+                            className={`icon-mini-btn ${isMuted ? 'is-muted-btn' : ''}`}
+                            onClick={() => onToggleMutePlace(st.id)}
+                            aria-pressed={isMuted}
+                            aria-label={isMuted ? `Unmute alerts for ${st.name}` : `Mute alerts for ${st.name}`}
+                            title={isMuted ? `Unmute alerts for ${st.name}` : `Mute alerts for ${st.name}`}
                           >
-                            <Trash2 size={13} aria-hidden="true" />
+                            {isMuted ? (
+                              <BellOff size={13} aria-hidden="true" />
+                            ) : (
+                              <Bell size={13} aria-hidden="true" />
+                            )}
                           </button>
-                        )}
+                          {!st.isCurrentLocation && (
+                            <button
+                              type="button"
+                              className="icon-mini-btn"
+                              onClick={() => onRemoveSavedLocation(st.id)}
+                              aria-label={`Stop watching ${st.name}`}
+                              title={`Stop watching ${st.name}`}
+                            >
+                              <Trash2 size={13} aria-hidden="true" />
+                            </button>
+                          )}
+                        </div>
                       </div>
 
                       {/* Official active warning pills for this location */}
@@ -437,7 +627,7 @@ export function AlertCenterPanel(props: AlertCenterPanelProps) {
           {/* Customizable Watchdog Rules */}
           <section className="alert-section" aria-label="Alert trigger rules">
             <div className="alert-section-head">
-              <span className="alert-section-title">Alert Triggers</span>
+              <span className="alert-section-title">Fine-Tune Triggers</span>
               <button
                 type="button"
                 className={`chip-toggle ${rules.enabled ? 'is-on' : ''}`}
@@ -449,36 +639,77 @@ export function AlertCenterPanel(props: AlertCenterPanelProps) {
             </div>
 
             <div className={`alert-rules-box ${!rules.enabled ? 'is-paused' : ''}`}>
-              <div className="alert-rule-row">
-                <span className="alert-rule-label">
-                  <CloudRain size={14} aria-hidden="true" />
-                  Rain &amp; Snow Onset (Dark Sky)
-                </span>
-                <button
-                  type="button"
-                  className={`chip-toggle ${rules.rainOnset ? 'is-on' : ''}`}
-                  onClick={() => onUpdateRules({ rainOnset: !rules.rainOnset })}
-                  aria-pressed={rules.rainOnset}
-                >
-                  {rules.rainOnset ? 'On' : 'Off'}
-                </button>
+              {/* Rain & Snow Onset + Intensity */}
+              <div className="alert-rule-stack">
+                <div className="alert-rule-row">
+                  <span className="alert-rule-label">
+                    <CloudRain size={14} aria-hidden="true" />
+                    Rain &amp; Snow Onset (Dark Sky)
+                  </span>
+                  <button
+                    type="button"
+                    className={`chip-toggle ${rules.rainOnset ? 'is-on' : ''}`}
+                    onClick={() => onUpdateRules({ rainOnset: !rules.rainOnset })}
+                    aria-pressed={rules.rainOnset}
+                  >
+                    {rules.rainOnset ? 'On' : 'Off'}
+                  </button>
+                </div>
+                {rules.rainOnset && (
+                  <div className="segmented-2" role="radiogroup" aria-label="Minimum precipitation intensity">
+                    {precipIntensityOptions.map((opt) => (
+                      <button
+                        key={opt.val}
+                        type="button"
+                        role="radio"
+                        aria-checked={rules.precipMinIntensity === opt.val}
+                        className={`seg-btn ${
+                          rules.precipMinIntensity === opt.val ? 'is-active' : ''
+                        }`}
+                        onClick={() => onUpdateRules({ precipMinIntensity: opt.val })}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
 
-              <div className="alert-rule-row">
-                <span className="alert-rule-label">
-                  <AlertTriangle size={14} aria-hidden="true" />
-                  Official Severe Warnings
-                </span>
-                <button
-                  type="button"
-                  className={`chip-toggle ${rules.severeWarnings ? 'is-on' : ''}`}
-                  onClick={() => onUpdateRules({ severeWarnings: !rules.severeWarnings })}
-                  aria-pressed={rules.severeWarnings}
-                >
-                  {rules.severeWarnings ? 'On' : 'Off'}
-                </button>
+              {/* Official Severe Warnings + Tier Filter */}
+              <div className="alert-rule-stack">
+                <div className="alert-rule-row">
+                  <span className="alert-rule-label">
+                    <AlertTriangle size={14} aria-hidden="true" />
+                    Official Weather Alerts
+                  </span>
+                  <button
+                    type="button"
+                    className={`chip-toggle ${rules.severeWarnings ? 'is-on' : ''}`}
+                    onClick={() => onUpdateRules({ severeWarnings: !rules.severeWarnings })}
+                    aria-pressed={rules.severeWarnings}
+                  >
+                    {rules.severeWarnings ? 'On' : 'Off'}
+                  </button>
+                </div>
+                {rules.severeWarnings && (
+                  <div className="segmented-3" role="radiogroup" aria-label="Official alert severity filter">
+                    {warningTierOptions.map((opt) => (
+                      <button
+                        key={opt.val}
+                        type="button"
+                        role="radio"
+                        aria-checked={rules.warningTier === opt.val}
+                        className={`seg-btn ${rules.warningTier === opt.val ? 'is-active' : ''}`}
+                        onClick={() => onUpdateRules({ warningTier: opt.val })}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
 
+              {/* Live GOES GLM Lightning Proximity */}
               <div className="alert-rule-stack">
                 <div className="alert-rule-row">
                   <span className="alert-rule-label">
@@ -516,6 +747,7 @@ export function AlertCenterPanel(props: AlertCenterPanelProps) {
                 )}
               </div>
 
+              {/* High Wind Gust Threshold */}
               <div className="alert-rule-stack">
                 <span className="alert-rule-label">
                   <Wind size={14} aria-hidden="true" />
@@ -539,6 +771,7 @@ export function AlertCenterPanel(props: AlertCenterPanelProps) {
                 </div>
               </div>
 
+              {/* Freeze / Black Ice */}
               <div className="alert-rule-row">
                 <span className="alert-rule-label">
                   <Snowflake size={14} aria-hidden="true" />
@@ -554,21 +787,86 @@ export function AlertCenterPanel(props: AlertCenterPanelProps) {
                 </button>
               </div>
 
-              <div className="alert-rule-row">
-                <span className="alert-rule-label">
-                  <Moon size={14} aria-hidden="true" />
-                  Quiet Hours (10p–7a · Tornadoes bypass)
-                </span>
-                <button
-                  type="button"
-                  className={`chip-toggle ${rules.quietHoursEnabled ? 'is-on' : ''}`}
-                  onClick={() =>
-                    onUpdateRules({ quietHoursEnabled: !rules.quietHoursEnabled })
-                  }
-                  aria-pressed={rules.quietHoursEnabled}
-                >
-                  {rules.quietHoursEnabled ? 'On' : 'Off'}
-                </button>
+              {/* Custom Quiet Hours Schedule + Extreme Bypass */}
+              <div className="alert-rule-stack">
+                <div className="alert-rule-row">
+                  <span className="alert-rule-label">
+                    <Moon size={14} aria-hidden="true" />
+                    Quiet Hours
+                  </span>
+                  <button
+                    type="button"
+                    className={`chip-toggle ${rules.quietHoursEnabled ? 'is-on' : ''}`}
+                    onClick={() =>
+                      onUpdateRules({ quietHoursEnabled: !rules.quietHoursEnabled })
+                    }
+                    aria-pressed={rules.quietHoursEnabled}
+                  >
+                    {rules.quietHoursEnabled
+                      ? `${formatHourLabel(rules.quietStartHour)}–${formatHourLabel(rules.quietEndHour)}`
+                      : 'Off'}
+                  </button>
+                </div>
+
+                {rules.quietHoursEnabled && (
+                  <div className="alert-sub-rule">
+                    <div className="quiet-hours-controls">
+                      <label className="quiet-hour-field">
+                        <span>From</span>
+                        <select
+                          className="quiet-hour-select"
+                          value={rules.quietStartHour}
+                          onChange={(e) =>
+                            onUpdateRules({ quietStartHour: Number(e.target.value) })
+                          }
+                          aria-label="Quiet hours start time"
+                        >
+                          {HOURS_24.map((h) => (
+                            <option key={h} value={h}>
+                              {formatHourLabel(h)}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <span className="quiet-hour-dash" aria-hidden="true">
+                        to
+                      </span>
+                      <label className="quiet-hour-field">
+                        <span>Until</span>
+                        <select
+                          className="quiet-hour-select"
+                          value={rules.quietEndHour}
+                          onChange={(e) =>
+                            onUpdateRules({ quietEndHour: Number(e.target.value) })
+                          }
+                          aria-label="Quiet hours end time"
+                        >
+                          {HOURS_24.map((h) => (
+                            <option key={h} value={h}>
+                              {formatHourLabel(h)}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    </div>
+                    <div className="alert-rule-row quiet-bypass-row">
+                      <span className="alert-sub-label">
+                        <ShieldAlert size={12} aria-hidden="true" />
+                        Tornadoes &amp; Extreme bypass quiet hours
+                      </span>
+                      <button
+                        type="button"
+                        className={`chip-toggle ${rules.quietBypassExtreme ? 'is-on' : ''}`}
+                        onClick={() =>
+                          onUpdateRules({ quietBypassExtreme: !rules.quietBypassExtreme })
+                        }
+                        aria-pressed={rules.quietBypassExtreme}
+                      >
+                        {rules.quietBypassExtreme ? 'Bypass' : 'Silence All'}
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
             </div>
           </section>

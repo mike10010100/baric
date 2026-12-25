@@ -34,9 +34,15 @@ import {
   persistWatchdogLog,
   persistWatchdogRules,
   pickHeadlineAlert,
+  syncBackgroundPushIfActive,
   syncWatchdogToServiceWorker,
   type WatchedPlaceStatus,
 } from './providers/alertWatchdog';
+import {
+  initErrorTelemetry,
+  isTelemetryEnabled,
+  setTelemetryEnabled,
+} from './providers/telemetry';
 import { clearEchoTopsCache } from './providers/echoTops';
 import { clearBaricGlmCache } from './providers/lightning';
 import {
@@ -443,6 +449,7 @@ export function App() {
   const [alertLog, setAlertLog] = useState<WatchdogLogEntry[]>(loadWatchdogLog);
   const [dismissedBannerKey, setDismissedBannerKey] = useState<string | null>(null);
   const [watchdogRefreshNonce, setWatchdogRefreshNonce] = useState(0);
+  const [telemetryEnabled, setTelemetryEnabledState] = useState<boolean>(isTelemetryEnabled);
   const [telemetry, setTelemetry] = useState<CursorTelemetry | null>(null);
   const [isStandalonePwa, setIsStandalonePwa] = useState<boolean>(isRunningStandalone);
   const [installPromptEvent, setInstallPromptEvent] =
@@ -1668,6 +1675,29 @@ export function App() {
     });
   }, []);
 
+  const handleToggleMutePlace = useCallback((placeId: string) => {
+    setAlertRules((prev) => {
+      const has = prev.mutedPlaceIds.includes(placeId);
+      const nextMuted = has
+        ? prev.mutedPlaceIds.filter((id) => id !== placeId)
+        : [...prev.mutedPlaceIds, placeId];
+      const next = { ...prev, mutedPlaceIds: nextMuted };
+      persistWatchdogRules(next);
+      return next;
+    });
+  }, []);
+
+  const handleToggleTelemetry = useCallback(() => {
+    setTelemetryEnabledState((prev) => {
+      const next = !prev;
+      setTelemetryEnabled(next);
+      return next;
+    });
+  }, []);
+
+  // Initialize privacy-first anonymous error & outage reporting to Cloudflare Workers Observability
+  useEffect(() => initErrorTelemetry(), []);
+
   const handleClearAlertLog = useCallback(() => {
     setAlertLog([]);
     persistWatchdogLog([]);
@@ -1682,6 +1712,15 @@ export function App() {
   useEffect(() => {
     void syncWatchdogToServiceWorker(watchedPlaces, alertRules);
   }, [watchedPlaces, alertRules]);
+
+  // Debounced sync of watched places, notification rules, and units to baric-api when Background Push is enabled
+  useEffect(() => {
+    if (!alertRules.backgroundPush) return;
+    const timer = window.setTimeout(() => {
+      void syncBackgroundPushIfActive(watchedPlaces, alertRules, units);
+    }, 800);
+    return () => window.clearTimeout(timer);
+  }, [watchedPlaces, alertRules, units]);
 
   // Listen for Service Worker notification clicks so tapping an OS alert flies straight to that spot
   useEffect(() => {
@@ -2088,6 +2127,8 @@ export function App() {
         canInstallPwa={!isStandalonePwa && installPromptEvent !== null}
         isStandalonePwa={isStandalonePwa}
         onInstallPwa={handleInstallPwa}
+        telemetryEnabled={telemetryEnabled}
+        onToggleTelemetry={handleToggleTelemetry}
       />
 
       <MeasureBar
@@ -2370,6 +2411,8 @@ export function App() {
         onClose={() => setAlertCenterOpen(false)}
         rules={alertRules}
         onUpdateRules={handleUpdateAlertRules}
+        onToggleMutePlace={handleToggleMutePlace}
+        watchedPlaces={watchedPlaces}
         statuses={watchedStatuses}
         checking={watchdogChecking}
         onRefreshNow={() => setWatchdogRefreshNonce((n) => n + 1)}

@@ -29,6 +29,7 @@ import { REGION_PRESETS } from '../data/regions';
 import { BASEMAP_ORDER, BASEMAP_SPECS } from '../map/basemap';
 import { RADAR_PROVIDERS } from '../providers/registry';
 import { SATELLITE_LAYERS } from '../providers/satellite';
+import { fetchBaricSystemHealth, type BaricSystemHealth } from '../providers/telemetry';
 import { searchLocations } from '../providers/weather';
 import { WIND_ALTITUDES } from '../providers/wind';
 import type {
@@ -116,6 +117,8 @@ interface TopBarProps {
   canInstallPwa: boolean;
   isStandalonePwa: boolean;
   onInstallPwa: () => void;
+  telemetryEnabled: boolean;
+  onToggleTelemetry: () => void;
 }
 
 export function TopBar(props: TopBarProps) {
@@ -190,7 +193,11 @@ export function TopBar(props: TopBarProps) {
     canInstallPwa,
     isStandalonePwa,
     onInstallPwa,
+    telemetryEnabled,
+    onToggleTelemetry,
   } = props;
+
+  const [systemHealth, setSystemHealth] = useState<BaricSystemHealth | null>(null);
 
   const [query, setQuery] = useState('');
   const [results, setResults] = useState<SearchResult[]>([]);
@@ -761,6 +768,11 @@ export function TopBar(props: TopBarProps) {
             popoverTarget="baric-settings-popover"
             aria-label="Appearance and radar settings"
             title="Appearance, units & data sources"
+            onClick={() => {
+              void fetchBaricSystemHealth().then((h) => {
+                if (h) setSystemHealth(h);
+              });
+            }}
           >
             <Settings2 size={16} aria-hidden="true" />
             <span className="show-mobile-lbl">Settings</span>
@@ -1169,6 +1181,41 @@ export function TopBar(props: TopBarProps) {
             )}
           </div>
         )}
+
+        <div className="setting-group">
+          <div className="setting-label-row">
+            <span className="setting-label">Anonymous Error Reporting</span>
+            <button
+              type="button"
+              className={`chip-toggle ${telemetryEnabled ? 'is-on' : ''}`}
+              onClick={onToggleTelemetry}
+              aria-pressed={telemetryEnabled}
+              title="Send anonymized crash & upstream outage counts to Baric Ops (zero location or personal data)"
+            >
+              {telemetryEnabled ? 'On' : 'Off'}
+            </button>
+          </div>
+          <p className="sat-mode-desc">
+            Logs anonymized crash &amp; feed outage counts to auto-detect upstream breaks — zero
+            location or personal data.
+          </p>
+          {systemHealth && systemHealth.upstreams.length > 0 && (
+            <div className="settings-health-row">
+              <span
+                className={`health-dot ${systemHealth.ok ? 'is-ok' : 'is-degraded'}`}
+                aria-hidden="true"
+              />
+              <span className="settings-health-text">
+                {systemHealth.ok
+                  ? `${systemHealth.upstreams.length}/${systemHealth.upstreams.length} Live Feeds Healthy`
+                  : `${systemHealth.upstreams.filter((u) => u.ok === 1).length}/${systemHealth.upstreams.length} Feeds Healthy (${systemHealth.upstreams
+                      .filter((u) => u.ok !== 1)
+                      .map((u) => u.provider)
+                      .join(', ')})`}
+              </span>
+            </div>
+          )}
+        </div>
 
         <details className="sources-details">
           <summary>Live Public Radar Feeds ({RADAR_PROVIDERS.length})</summary>
