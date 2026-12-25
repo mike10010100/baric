@@ -170,15 +170,6 @@ function intersects(a: GeoBounds, b: GeoBounds): boolean {
   return a.west < b.east && a.east > b.west && a.south < b.north && a.north > b.south;
 }
 
-function isContainedIn(inner: GeoBounds, outer: GeoBounds): boolean {
-  return (
-    inner.west >= outer.west &&
-    inner.east <= outer.east &&
-    inner.south >= outer.south &&
-    inner.north <= outer.north
-  );
-}
-
 interface JmaTimeEntry {
   basetime: string;
   validtime: string;
@@ -311,23 +302,6 @@ const BOUNDS = {
   jma: { west: 118.0, south: 20.0, east: 150.0, north: 48.0 },
   globalCmorph: { west: -180.0, south: -60.0, east: 180.0, north: 60.0 },
 };
-
-/**
- * Returns true when a Web Mercator tile lies 100% inside a high-resolution ground radar domain,
- * so zoomed-in North America / Europe / Japan views make zero unnecessary CMORPH2 fallback requests.
- */
-function isFullyCoveredByGroundRadar(geo: GeoBounds): boolean {
-  return (
-    isContainedIn(geo, BOUNDS.usConus) ||
-    isContainedIn(geo, BOUNDS.naGround) ||
-    isContainedIn(geo, BOUNDS.alaska) ||
-    isContainedIn(geo, BOUNDS.canadaOnly) ||
-    isContainedIn(geo, BOUNDS.dwd) ||
-    isContainedIn(geo, BOUNDS.knmi) ||
-    isContainedIn(geo, BOUNDS.fmi) ||
-    isContainedIn(geo, BOUNDS.jma)
-  );
-}
 
 /**
  * Resolves which public agency upstream tile(s) cover a given Web Mercator tile (z, x, y).
@@ -534,13 +508,15 @@ export function resolveUpstreamTasks(
       }
 
       // Global Satellite-Merged Precipitation Fallback (NOAA CMORPH2 via UW-Madison SSEC RealEarth)
-      // Only fetches when tile extends outside high-res ground radar domains so oceans, South America,
-      // Africa, South/East Asia, UK/France/Spain, and Australia are never blank!
+      // Only fetches on tiles with NO high-resolution ground radar coverage (South America, Africa,
+      // Australia, South/East Asia, Western/Southern Europe) — excluding Canada's companion ECCC
+      // radar domain too — and stays consistent across every observed timeline frame so the LIVE
+      // frame never pops in 1-hour satellite accumulation over North America, Europe, or Japan!
       if (
         z <= 7 &&
         intersects(geo, BOUNDS.globalCmorph) &&
-        !isFullyCoveredByGroundRadar(geo) &&
-        (!timeIso || tasks.length === 0)
+        tasks.length === 0 &&
+        !intersects(geo, BOUNDS.canadaOnly)
       ) {
         tasks.push({
           id: 'cmorph2-global',
@@ -710,7 +686,7 @@ export function resolveUpstreamTasks(
         decoder: 'europe',
       });
     }
-    if (z <= 7 && intersects(geo, BOUNDS.globalCmorph) && !isFullyCoveredByGroundRadar(geo)) {
+    if (z <= 7 && intersects(geo, BOUNDS.globalCmorph) && tasks.length === 0) {
       tasks.push({
         id: 'cmorph2-global',
         agency: 'NOAA CMORPH2',
