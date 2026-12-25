@@ -2,6 +2,10 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Crosshair, Layers, Scissors, Sparkles, X } from 'lucide-react';
 import { buildLut, getMomentColorSpec } from '../data/palettes';
 import { computeCrossSection } from '../nexrad/crossSection';
+import {
+  fetchTerrainProfileAlongCoords,
+  type TerrainProfileResult,
+} from '../nexrad/terrainProfile';
 import type {
   CrossSectionBaseline,
   Level2Volume,
@@ -59,6 +63,7 @@ export function CrossSectionPanel(props: CrossSectionPanelProps) {
   } = props;
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [terrainProfile, setTerrainProfile] = useState<TerrainProfileResult | null>(null);
   const [hoverInfo, setHoverInfo] = useState<{
     col: number;
     row: number;
@@ -71,6 +76,28 @@ export function CrossSectionPanel(props: CrossSectionPanelProps) {
     if (!active || !station || !volume || !baseline) return null;
     return computeCrossSection(station, volume, moment, baseline, stormMotion);
   }, [active, station, volume, moment, baseline, stormMotion]);
+
+  // Sample real Mapterhorn Terrarium DEM terrain elevation along the A -> B baseline
+  const baselineKey = baseline
+    ? `${baseline.start.lat.toFixed(4)},${baseline.start.lon.toFixed(4)}->${baseline.end.lat.toFixed(4)},${baseline.end.lon.toFixed(4)}`
+    : '';
+  useEffect(() => {
+    if (!sliceData || !baselineKey) {
+      setTerrainProfile(null);
+      return;
+    }
+    const ctrl = new AbortController();
+    fetchTerrainProfileAlongCoords(sliceData.coords, sliceData.lowestBeamKm, ctrl.signal)
+      .then((res) => {
+        if (!ctrl.signal.aborted) setTerrainProfile(res);
+      })
+      .catch(() => {
+        if (!ctrl.signal.aborted) setTerrainProfile(null);
+      });
+    return () => ctrl.abort();
+    // Only re-fetch DEM tiles when the A -> B baseline geometry changes (not on moment switches)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [baselineKey]);
 
   const spec = getMomentColorSpec(moment, palette);
 
@@ -167,6 +194,43 @@ export function CrossSectionPanel(props: CrossSectionPanelProps) {
     ctx.setLineDash([3, 3]);
     ctx.stroke();
     ctx.restore();
+
+    // Real Mapterhorn DEM mountain/terrain ridge profile underneath the radar beams
+    if (terrainProfile && terrainProfile.elevationsKm.length === cols) {
+      const elev = terrainProfile.elevationsKm;
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(PAD_L, PAD_T + plotH);
+      for (let x = 0; x < cols; x++) {
+        const pxX = PAD_L + (x / (cols - 1)) * plotW;
+        const tFrac = Math.max(0, Math.min(1, elev[x] / maxAltitudeKm));
+        const pxY = PAD_T + plotH * (1 - tFrac);
+        ctx.lineTo(pxX, pxY);
+      }
+      ctx.lineTo(PAD_L + plotW, PAD_T + plotH);
+      ctx.closePath();
+
+      const terrGrad = ctx.createLinearGradient(0, PAD_T + plotH * 0.72, 0, PAD_T + plotH);
+      terrGrad.addColorStop(0, 'rgba(120, 82, 48, 0.88)');
+      terrGrad.addColorStop(0.55, 'rgba(51, 43, 42, 0.94)');
+      terrGrad.addColorStop(1, 'rgba(15, 23, 38, 0.98)');
+      ctx.fillStyle = terrGrad;
+      ctx.fill();
+
+      // Crisp warm ridge crest highlight so Appalachian/Rocky peaks stand out against dark sky
+      ctx.beginPath();
+      for (let x = 0; x < cols; x++) {
+        const pxX = PAD_L + (x / (cols - 1)) * plotW;
+        const tFrac = Math.max(0, Math.min(1, elev[x] / maxAltitudeKm));
+        const pxY = PAD_T + plotH * (1 - tFrac);
+        if (x === 0) ctx.moveTo(pxX, pxY);
+        else ctx.lineTo(pxX, pxY);
+      }
+      ctx.strokeStyle = 'rgba(245, 158, 11, 0.82)';
+      ctx.lineWidth = 1.4;
+      ctx.stroke();
+      ctx.restore();
+    }
 
     // Subtle elevation beam center guides + right-edge tilt angle labels
     ctx.save();
@@ -284,7 +348,7 @@ export function CrossSectionPanel(props: CrossSectionPanelProps) {
     }
 
     ctx.restore();
-  }, [sliceData, spec, units, hoverInfo]);
+  }, [sliceData, terrainProfile, spec, units, hoverInfo]);
 
   if (!active || !station) return null;
 
@@ -346,6 +410,18 @@ export function CrossSectionPanel(props: CrossSectionPanelProps) {
       ? units === 'imperial'
         ? `${(sliceData.peakAltKm * KM_TO_KFT).toFixed(1)} kft`
         : `${sliceData.peakAltKm.toFixed(1)} km`
+      : null;
+
+  const maxTerrainStr =
+    terrainProfile && terrainProfile.maxTerrainKm >= 0.05
+      ? units === 'imperial'
+        ? `${(terrainProfile.maxTerrainKm * KM_TO_KFT).toFixed(1)} kft`
+        : `${terrainProfile.maxTerrainKm.toFixed(1)} km`
+      : null;
+
+  const hoverGroundKm =
+    hoverInfo && terrainProfile && hoverInfo.col < terrainProfile.elevationsKm.length
+      ? terrainProfile.elevationsKm[hoverInfo.col]
       : null;
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -451,6 +527,14 @@ export function CrossSectionPanel(props: CrossSectionPanelProps) {
                 ? `${(hoverInfo.altKm * KM_TO_KFT).toFixed(1)} kft`
                 : `${hoverInfo.altKm.toFixed(1)} km`}
             </span>
+            {hoverGroundKm !== null && (
+              <span>
+                Elev{' '}
+                {units === 'imperial'
+                  ? `${(hoverGroundKm * KM_TO_KFT).toFixed(1)} kft`
+                  : `${hoverGroundKm.toFixed(1)} km`}
+              </span>
+            )}
             <span>
               Dist{' '}
               {units === 'imperial'
@@ -470,6 +554,11 @@ export function CrossSectionPanel(props: CrossSectionPanelProps) {
               <span>
                 Peak <strong className="rhi-stat-val">{formatVal(sliceData.peakValue)}</strong>
                 {peakAltStr ? ` @ ${peakAltStr}` : ''}
+              </span>
+            )}
+            {maxTerrainStr && (
+              <span>
+                Ridge <strong className="rhi-stat-terrain">{maxTerrainStr}</strong>
               </span>
             )}
             <span>

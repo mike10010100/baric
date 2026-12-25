@@ -290,13 +290,14 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
 
       let volume: Level2Volume;
       try {
-        // Keep full elevation stack on desktop initial scan (ready for M9 vertical cross-sections);
-        // keep selectable tilts (<= 5.5°) + 8-bit compacted moments on historical loop scans & mobile
-        // to stay well within mobile RAM budgets (~15 MB/scan vs ~46 MB raw).
-        const parseOpts =
-          compactMobile || !isInitial
-            ? { maxElevationDeg: 5.5, compact16Bit: true }
-            : undefined;
+        // Keep full elevation stack on the initial scan (for 3D Volumetric Raymarching & RHI
+        // cross-sections on both desktop and mobile), and preserve multi-tilt history on loop
+        // scans (<= 12.5° desktop, <= 6.5° mobile, 8-bit compacted) for animated 3D storm loops.
+        const parseOpts = isInitial
+          ? compactMobile
+            ? { compact16Bit: true }
+            : undefined
+          : { maxElevationDeg: compactMobile ? 6.5 : 12.5, compact16Bit: true };
         volume = parseNexradLevel2(buf, stationId, target.key, parseOpts);
       } catch (parseErr) {
         if (controller.signal.aborted) return;
