@@ -18,8 +18,10 @@ import {
   buildPaddedField,
   encodeFlowToRgba,
   estimatePaddedOpticalFlow,
+  type OpticalFlowPrior,
 } from './opticalFlow';
 import { resolveUpstreamTasks, tileToMercatorBbox, type UpstreamTileTask } from './registry';
+import { buildTileFlowPrior } from './steeringFlow';
 import type { TileWorkerRequest, TileWorkerResponse } from './tileWorker';
 
 const SAMPLE_GRID = 32;
@@ -262,6 +264,7 @@ export function requestFlowRgbaAsync(
   ringB: Array<Uint8Array | undefined>,
   resPx: number,
   onReady?: () => void,
+  prior?: OpticalFlowPrior | null,
 ): void {
   if (flowRgbaCache.get(flowKey) || inflightFlows.has(flowKey)) return;
   if (inflightFlows.size >= 8) return; // Backpressure during rapid zoom/pan
@@ -271,7 +274,7 @@ export function requestFlowRgbaAsync(
 
   inflightFlows.add(flowKey);
   pool
-    .runFlow(ringA, ringB, resPx)
+    .runFlow(ringA, ringB, resPx, prior)
     .then((res) => {
       if (res.type === 'flow-done') {
         flowRgbaCache.set(flowKey, {
@@ -389,6 +392,7 @@ class TileWorkerPool {
     decay: number,
     paletteId: PaletteId,
     signal: AbortSignal,
+    prior?: OpticalFlowPrior | null,
   ): Promise<TileWorkerResponse> {
     if (signal.aborted) {
       return Promise.reject(new DOMException('Aborted', 'AbortError'));
@@ -430,6 +434,7 @@ class TileWorkerPool {
         scale,
         decay,
         paletteId,
+        prior: prior ?? undefined,
       } satisfies TileWorkerRequest);
     });
   }
@@ -438,6 +443,7 @@ class TileWorkerPool {
     ringA: Array<Uint8Array | undefined>,
     ringB: Array<Uint8Array | undefined>,
     resPx: number,
+    prior?: OpticalFlowPrior | null,
   ): Promise<TileWorkerResponse> {
     const id = this.nextId++;
     const workerIdx = this.rrIdx++ % this.workers.length;
@@ -454,6 +460,7 @@ class TileWorkerPool {
         ringA,
         ringB,
         resPx,
+        prior: prior ?? undefined,
       } satisfies TileWorkerRequest);
     });
   }
@@ -754,10 +761,12 @@ export function registerBaricTileProtocol(): void {
     // Client-side Optical-Flow Nowcast (+15m / +30m / +45m) with seamless 3×3 neighbor halo stitching!
     if (timeIso.startsWith('nowcast:')) {
       const payload = timeIso.slice(8);
-      const [scaleStr, rawBase, rawPrev] = payload.split('|');
+      const [scaleStr, rawBase, rawPrev, rawDtSec] = payload.split('|');
       const scale = Math.max(0.25, Math.min(5, parseFloat(scaleStr) || 1.25));
       const baseIso = rawBase === 'live' ? '' : rawBase || '';
       const prevIso = rawPrev === 'live' ? '' : rawPrev || '';
+      const parsedDt = rawDtSec ? parseInt(rawDtSec, 10) : NaN;
+      const dtSec = Number.isFinite(parsedDt) && parsedDt >= 60 ? parsedDt : 720;
       const nowRes = 256;
       const padPx = Math.round(nowRes * PAD_RATIO); // 80 px halo
       const n = 2 ** z;
@@ -825,6 +834,7 @@ export function registerBaricTileProtocol(): void {
       }
 
       const decay = Math.max(0.82, 1 - scale * 0.04);
+      const prior = buildTileFlowPrior(z, x, y, dtSec, 0);
       const pool = getWorkerPool();
 
       if (pool) {
@@ -836,6 +846,7 @@ export function registerBaricTileProtocol(): void {
           decay,
           paletteId,
           abortController.signal,
+          prior,
         );
         if (resp.type !== 'done' || resp.empty) {
           fieldCache.set(fieldKey, { empty: true, resPx: nowRes });
@@ -862,7 +873,7 @@ export function registerBaricTileProtocol(): void {
       let advected: Uint8Array;
       if (prevRing.some(Boolean)) {
         const prevPadded = buildPaddedField(prevRing, nowRes, padPx);
-        const flow = estimatePaddedOpticalFlow(prevPadded, currPadded);
+        const flow = estimatePaddedOpticalFlow(prevPadded, currPadded, prior);
         flowRgbaCache.set(
           `padflow:${mode}/${wTag}/${nowRes}/${prevIso || 'live'}->${baseIso || 'live'}/${z}/${x}/${y}`,
           { rgba: encodeFlowToRgba(flow), dim: flow.dim, hasMotion: flow.hasMotion },

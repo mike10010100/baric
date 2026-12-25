@@ -13,10 +13,20 @@
 export const FLOW_GRID_STEPS = 8;
 /** 9×9 world-aligned corner vertices spanning [0..8] so opposite tile borders share identical nodes */
 export const FLOW_VERTS = FLOW_GRID_STEPS + 1;
+/** 11×11 world-aligned padded vertex ring (-1..9) so 3×3 smoothing stays bit-for-bit identical across seams */
+export const FLOW_RING_VERTS = FLOW_VERTS + 2;
 /** Maximum UV displacement represented in the 8-bit GPU flow texture (~14% of tile width) */
 export const MAX_FLOW_UV = 0.14;
 /** Halo padding ratio (20/64 = 80 px at 256 px res -> zero clipping on 11×11 ring + covers +45m @ 120 km/h) */
 export const PAD_RATIO = 20 / 64;
+
+export interface OpticalFlowPrior {
+  /** 11 (preferred 11×11 ring -1..9) or 9 (9×9 inner vertices 0..8) */
+  dim: number;
+  /** Physical displacement from prev -> curr in normalized tile UV space (NaN where unavailable) */
+  du: Float32Array;
+  dv: Float32Array;
+}
 
 export interface OpticalFlowField {
   /** Number of vertices per axis (9 -> indices 0..8 matching tile fractions 0/8..8/8) */
@@ -104,14 +114,18 @@ function downsamplePaddedIntensity(padded: PaddedField): Uint8Array {
 /**
  * Estimates a world-aligned, C⁰-continuous 9×9 optical flow field from `prevPadded` to `currPadded`.
  *
- * Every vertex (gx, gy) in 0..8 uses a symmetric 16×16 neighborhood centered at that EXACT
- * world coordinate in the 96×96 padded pyramid, searching dx, dy ∈ [-6..+6]. Because the
- * search window + patch stays strictly inside [0..96), shared vertices on adjacent tiles inspect
- * identical pixels and produce BIT-FOR-BIT IDENTICAL vectors — guaranteeing zero seam breaks!
+ * When a physical `prior` (from NEXRAD storm cells or 700/500 hPa steering winds) is provided:
+ * - Centers each vertex's block match at `round(prior)` with a tighter ±3 px local refinement
+ *   window (17 checks vs 34 blind) and skips the 121-shift global fallback scan (~2.5× faster!).
+ * - Regularizes softly toward the physical prior instead of `(0, 0)` and falls back to the smooth
+ *   sub-pixel prior on low-texture stratiform patches (`contrast < 0.6`) or quiet skies.
+ * - Keeps all shifts strictly inside `[-6..+6]` (`by ∈ [1..103]`) with exact world-aligned 11×11
+ *   ring priors so adjacent tiles remain BIT-FOR-BIT IDENTICAL across every seam!
  */
 export function estimatePaddedOpticalFlow(
   prevPadded: PaddedField,
   currPadded: PaddedField,
+  prior?: OpticalFlowPrior | null,
 ): OpticalFlowField {
   const du = new Float32Array(FLOW_VERTS * FLOW_VERTS);
   const dv = new Float32Array(FLOW_VERTS * FLOW_VERTS);
@@ -130,51 +144,81 @@ export function estimatePaddedOpticalFlow(
 
   // Evaluate symmetric block match at a padded 11×11 vertex ring (-1..9) so that one pass of
   // 3×3 spatial smoothing over the inner 9×9 vertices is ALSO bit-for-bit identical across seams!
-  const RING_N = FLOW_VERTS + 2; // 11 vertices: offsets -1..9 (gx = -1 is at 16-8=8, gx = 9 is at 16+72=88)
+  const RING_N = FLOW_RING_VERTS; // 11 vertices: offsets -1..9 (gx = -1 is at 20-8=12, gx = 9 is at 20+72=92)
   const rawDx = new Float32Array(RING_N * RING_N);
   const rawDy = new Float32Array(RING_N * RING_N);
   const validMask = new Uint8Array(RING_N * RING_N);
 
-  const MAX_SHIFT = 5;
-  const HALF_PATCH = 5; // 11×11 symmetric patch: 12 - 5 - 5 = 2 >= 0 and 92 + 5 + 5 = 102 < 104 -> zero edge clipping!
+  // 11×11 symmetric patch (HALF_PATCH = 5) inside 104×104 work grid:
+  // At cy = 12: 12 - 5 - 6 = 1 >= 0; at cy = 92: 92 + 5 + 6 = 103 < 104 -> ZERO edge clipping!
+  const MAX_SHIFT = 6;
+  const BLIND_MAX_SHIFT = 5;
+  const HALF_PATCH = 5;
 
-  // Coarse fallback dominant velocity computed symmetrically across center 64×64 for quiet vertices
-  let fallbackDx = 0;
-  let fallbackDy = 0;
-  let bestFallback = Infinity;
-  for (let dy = -MAX_SHIFT; dy <= MAX_SHIFT; dy++) {
-    for (let dx = -MAX_SHIFT; dx <= MAX_SHIFT; dx++) {
-      let sad = 0;
-      let samples = 0;
-      for (let y = WORK_PAD; y < WORK_PAD + WORK_CENTER; y += 2) {
-        const rA = y * WORK_SIZE;
-        const rB = (y + dy) * WORK_SIZE;
-        for (let x = WORK_PAD; x < WORK_PAD + WORK_CENTER; x += 2) {
-          const va = a[rA + x];
-          const vb = b[rB + x + dx];
-          if (va < 6 && vb < 6) continue;
-          sad += Math.abs(va - vb);
-          samples++;
+  const priorDxArr = new Float32Array(RING_N * RING_N);
+  const priorDyArr = new Float32Array(RING_N * RING_N);
+  const priorValidMask = new Uint8Array(RING_N * RING_N);
+
+  if (prior && (prior.dim === RING_N || prior.dim === FLOW_VERTS)) {
+    for (let ry = 0; ry < RING_N; ry++) {
+      const py = prior.dim === RING_N ? ry : Math.max(0, Math.min(FLOW_VERTS - 1, ry - 1));
+      for (let rx = 0; rx < RING_N; rx++) {
+        const px = prior.dim === RING_N ? rx : Math.max(0, Math.min(FLOW_VERTS - 1, rx - 1));
+        const pIdx = py * prior.dim + px;
+        const pu = prior.du[pIdx];
+        const pv = prior.dv[pIdx];
+        if (Number.isFinite(pu) && Number.isFinite(pv)) {
+          const rIdx = ry * RING_N + rx;
+          priorDxArr[rIdx] = Math.max(-MAX_SHIFT, Math.min(MAX_SHIFT, pu * WORK_CENTER));
+          priorDyArr[rIdx] = Math.max(-MAX_SHIFT, Math.min(MAX_SHIFT, pv * WORK_CENTER));
+          priorValidMask[rIdx] = 1;
         }
-      }
-      if (samples < 8) continue;
-      const score = sad / samples + (dx * dx + dy * dy) * 0.2;
-      if (score < bestFallback) {
-        bestFallback = score;
-        fallbackDx = dx;
-        fallbackDy = dy;
       }
     }
   }
 
-  const step = WORK_CENTER / FLOW_GRID_STEPS; // 8px in 96×96 space
+  // Lazy dominant-velocity fallback — skipped completely whenever steering prior covers the tile!
+  let fallbackComputed = false;
+  let fallbackDx = 0;
+  let fallbackDy = 0;
+  const ensureBlindFallback = () => {
+    if (fallbackComputed) return;
+    fallbackComputed = true;
+    let bestFallback = Infinity;
+    for (let dy = -BLIND_MAX_SHIFT; dy <= BLIND_MAX_SHIFT; dy++) {
+      for (let dx = -BLIND_MAX_SHIFT; dx <= BLIND_MAX_SHIFT; dx++) {
+        let sad = 0;
+        let samples = 0;
+        for (let y = WORK_PAD; y < WORK_PAD + WORK_CENTER; y += 2) {
+          const rA = y * WORK_SIZE;
+          const rB = (y + dy) * WORK_SIZE;
+          for (let x = WORK_PAD; x < WORK_PAD + WORK_CENTER; x += 2) {
+            const va = a[rA + x];
+            const vb = b[rB + x + dx];
+            if (va < 6 && vb < 6) continue;
+            sad += Math.abs(va - vb);
+            samples++;
+          }
+        }
+        if (samples < 8) continue;
+        const score = sad / samples + (dx * dx + dy * dy) * 0.2;
+        if (score < bestFallback) {
+          bestFallback = score;
+          fallbackDx = dx;
+          fallbackDy = dy;
+        }
+      }
+    }
+  };
+
+  const step = WORK_CENTER / FLOW_GRID_STEPS; // 8px in 104×104 space
 
   for (let ry = 0; ry < RING_N; ry++) {
     const gy = ry - 1; // -1..9
-    const cy = WORK_PAD + gy * step; // 8..88
+    const cy = WORK_PAD + gy * step; // 12..92
     for (let rx = 0; rx < RING_N; rx++) {
       const gx = rx - 1; // -1..9
-      const cx = WORK_PAD + gx * step; // 8..88
+      const cx = WORK_PAD + gx * step; // 12..92
       const rIdx = ry * RING_N + rx;
 
       // Check local patch signal energy (purely local to this world vertex!)
@@ -194,11 +238,7 @@ export function estimatePaddedOpticalFlow(
         continue;
       }
 
-      let bestDx = 0;
-      let bestDy = 0;
-      let bestScore = Infinity;
-
-      const evalShift = (dx: number, dy: number): number => {
+      const evalSadMean = (dx: number, dy: number): number => {
         let sad = 0;
         let cnt = 0;
         for (let py = -HALF_PATCH; py <= HALF_PATCH; py += 2) {
@@ -215,17 +255,89 @@ export function estimatePaddedOpticalFlow(
             cnt++;
           }
         }
-        if (cnt < 10) return Infinity;
-        return sad / cnt + (dx * dx + dy * dy) * 0.28;
+        return cnt < 10 ? Infinity : sad / cnt;
       };
 
-      // Coarse-to-fine symmetric search (25 coarse + 9 refine = 34 checks vs 121 -> 3.6× faster,
-      // strictly local to this world vertex so adjacent tiles remain bit-for-bit identical across seams!)
+      if (priorValidMask[rIdx]) {
+        // Steering-guided local refinement around (round(pDx), round(pDy)) covering ±3 px in 17 checks
+        const pDx = priorDxArr[rIdx];
+        const pDy = priorDyArr[rIdx];
+        const cDx = Math.max(-MAX_SHIFT, Math.min(MAX_SHIFT, Math.round(pDx)));
+        const cDy = Math.max(-MAX_SHIFT, Math.min(MAX_SHIFT, Math.round(pDy)));
+
+        const priorSad = evalSadMean(cDx, cDy);
+        let bestDx = cDx;
+        let bestDy = cDy;
+        let bestSad = priorSad;
+        let bestScore =
+          priorSad + ((cDx - pDx) * (cDx - pDx) + (cDy - pDy) * (cDy - pDy)) * 0.45;
+
+        let coarseDx = cDx;
+        let coarseDy = cDy;
+        for (let oy = -2; oy <= 2; oy += 2) {
+          for (let ox = -2; ox <= 2; ox += 2) {
+            if (ox === 0 && oy === 0) continue;
+            const dx = Math.max(-MAX_SHIFT, Math.min(MAX_SHIFT, cDx + ox));
+            const dy = Math.max(-MAX_SHIFT, Math.min(MAX_SHIFT, cDy + oy));
+            const sadMean = evalSadMean(dx, dy);
+            const score =
+              sadMean + ((dx - pDx) * (dx - pDx) + (dy - pDy) * (dy - pDy)) * 0.45;
+            if (score < bestScore) {
+              bestScore = score;
+              bestSad = sadMean;
+              coarseDx = dx;
+              coarseDy = dy;
+            }
+          }
+        }
+        bestDx = coarseDx;
+        bestDy = coarseDy;
+
+        for (let oy = -1; oy <= 1; oy++) {
+          for (let ox = -1; ox <= 1; ox++) {
+            if (ox === 0 && oy === 0) continue;
+            const dx = Math.max(-MAX_SHIFT, Math.min(MAX_SHIFT, coarseDx + ox));
+            const dy = Math.max(-MAX_SHIFT, Math.min(MAX_SHIFT, coarseDy + oy));
+            const sadMean = evalSadMean(dx, dy);
+            const score =
+              sadMean + ((dx - pDx) * (dx - pDx) + (dy - pDy) * (dy - pDy)) * 0.45;
+            if (score < bestScore) {
+              bestScore = score;
+              bestSad = sadMean;
+              bestDx = dx;
+              bestDy = dy;
+            }
+          }
+        }
+
+        // Low-texture stratiform safeguard: if brightness contrast doesn't meaningfully beat the
+        // steering prior, retain the smooth sub-pixel physical vector instead of stalling or jittering.
+        if (!Number.isFinite(bestSad) || priorSad - bestSad < 0.6) {
+          rawDx[rIdx] = pDx;
+          rawDy[rIdx] = pDy;
+        } else {
+          rawDx[rIdx] = bestDx;
+          rawDy[rIdx] = bestDy;
+        }
+        validMask[rIdx] = 1;
+        continue;
+      }
+
+      // Blind coarse-to-fine symmetric search when no steering prior is available at this vertex
+      let bestDx = 0;
+      let bestDy = 0;
+      let bestScore = Infinity;
+
+      const evalBlind = (dx: number, dy: number): number => {
+        const sadMean = evalSadMean(dx, dy);
+        return sadMean + (dx * dx + dy * dy) * 0.28;
+      };
+
       let coarseDx = 0;
       let coarseDy = 0;
       for (let dy = -4; dy <= 4; dy += 2) {
         for (let dx = -4; dx <= 4; dx += 2) {
-          const score = evalShift(dx, dy);
+          const score = evalBlind(dx, dy);
           if (score < bestScore) {
             bestScore = score;
             coarseDx = dx;
@@ -238,9 +350,9 @@ export function estimatePaddedOpticalFlow(
       for (let oy = -1; oy <= 1; oy++) {
         for (let ox = -1; ox <= 1; ox++) {
           if (ox === 0 && oy === 0) continue;
-          const dx = Math.max(-MAX_SHIFT, Math.min(MAX_SHIFT, coarseDx + ox));
-          const dy = Math.max(-MAX_SHIFT, Math.min(MAX_SHIFT, coarseDy + oy));
-          const score = evalShift(dx, dy);
+          const dx = Math.max(-BLIND_MAX_SHIFT, Math.min(BLIND_MAX_SHIFT, coarseDx + ox));
+          const dy = Math.max(-BLIND_MAX_SHIFT, Math.min(BLIND_MAX_SHIFT, coarseDy + oy));
+          const score = evalBlind(dx, dy);
           if (score < bestScore) {
             bestScore = score;
             bestDx = dx;
@@ -263,6 +375,7 @@ export function estimatePaddedOpticalFlow(
     const ry = gy + 1;
     for (let gx = 0; gx < FLOW_VERTS; gx++) {
       const rx = gx + 1;
+      const centerRingIdx = ry * RING_N + rx;
       let sx = 0;
       let sy = 0;
       let w = 0;
@@ -276,8 +389,19 @@ export function estimatePaddedOpticalFlow(
           w += k;
         }
       }
-      const vx = w > 0 ? sx / w : fallbackDx;
-      const vy = w > 0 ? sy / w : fallbackDy;
+      let vx: number;
+      let vy: number;
+      if (w > 0) {
+        vx = sx / w;
+        vy = sy / w;
+      } else if (priorValidMask[centerRingIdx]) {
+        vx = priorDxArr[centerRingIdx];
+        vy = priorDyArr[centerRingIdx];
+      } else {
+        ensureBlindFallback();
+        vx = fallbackDx;
+        vy = fallbackDy;
+      }
       const uVal = Math.max(-MAX_FLOW_UV, Math.min(MAX_FLOW_UV, vx / WORK_CENTER));
       const vVal = Math.max(-MAX_FLOW_UV, Math.min(MAX_FLOW_UV, vy / WORK_CENTER));
       const idx = gy * FLOW_VERTS + gx;

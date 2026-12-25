@@ -1039,7 +1039,11 @@ export function RadarMap(props: RadarMapProps) {
 
       const activeFrame = cur.frames[cur.activeFrameIndex];
       const forecastHour = Math.max(0, (activeFrame?.forecastMinutes ?? 0) / 60);
-      const needAtmosphere = cur.windEnabled || cur.isobarsEnabled;
+      const hasForecastFrames = cur.frames.some((f) => f.kind !== 'observed');
+      // Lazily warm the 6×6 steering grid (includes 700/500 hPa) on Play or +6h intent
+      // so guided optical flow gets physical priors with ZERO calls on passive page load!
+      const needSteering = cur.isPlaying || hasForecastFrames;
+      const needAtmosphere = cur.windEnabled || cur.isobarsEnabled || needSteering;
 
       if (!needAtmosphere) {
         windAbortRef.current?.abort();
@@ -1116,6 +1120,7 @@ export function RadarMap(props: RadarMapProps) {
             hourFloat: hr,
           });
           dispatchIsobars(grid, hr, latest.isobarsEnabled);
+          map.triggerRepaint();
         })
         .catch(() => {
           // Ignore abort or transient network error
@@ -1560,7 +1565,7 @@ export function RadarMap(props: RadarMapProps) {
       );
       latestRef.current.onMeasureWindSpeedChange?.(ws ? ws.speedKmh : null);
     }
-  }, [windEnabled, windAltitude, isobarsEnabled, view3D, terrainExaggeration, theme, activeFrameIndex, frames]);
+  }, [windEnabled, windAltitude, isobarsEnabled, isPlaying, view3D, terrainExaggeration, theme, activeFrameIndex, frames]);
 
   // 3b1. Synchronize 3D Severe Storm Columns (Hail/Meso/TVS) & Elevated GOES GLM Lightning Glows
   useEffect(() => {
