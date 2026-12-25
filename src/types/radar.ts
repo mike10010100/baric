@@ -1,5 +1,6 @@
 export type ColorSchemePreference = 'system' | 'dark' | 'light';
 export type ResolvedTheme = 'dark' | 'light';
+export type BasemapStyle = 'vector' | 'satellite' | 'night' | 'earth';
 
 export type PaletteId = 'atmospheric' | 'nws' | 'radarscope' | 'colorblind';
 

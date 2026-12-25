@@ -11,6 +11,7 @@ import { TelemetryBar } from './components/TelemetryBar';
 import { TimelineDock } from './components/TimelineDock';
 import { TopBar } from './components/TopBar';
 import { FALLBACK_STATIONS, loadRadarStations } from './data/stations';
+import { BASEMAP_ORDER } from './map/basemap';
 import { RadarMap, type CameraCommand } from './map/RadarMap';
 import { findStrongestStormBaseline } from './nexrad/crossSection';
 import { getUniqueElevations } from './nexrad/level2Parser';
@@ -56,6 +57,7 @@ import {
   type ParsedUrlState,
 } from './utils/urlState';
 import type {
+  BasemapStyle,
   ColorSchemePreference,
   CompositeMode,
   CrossSectionBaseline,
@@ -84,6 +86,7 @@ import type {
 } from './types/radar';
 
 const SCHEME_KEY = 'baric:color-scheme';
+const BASEMAP_KEY = 'baric:basemap';
 const LEGACY_SCHEME_KEYS = ['oktas:color-scheme', 'radome:color-scheme'] as const;
 const LOCATION_KEY = 'baric:user-location';
 const LEGACY_LOCATION_KEYS = ['oktas:user-location', 'radome:user-location'] as const;
@@ -136,6 +139,18 @@ function readInitialColorScheme(): ColorSchemePreference {
   return 'system';
 }
 
+function readInitialBasemap(): BasemapStyle {
+  try {
+    const saved = localStorage.getItem(BASEMAP_KEY);
+    if (saved === 'vector' || saved === 'satellite' || saved === 'night' || saved === 'earth') {
+      return saved;
+    }
+  } catch {
+    // Ignore restricted storage
+  }
+  return 'vector';
+}
+
 function getSystemPrefersDark(): boolean {
   return window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? true;
 }
@@ -155,6 +170,9 @@ export function App() {
 
   // Parse shareable deep-link URL hash once on initial boot
   const [initialUrl] = useState<ParsedUrlState>(() => parseUrlHash(window.location.hash));
+  const [basemap, setBasemap] = useState<BasemapStyle>(
+    () => initialUrl.basemap ?? readInitialBasemap(),
+  );
 
   // Browser-based location identification (restores last known position immediately & refreshes live)
   const [initialSavedLoc] = useState<{ lat: number; lon: number } | null>(readSavedLocation);
@@ -443,6 +461,23 @@ export function App() {
       // Ignore storage failures
     }
   }, [colorSchemePref, resolvedTheme]);
+
+  // Persist basemap selection cleanly across visits
+  useEffect(() => {
+    try {
+      if (basemap === 'vector') localStorage.removeItem(BASEMAP_KEY);
+      else localStorage.setItem(BASEMAP_KEY, basemap);
+    } catch {
+      // Ignore storage failures
+    }
+  }, [basemap]);
+
+  const handleCycleBasemap = useCallback(() => {
+    setBasemap((cur) => {
+      const idx = BASEMAP_ORDER.indexOf(cur);
+      return BASEMAP_ORDER[(idx + 1) % BASEMAP_ORDER.length];
+    });
+  }, []);
 
   // Capture browser PWA install prompt so a compact top-bar button triggers Chrome's
   // native Richer Install bottom sheet on tap without putting a floating banner over the map.
@@ -1095,6 +1130,8 @@ export function App() {
         }
       } else if (e.key === '3' && !e.metaKey && !e.ctrlKey && !e.altKey) {
         setView3D((v) => !v);
+      } else if (e.key.toLowerCase() === 'b' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        handleCycleBasemap();
       } else if (e.key.toLowerCase() === 'p' && !e.metaKey && !e.ctrlKey) {
         handleTogglePro();
       } else if (e.key.toLowerCase() === 'w' && !e.metaKey && !e.ctrlKey) {
@@ -1152,6 +1189,7 @@ export function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
     frames.length,
+    handleCycleBasemap,
     handleToggleClouds,
     handleToggleFuture,
     handleTogglePro,
@@ -1326,6 +1364,7 @@ export function App() {
     () =>
       serializeUrlHash({
         camera: cameraViewRef.current,
+        basemap,
         view3D,
         terrainExaggeration,
         buildings3D,
@@ -1357,6 +1396,7 @@ export function App() {
         selectedPin,
       }),
     [
+      basemap,
       view3D,
       terrainExaggeration,
       buildings3D,
@@ -1398,6 +1438,7 @@ export function App() {
     }
     urlDirtyRef.current = true;
   }, [
+    basemap,
     view3D,
     terrainExaggeration,
     buildings3D,
@@ -1679,6 +1720,7 @@ export function App() {
       <div className={`map-stage ${splitViewActive ? 'is-split' : ''}`}>
         <RadarMap
           theme={resolvedTheme}
+          basemap={basemap}
           initialCenter={initialCamera.center}
           initialZoom={initialCamera.zoom}
           initialBearing={initialCamera.bearing}
@@ -1773,6 +1815,7 @@ export function App() {
         {splitViewActive && selectedStation && (
           <SplitRadarPane
             theme={resolvedTheme}
+            basemap={basemap}
             initialCenter={cameraViewRef.current.center}
             initialZoom={cameraViewRef.current.zoom}
             initialBearing={cameraViewRef.current.bearing}
@@ -1852,6 +1895,9 @@ export function App() {
         colorSchemePref={colorSchemePref}
         resolvedTheme={resolvedTheme}
         onChangeColorScheme={setColorSchemePref}
+        basemap={basemap}
+        onChangeBasemap={setBasemap}
+        onCycleBasemap={handleCycleBasemap}
         units={units}
         onChangeUnits={setUnits}
         palette={palette}

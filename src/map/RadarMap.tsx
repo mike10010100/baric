@@ -51,6 +51,7 @@ import {
 } from '../providers/wind';
 import { buildGeodesicLine } from '../utils/geoMeasure';
 import type {
+  BasemapStyle,
   CompositeMode,
   CrossSectionBaseline,
   CursorTelemetry,
@@ -77,7 +78,11 @@ import { GpuSatelliteLayer } from './GpuSatelliteLayer';
 import { StormColumns3DLayer } from './StormColumns3DLayer';
 import { StormReliefLayer } from './StormReliefLayer';
 import { WindParticleLayer } from './WindParticleLayer';
-import { findRadarAnchorLayer, loadBasemapStyle } from './basemap';
+import {
+  findRadarAnchorLayer,
+  loadBasemapStyle,
+  registerBaricUsgsProtocol,
+} from './basemap';
 import { apply3DWorldState } from './terrain3d';
 
 export interface CameraCommand {
@@ -88,6 +93,7 @@ export interface CameraCommand {
 
 interface RadarMapProps {
   theme: ResolvedTheme;
+  basemap: BasemapStyle;
   initialCenter: [number, number];
   initialZoom: number;
   initialBearing?: number;
@@ -296,6 +302,7 @@ function buildStationsGeoJson(
 export function RadarMap(props: RadarMapProps) {
   const {
     theme,
+    basemap,
     initialCenter,
     initialZoom,
     initialBearing = 0,
@@ -422,6 +429,7 @@ export function RadarMap(props: RadarMapProps) {
     registerBaricTileProtocol();
     registerBaricGlmProtocol();
     registerBaricSatProtocol();
+    registerBaricUsgsProtocol();
     if (!containerRef.current) return;
 
     const map = new maplibregl.Map({
@@ -456,7 +464,7 @@ export function RadarMap(props: RadarMapProps) {
       new maplibregl.AttributionControl({
         compact: true,
         customAttribution:
-          'NOAA NEXRAD · GOES GLM · CMORPH2 (UW SSEC) · ECCC · DWD · KNMI · FMI · JMA · MET Norway · IEM · NWS · Open-Meteo (CC BY 4.0) · OpenFreeMap · Mapterhorn (3D Terrain)',
+          'NOAA NEXRAD · GOES GLM · CMORPH2 (UW SSEC) · ECCC · DWD · KNMI · FMI · JMA · MET Norway · IEM · NWS · Open-Meteo (CC BY 4.0) · OpenFreeMap · Mapterhorn (3D Terrain) · EOX Sentinel-2 · USGS National Map · NASA GIBS VIIRS',
       }),
       'bottom-right',
     );
@@ -899,9 +907,10 @@ export function RadarMap(props: RadarMapProps) {
         liquidFlow: cur.liquidFlow,
       });
 
+      const mapTheme: ResolvedTheme = cur.basemap === 'vector' ? cur.theme : 'dark';
       gpuSatLayerRef.current?.setConfig({
         mode: cur.overlays.satellite,
-        theme: cur.theme,
+        theme: mapTheme,
         frames: cur.frames,
         isPlaying: compositePlaying,
         refreshBucket: cur.satelliteBucket,
@@ -1332,7 +1341,7 @@ export function RadarMap(props: RadarMapProps) {
     };
   }, []);
 
-  // 2. Load & apply OpenFreeMap vector basemap whenever theme changes
+  // 2. Load & apply vector or hybrid satellite basemap whenever theme or basemap changes
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return;
@@ -1346,7 +1355,9 @@ export function RadarMap(props: RadarMapProps) {
     qualitySigRef.current = '';
     lastOpacityRef.current.clear();
 
-    loadBasemapStyle(theme)
+    const effectiveMapTheme: ResolvedTheme = basemap === 'vector' ? theme : 'dark';
+
+    loadBasemapStyle(theme, basemap)
       .then((style) => {
         if (cancelled || !mapRef.current) return;
         const anchor = findRadarAnchorLayer(style);
@@ -1367,12 +1378,13 @@ export function RadarMap(props: RadarMapProps) {
             stormColumnsLayerRef.current!,
             volumetricLayerRef.current!,
             windLayerRef.current!,
-            latestRef.current.theme,
+            effectiveMapTheme,
             latestRef.current.units,
           );
           apply3DWorldState(map, {
             enabled: latestRef.current.view3D,
             theme: latestRef.current.theme,
+            basemap: latestRef.current.basemap,
             exaggeration: latestRef.current.terrainExaggeration,
             buildings3D: latestRef.current.buildings3D,
             anchorLayerId: anchor,
@@ -1413,7 +1425,7 @@ export function RadarMap(props: RadarMapProps) {
     return () => {
       cancelled = true;
     };
-  }, [theme]);
+  }, [theme, basemap]);
 
   // 2b. Synchronize 3D Terrain, Hillshade, 3D Buildings, Pitch interaction & smooth camera tilt
   useEffect(() => {
@@ -1437,6 +1449,7 @@ export function RadarMap(props: RadarMapProps) {
         apply3DWorldState(map, {
           enabled: true,
           theme,
+          basemap,
           exaggeration: terrainExaggeration,
           buildings3D,
           anchorLayerId: anchorLayerRef.current,
@@ -1450,6 +1463,7 @@ export function RadarMap(props: RadarMapProps) {
         apply3DWorldState(map, {
           enabled: false,
           theme,
+          basemap,
           exaggeration: terrainExaggeration,
           buildings3D,
           anchorLayerId: anchorLayerRef.current,
@@ -1468,7 +1482,7 @@ export function RadarMap(props: RadarMapProps) {
         map.setMaxPitch(0);
       }
     }
-  }, [view3D, theme, terrainExaggeration, buildings3D]);
+  }, [view3D, theme, basemap, terrainExaggeration, buildings3D]);
 
   // 3. Synchronize composite frames, progressive hi-res layer, Canada companion, palette, opacity
   useEffect(() => {

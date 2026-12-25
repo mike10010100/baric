@@ -9,6 +9,7 @@ import {
   Download,
   Globe2,
   Link2,
+  Map as MapIcon,
   MapPin,
   Radio,
   Ruler,
@@ -23,11 +24,13 @@ import {
 } from 'lucide-react';
 import { RADAR_PALETTES, buildGradientCss } from '../data/palettes';
 import { REGION_PRESETS } from '../data/regions';
+import { BASEMAP_ORDER, BASEMAP_SPECS } from '../map/basemap';
 import { RADAR_PROVIDERS } from '../providers/registry';
 import { SATELLITE_LAYERS } from '../providers/satellite';
 import { searchLocations } from '../providers/weather';
 import { WIND_ALTITUDES } from '../providers/wind';
 import type {
+  BasemapStyle,
   ColorSchemePreference,
   PaletteId,
   RadarStation,
@@ -82,6 +85,9 @@ interface TopBarProps {
   colorSchemePref: ColorSchemePreference;
   resolvedTheme: ResolvedTheme;
   onChangeColorScheme: (pref: ColorSchemePreference) => void;
+  basemap: BasemapStyle;
+  onChangeBasemap: (style: BasemapStyle) => void;
+  onCycleBasemap: () => void;
   units: UnitsSystem;
   onChangeUnits: (u: UnitsSystem) => void;
   palette: PaletteId;
@@ -150,6 +156,9 @@ export function TopBar(props: TopBarProps) {
     colorSchemePref,
     resolvedTheme,
     onChangeColorScheme,
+    basemap,
+    onChangeBasemap,
+    onCycleBasemap,
     units,
     onChangeUnits,
     palette,
@@ -222,7 +231,7 @@ export function TopBar(props: TopBarProps) {
       ro.disconnect();
       window.removeEventListener('resize', update);
     };
-  }, [satelliteMode, windEnabled, alertsCount, proMode, view3D, activeRegionId]);
+  }, [satelliteMode, windEnabled, alertsCount, proMode, view3D, basemap, activeRegionId]);
 
   // Copy-button feedback following modern-web-guidance/copy-button:
   // never disables the button, uses sibling role="status" bubble shown via opacity,
@@ -656,6 +665,20 @@ export function TopBar(props: TopBarProps) {
             <span>3D</span>
           </button>
 
+          {/* Hybrid Satellite / Earth-at-Night / Live Daily Earth Basemap Cycle */}
+          <button
+            type="button"
+            className={`action-btn basemap-btn action-item-basemap ${basemap !== 'vector' ? 'is-on' : ''}`}
+            onClick={onCycleBasemap}
+            aria-pressed={basemap !== 'vector'}
+            title={`Map Basemap: ${BASEMAP_SPECS[basemap].label} — click to cycle Vector · Satellite · Night · Live Earth (B)`}
+          >
+            <MapIcon size={15} aria-hidden="true" />
+            <span className="action-label">
+              {basemap === 'vector' ? 'Map' : BASEMAP_SPECS[basemap].shortLabel}
+            </span>
+          </button>
+
           {/* Pro Mode Toggle */}
           <button
             type="button"
@@ -790,6 +813,29 @@ export function TopBar(props: TopBarProps) {
               </button>
             ))}
           </div>
+        </div>
+
+        <div className="setting-group">
+          <div className="setting-label-row">
+            <span className="setting-label">Map Basemap</span>
+            <span className="mono-val">{BASEMAP_SPECS[basemap].label}</span>
+          </div>
+          <div className="segmented-4 basemap-grid" role="radiogroup" aria-label="Map basemap imagery">
+            {BASEMAP_ORDER.map((id) => (
+              <button
+                key={id}
+                type="button"
+                role="radio"
+                aria-checked={basemap === id}
+                className={`seg-btn ${basemap === id ? 'is-active' : ''}`}
+                title={BASEMAP_SPECS[id].description}
+                onClick={() => onChangeBasemap(id)}
+              >
+                {BASEMAP_SPECS[id].shortLabel}
+              </button>
+            ))}
+          </div>
+          <p className="sat-mode-desc">{BASEMAP_SPECS[basemap].description}</p>
         </div>
 
         <div className="setting-group">
