@@ -139,13 +139,13 @@ export function buildEchoTopsUrls(
   return urls;
 }
 
-// Bounded LRU cache (720 tiles * 16 KB = ~11.5 MB RAM ceiling)
-const MAX_ECHO_TOP_TILES = 720;
+// Bounded LRU cache (960 tiles * 16 KB = ~15 MB RAM ceiling so a full 10-14 frame loop stays hot)
+const MAX_ECHO_TOP_TILES = 960;
 const echoTopCache = new Map<string, CachedEchoTopTile>();
 const inflightEchoTops = new Set<string>();
 const echoTopListeners = new Set<() => void>();
 const MAX_CONCURRENT_ECHO_TOP_FETCHES = 12;
-const MAX_QUEUED_ECHO_TOP_FETCHES = 64;
+const MAX_QUEUED_ECHO_TOP_FETCHES = 256;
 
 interface QueuedEchoTopJob {
   key: string;
@@ -204,6 +204,43 @@ export function getCachedEchoTopTile(
 }
 
 /**
+ * Returns the 3x3 neighbor ring of decoded Echo Top heightfields PLUS a 9-bit `knownMask`
+ * distinguishing verified clear-sky neighbors (`known = 1, field = undefined`) from still-loading
+ * or LOD-mismatched uncached neighbors (`known = 0`) so GPU texture padding never drops to 0 cliffs!
+ */
+export function getNeighborEchoTopFieldsWithKnown(
+  timeIso: string,
+  z: number,
+  x: number,
+  y: number,
+): { ring: Array<Uint8Array | undefined>; knownMask: number } {
+  const ring: Array<Uint8Array | undefined> = new Array(9);
+  let knownMask = 0;
+  const timeKey = resolveEchoTopsTimeKey(timeIso);
+  if (!timeKey) return { ring, knownMask };
+  const n = 2 ** z;
+  for (let dy = -1; dy <= 1; dy++) {
+    const ny = y + dy;
+    for (let dx = -1; dx <= 1; dx++) {
+      const nx = x + dx;
+      const idx = (dy + 1) * 3 + (dx + 1);
+      if (nx < 0 || nx >= n || ny < 0 || ny >= n) {
+        knownMask |= 1 << idx;
+        continue;
+      }
+      const entry = lruGet(buildEchoTopCacheKey(timeKey, z, nx, ny));
+      if (entry !== undefined) {
+        knownMask |= 1 << idx;
+        if (!entry.empty && entry.heightField) {
+          ring[idx] = entry.heightField;
+        }
+      }
+    }
+  }
+  return { ring, knownMask };
+}
+
+/**
  * Returns the 3x3 neighbor ring of decoded Echo Top heightfields for seamless padded
  * GPU height textures (zero tile-boundary cracks across continental 3D storm decks).
  */
@@ -213,23 +250,7 @@ export function getNeighborEchoTopFields(
   x: number,
   y: number,
 ): Array<Uint8Array | undefined> {
-  const out: Array<Uint8Array | undefined> = new Array(9);
-  const timeKey = resolveEchoTopsTimeKey(timeIso);
-  if (!timeKey) return out;
-  const n = 2 ** z;
-  for (let dy = -1; dy <= 1; dy++) {
-    const ny = y + dy;
-    for (let dx = -1; dx <= 1; dx++) {
-      const nx = x + dx;
-      const idx = (dy + 1) * 3 + (dx + 1);
-      if (nx < 0 || nx >= n || ny < 0 || ny >= n) continue;
-      const entry = lruGet(buildEchoTopCacheKey(timeKey, z, nx, ny));
-      if (entry && !entry.empty && entry.heightField) {
-        out[idx] = entry.heightField;
-      }
-    }
-  }
-  return out;
+  return getNeighborEchoTopFieldsWithKnown(timeIso, z, x, y).ring;
 }
 
 /**

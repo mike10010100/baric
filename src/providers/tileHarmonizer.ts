@@ -230,6 +230,42 @@ export function getCachedTileCoordsForFrame(
     .map(({ z, x, y }) => ({ z, x, y }));
 }
 
+export function getNeighborTileFieldsWithKnown(
+  mode: CompositeMode,
+  resPx: number,
+  timeIso: string,
+  iemOffset: string,
+  z: number,
+  x: number,
+  y: number,
+  winterPrecip = true,
+): { ring: Array<Uint8Array | undefined>; knownMask: number } {
+  const n = 2 ** z;
+  const ring: Array<Uint8Array | undefined> = new Array(9);
+  let knownMask = 0;
+  for (let dy = -1; dy <= 1; dy++) {
+    const ny = y + dy;
+    for (let dx = -1; dx <= 1; dx++) {
+      const nx = x + dx;
+      const idx = (dy + 1) * 3 + (dx + 1);
+      if (nx < 0 || nx >= n || ny < 0 || ny >= n) {
+        knownMask |= 1 << idx;
+        continue;
+      }
+      const entry = fieldCache.get(
+        buildFieldCacheKey(mode, resPx, timeIso, iemOffset, z, nx, ny, winterPrecip),
+      );
+      if (entry !== undefined) {
+        knownMask |= 1 << idx;
+        if (!entry.empty && entry.packedField) {
+          ring[idx] = entry.packedField;
+        }
+      }
+    }
+  }
+  return { ring, knownMask };
+}
+
 export function getNeighborTileFields(
   mode: CompositeMode,
   resPx: number,
@@ -240,23 +276,16 @@ export function getNeighborTileFields(
   y: number,
   winterPrecip = true,
 ): Array<Uint8Array | undefined> {
-  const n = 2 ** z;
-  const out: Array<Uint8Array | undefined> = new Array(9);
-  for (let dy = -1; dy <= 1; dy++) {
-    const ny = y + dy;
-    for (let dx = -1; dx <= 1; dx++) {
-      const nx = x + dx;
-      const idx = (dy + 1) * 3 + (dx + 1);
-      if (nx < 0 || nx >= n || ny < 0 || ny >= n) continue;
-      const entry = fieldCache.get(
-        buildFieldCacheKey(mode, resPx, timeIso, iemOffset, z, nx, ny, winterPrecip),
-      );
-      if (entry && !entry.empty && entry.packedField) {
-        out[idx] = entry.packedField;
-      }
-    }
-  }
-  return out;
+  return getNeighborTileFieldsWithKnown(
+    mode,
+    resPx,
+    timeIso,
+    iemOffset,
+    z,
+    x,
+    y,
+    winterPrecip,
+  ).ring;
 }
 
 export function getCachedFlowRgba(flowKey: string): CachedFlowRgba | undefined {
