@@ -30,6 +30,20 @@ export function TelemetryBar({ telemetry, units, proMode, winterPrecip }: Teleme
   const windReadout = hasWind
     ? (() => {
         const kmh = telemetry.windSpeedKmh!;
+        const isStacked =
+          telemetry.windAltitude === 'stacked' &&
+          telemetry.windUpperSpeedKmh != null &&
+          telemetry.windUpperDirectionDeg != null;
+        if (isStacked) {
+          const sfcStr =
+            units === 'imperial'
+              ? `${Math.round(kmh * 0.621371)} mph`
+              : `${Math.round(kmh)} km/h`;
+          const sfcDir = formatWindCompass(telemetry.windDirectionDeg!);
+          const jetKt = Math.round(telemetry.windUpperSpeedKmh! * 0.539957);
+          const jetDir = formatWindCompass(telemetry.windUpperDirectionDeg!);
+          return `SFC ${sfcStr} ${sfcDir} · JET ${jetKt} kt ${jetDir}`;
+        }
         const speedStr =
           telemetry.windAltitude === '250hPa' || telemetry.windAltitude === '850hPa'
             ? `${Math.round(kmh * 0.539957)} kt`
@@ -43,6 +57,11 @@ export function TelemetryBar({ telemetry, units, proMode, winterPrecip }: Teleme
         return `${speedStr} ${dir} · ${alt}`;
       })()
     : null;
+
+  const shearReadout =
+    telemetry.windAltitude === 'stacked' && telemetry.windShearKt != null
+      ? `Shear ${telemetry.windShearKt} kt`
+      : null;
 
   const pressureReadout = hasPressure
     ? formatPressure(telemetry.pressureHpa!, units)
@@ -142,7 +161,19 @@ export function TelemetryBar({ telemetry, units, proMode, winterPrecip }: Teleme
           {echoTopReadout}
         </span>
       )}
-      {windReadout && <span className="tel-wind">Wind {windReadout}</span>}
+      {windReadout && (
+        <span className="tel-wind">
+          {telemetry.windAltitude === 'stacked' ? windReadout : `Wind ${windReadout}`}
+        </span>
+      )}
+      {shearReadout && (
+        <span
+          className="tel-shear"
+          title="Bulk 0–9 km vector vertical wind shear between Surface (10 m) and Jet Stream (250 hPa)"
+        >
+          {shearReadout}
+        </span>
+      )}
       {pressureReadout && <span className="tel-pressure">{pressureReadout}</span>}
       <span className="tel-coords">
         {latStr}, {lonStr}

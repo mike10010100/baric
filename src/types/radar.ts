@@ -38,7 +38,7 @@ export type UnitsSystem = 'imperial' | 'metric';
 
 export type RadarQualityState = 'loading' | 'preview' | 'sharpening' | 'hd';
 
-export type WindAltitude = '10m' | '850hPa' | '250hPa';
+export type WindAltitude = '10m' | '850hPa' | '250hPa' | 'stacked';
 
 export type FrameKind = 'observed' | 'nowcast' | 'hrrr';
 
@@ -54,6 +54,10 @@ export interface WindGrid {
   u: Float32Array;
   /** Flattened [hour * rows * cols + row * cols + col], northward m/s */
   v: Float32Array;
+  /** Upper-level (250 hPa Jet Stream) wind vectors when `altitude === 'stacked'` */
+  uUpper?: Float32Array;
+  vUpper?: Float32Array;
+  maxSpeedUpperMs?: number;
   /** Flattened [hour * rows * cols + row * cols + col], mean sea-level pressure in hPa */
   pressureHpa: Float32Array;
   maxSpeedMs: number;
@@ -166,6 +170,10 @@ export interface CursorTelemetry {
   windSpeedKmh?: number | null;
   windDirectionDeg?: number | null;
   windAltitude?: WindAltitude;
+  /** Upper-level Jet Stream (250 hPa) wind & bulk vertical shear when Stacked 3D is active */
+  windUpperSpeedKmh?: number | null;
+  windUpperDirectionDeg?: number | null;
+  windShearKt?: number | null;
   pressureHpa?: number | null;
 }
 

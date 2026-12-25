@@ -7,6 +7,8 @@ export interface WindAltitudeMeta {
   approxHeight: string;
   /** Reference wind speed (m/s) mapping to 1.0 on the streamline color ramp */
   colorMaxMs: number;
+  /** Physical altitude in meters MSL for 3D streamline elevation */
+  altitudeM: number;
 }
 
 export const WIND_ALTITUDES: Record<WindAltitude, WindAltitudeMeta> = {
@@ -16,6 +18,7 @@ export const WIND_ALTITUDES: Record<WindAltitude, WindAltitudeMeta> = {
     label: 'Surface (10 m)',
     approxHeight: '33 ft',
     colorMaxMs: 26,
+    altitudeM: 120,
   },
   '850hPa': {
     id: '850hPa',
@@ -23,6 +26,7 @@ export const WIND_ALTITUDES: Record<WindAltitude, WindAltitudeMeta> = {
     label: 'Low-Level Jet',
     approxHeight: '~5,000 ft · 850 hPa',
     colorMaxMs: 36,
+    altitudeM: 1525,
   },
   '250hPa': {
     id: '250hPa',
@@ -30,6 +34,15 @@ export const WIND_ALTITUDES: Record<WindAltitude, WindAltitudeMeta> = {
     label: 'Jet Stream',
     approxHeight: '~34,000 ft · 250 hPa',
     colorMaxMs: 72,
+    altitudeM: 10363,
+  },
+  stacked: {
+    id: 'stacked',
+    shortLabel: '3D',
+    label: 'Stacked 3D Shear',
+    approxHeight: 'SFC 10 m + Jet 250 hPa',
+    colorMaxMs: 26,
+    altitudeM: 120,
   },
 };
 
@@ -143,16 +156,22 @@ export async function fetchWindGrid(
     }
   }
 
-  const speedKey = `wind_speed_${altitude}`;
-  const dirKey = `wind_direction_${altitude}`;
+  const isStacked = altitude === 'stacked';
+  const primaryAltKey = isStacked ? '10m' : altitude;
+  const speedKey = `wind_speed_${primaryAltKey}`;
+  const dirKey = `wind_direction_${primaryAltKey}`;
+  const hourlyFields = isStacked
+    ? 'wind_speed_10m,wind_direction_10m,wind_speed_250hPa,wind_direction_250hPa,pressure_msl'
+    : `${speedKey},${dirKey},pressure_msl`;
+
   const params = new URLSearchParams({
     latitude: lats.join(','),
     longitude: lons.join(','),
-    hourly: `${speedKey},${dirKey},pressure_msl`,
+    hourly: hourlyFields,
     wind_speed_unit: 'ms',
     forecast_hours: String(FORECAST_HOURS),
   });
-  if (altitude === '10m') {
+  if (primaryAltKey === '10m') {
     params.set('current', 'wind_speed_10m,wind_direction_10m,pressure_msl');
   } else {
     params.set('current', 'pressure_msl');
@@ -170,14 +189,19 @@ export async function fetchWindGrid(
   const cellCount = GRID_ROWS * GRID_COLS;
   const u = new Float32Array(FORECAST_HOURS * cellCount);
   const v = new Float32Array(FORECAST_HOURS * cellCount);
+  const uUpper = isStacked ? new Float32Array(FORECAST_HOURS * cellCount) : undefined;
+  const vUpper = isStacked ? new Float32Array(FORECAST_HOURS * cellCount) : undefined;
   const pressureHpa = new Float32Array(FORECAST_HOURS * cellCount);
   pressureHpa.fill(Number.NaN);
   let maxSpeedMs = 4;
+  let maxSpeedUpperMs = 12;
 
   for (let idx = 0; idx < Math.min(points.length, cellCount); idx++) {
     const pt = points[idx];
     const hSpeeds = pt.hourly?.[speedKey] ?? [];
     const hDirs = pt.hourly?.[dirKey] ?? [];
+    const hUpperSpeeds = isStacked ? (pt.hourly?.wind_speed_250hPa ?? []) : [];
+    const hUpperDirs = isStacked ? (pt.hourly?.wind_direction_250hPa ?? []) : [];
     const hPress = pt.hourly?.pressure_msl ?? [];
 
     for (let h = 0; h < FORECAST_HOURS; h++) {
@@ -192,18 +216,28 @@ export async function fetchWindGrid(
 
       let spd = hSpeeds[h];
       let dir = hDirs[h];
-      if (h === 0 && altitude === '10m' && pt.current?.wind_speed_10m != null) {
+      if (h === 0 && primaryAltKey === '10m' && pt.current?.wind_speed_10m != null) {
         spd = pt.current.wind_speed_10m;
         dir = pt.current.wind_direction_10m ?? dir;
       }
-      if (typeof spd !== 'number' || typeof dir !== 'number' || Number.isNaN(spd)) {
-        continue;
+      if (typeof spd === 'number' && typeof dir === 'number' && !Number.isNaN(spd)) {
+        if (spd > maxSpeedMs) maxSpeedMs = spd;
+        // Meteorological direction is where wind blows FROM (0° = North -> blows southward -v)
+        const rad = (dir * Math.PI) / 180;
+        u[offset] = -spd * Math.sin(rad);
+        v[offset] = -spd * Math.cos(rad);
       }
-      if (spd > maxSpeedMs) maxSpeedMs = spd;
-      // Meteorological direction is where wind blows FROM (0° = North -> blows southward -v)
-      const rad = (dir * Math.PI) / 180;
-      u[offset] = -spd * Math.sin(rad);
-      v[offset] = -spd * Math.cos(rad);
+
+      if (isStacked && uUpper && vUpper) {
+        const uSpd = hUpperSpeeds[h];
+        const uDir = hUpperDirs[h];
+        if (typeof uSpd === 'number' && typeof uDir === 'number' && !Number.isNaN(uSpd)) {
+          if (uSpd > maxSpeedUpperMs) maxSpeedUpperMs = uSpd;
+          const uRad = (uDir * Math.PI) / 180;
+          uUpper[offset] = -uSpd * Math.sin(uRad);
+          vUpper[offset] = -uSpd * Math.cos(uRad);
+        }
+      }
     }
   }
 
@@ -217,6 +251,9 @@ export async function fetchWindGrid(
     hours: FORECAST_HOURS,
     u,
     v,
+    uUpper,
+    vUpper,
+    maxSpeedUpperMs: isStacked ? maxSpeedUpperMs : undefined,
     pressureHpa,
     maxSpeedMs,
     altitude,
@@ -240,11 +277,10 @@ export interface WindSample {
   directionFromDeg: number;
 }
 
-/**
- * Fast bilinear spatial + linear temporal interpolation of a WindGrid at any (lat, lon).
- */
-export function sampleWindAt(
+function sampleWindArraysAt(
   grid: WindGrid,
+  uArr: Float32Array,
+  vArr: Float32Array,
   lat: number,
   lon: number,
   hourFloat = 0,
@@ -274,10 +310,10 @@ export function sampleWindAt(
     const i01 = i00 + grid.cols;
     const i11 = i01 + 1;
 
-    const u0 = grid.u[i00] + (grid.u[i10] - grid.u[i00]) * tx;
-    const u1 = grid.u[i01] + (grid.u[i11] - grid.u[i01]) * tx;
-    const v0 = grid.v[i00] + (grid.v[i10] - grid.v[i00]) * tx;
-    const v1 = grid.v[i01] + (grid.v[i11] - grid.v[i01]) * tx;
+    const u0 = uArr[i00] + (uArr[i10] - uArr[i00]) * tx;
+    const u1 = uArr[i01] + (uArr[i11] - uArr[i01]) * tx;
+    const v0 = vArr[i00] + (vArr[i10] - vArr[i00]) * tx;
+    const v1 = vArr[i01] + (vArr[i11] - vArr[i01]) * tx;
 
     return [u0 + (u1 - u0) * ty, v0 + (v1 - v0) * ty];
   };
@@ -297,6 +333,38 @@ export function sampleWindAt(
     speedKmh: speedMs * 3.6,
     directionFromDeg: fromDeg,
   };
+}
+
+/**
+ * Fast bilinear spatial + linear temporal interpolation of a WindGrid at any (lat, lon).
+ */
+export function sampleWindAt(
+  grid: WindGrid,
+  lat: number,
+  lon: number,
+  hourFloat = 0,
+): WindSample | null {
+  return sampleWindArraysAt(grid, grid.u, grid.v, lat, lon, hourFloat);
+}
+
+/**
+ * Samples the upper-level (250 hPa Jet Stream) wind vector when `altitude === 'stacked'`.
+ */
+export function sampleUpperWindAt(
+  grid: WindGrid,
+  lat: number,
+  lon: number,
+  hourFloat = 0,
+): WindSample | null {
+  if (!grid.uUpper || !grid.vUpper) return null;
+  return sampleWindArraysAt(grid, grid.uUpper, grid.vUpper, lat, lon, hourFloat);
+}
+
+/**
+ * Computes true vector vertical wind shear magnitude (knots) between surface and upper-level flow.
+ */
+export function computeVectorShearKt(lower: WindSample, upper: WindSample): number {
+  return Math.round(Math.hypot(upper.u - lower.u, upper.v - lower.v) * 1.94384);
 }
 
 const COMPASS_16 = [
