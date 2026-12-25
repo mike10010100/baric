@@ -73,6 +73,7 @@ const VALID_MODES = new Set<CompositeMode>([
   'us-ptype',
   'us-iem',
   'europe-beta',
+  'japan-jma',
 ]);
 
 const VALID_PALETTES = new Set<PaletteId>([

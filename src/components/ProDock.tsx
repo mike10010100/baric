@@ -71,11 +71,12 @@ interface ProDockProps {
 }
 
 const COMPOSITE_OPTIONS: Array<{ id: CompositeMode; label: string; sub: string }> = [
-  { id: 'unified', label: 'Unified Multi-Agency', sub: 'NOAA Fast + Canada ECCC + EU' },
+  { id: 'unified', label: 'Unified Global', sub: 'US · CA · EU · Japan + Global Sat' },
   { id: 'us-noaa', label: 'NOAA QC Base Refl', sub: 'CONUS · AK · HI · PR (2-min)' },
   { id: 'us-ptype', label: 'NOAA Precip Type', sub: 'Rain / Snow / Ice / Mix' },
   { id: 'us-iem', label: 'IEM NEXRAD N0Q', sub: '5-min US loop' },
-  { id: 'europe-beta', label: 'Europe (Beta)', sub: 'DWD Germany + FMI' },
+  { id: 'europe-beta', label: 'Europe Radar', sub: 'DWD · KNMI · FMI + Global Sat' },
+  { id: 'japan-jma', label: 'Japan (JMA 250m)', sub: 'High-Res 5-min Nowcast' },
 ];
 
 const QUICK_DOMES = ['KLOT', 'KTLX', 'KOKX', 'KBOX', 'KHGX', 'TORD'];
