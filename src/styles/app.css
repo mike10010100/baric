@@ -568,6 +568,24 @@ select:focus-visible {
   box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.18) inset;
 }
 
+.basemap-btn {
+  padding: 0 10px;
+  font-weight: 600;
+}
+
+.basemap-btn.is-on {
+  background: rgba(16, 185, 129, 0.18);
+  border-color: rgba(52, 211, 153, 0.52);
+  color: var(--text);
+  box-shadow: 0 0 0 1px rgba(52, 211, 153, 0.16) inset;
+}
+
+.basemap-grid .seg-btn {
+  padding: 5px 4px;
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
 .wind-btn-group,
 .sat-btn-group {
   display: inline-flex;
@@ -3925,12 +3943,13 @@ input[type="range"].baric-range:focus-visible {
   .action-item-clouds { order: 1; }
   .action-item-wind { order: 2; }
   .action-item-3d { order: 3; }
-  .action-item-alerts { order: 4; }
-  .action-item-pro { order: 5; }
-  .action-item-isobars { order: 6; }
-  .action-item-region { order: 7; }
-  .action-item-share { order: 8; }
-  .action-item-settings { order: 9; }
+  .action-item-basemap { order: 4; }
+  .action-item-alerts { order: 5; }
+  .action-item-pro { order: 6; }
+  .action-item-isobars { order: 7; }
+  .action-item-region { order: 8; }
+  .action-item-share { order: 9; }
+  .action-item-settings { order: 10; }
 
   .actions-rail .action-btn,
   .actions-rail .pro-toggle-btn,
@@ -3989,6 +4008,11 @@ input[type="range"].baric-range:focus-visible {
   .actions-rail .view3d-btn[aria-pressed='true'] {
     background: rgba(14, 165, 233, 0.22);
     border-color: rgba(56, 189, 248, 0.58);
+  }
+
+  .actions-rail .basemap-btn.is-on {
+    background: rgba(16, 185, 129, 0.22);
+    border-color: rgba(52, 211, 153, 0.56);
   }
 
   .actions-rail .pro-toggle-btn.is-pro {

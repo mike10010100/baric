@@ -13,6 +13,7 @@ import { findRadarAnchorLayer, loadBasemapStyle } from '../map/basemap';
 import { apply3DWorldState } from '../map/terrain3d';
 import { buildGeodesicLine } from '../utils/geoMeasure';
 import type {
+  BasemapStyle,
   CrossSectionBaseline,
   CursorTelemetry,
   Level2Volume,
@@ -53,6 +54,7 @@ export function createDualPaneSyncBus(): DualPaneSyncBus {
 
 interface SplitRadarPaneProps {
   theme: ResolvedTheme;
+  basemap: BasemapStyle;
   initialCenter: [number, number];
   initialZoom: number;
   initialBearing?: number;
@@ -228,6 +230,7 @@ function sampleMomentDisplay(
 export function SplitRadarPane(props: SplitRadarPaneProps) {
   const {
     theme,
+    basemap,
     initialCenter,
     initialZoom,
     initialBearing = 0,
@@ -438,7 +441,7 @@ export function SplitRadarPane(props: SplitRadarPaneProps) {
     let cancelled = false;
     styleReadyRef.current = false;
 
-    loadBasemapStyle(theme)
+    loadBasemapStyle(theme, basemap)
       .then((style) => {
         if (cancelled || !mapRef.current) return;
         const anchor = findRadarAnchorLayer(style);
@@ -457,6 +460,7 @@ export function SplitRadarPane(props: SplitRadarPaneProps) {
           apply3DWorldState(map, {
             enabled: latestRef.current.view3D,
             theme: latestRef.current.theme,
+            basemap: latestRef.current.basemap,
             exaggeration: latestRef.current.terrainExaggeration,
             buildings3D: latestRef.current.buildings3D,
             anchorLayerId: anchor,
@@ -577,7 +581,7 @@ export function SplitRadarPane(props: SplitRadarPaneProps) {
     return () => {
       cancelled = true;
     };
-  }, [theme]);
+  }, [theme, basemap]);
 
   // 2b. Synchronize Globe, 3D Terrain, Buildings & Pitch limits with Primary pane
   useEffect(() => {
@@ -593,12 +597,13 @@ export function SplitRadarPane(props: SplitRadarPaneProps) {
       apply3DWorldState(map, {
         enabled: view3D,
         theme,
+        basemap,
         exaggeration: terrainExaggeration,
         buildings3D,
         anchorLayerId: anchorLayerRef.current,
       });
     }
-  }, [view3D, theme, terrainExaggeration, buildings3D]);
+  }, [view3D, theme, basemap, terrainExaggeration, buildings3D]);
 
   // 3. Synchronize polar sweep, moment, SRV storm motion, palette, opacity, and rings
   useEffect(() => {

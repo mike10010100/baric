@@ -1,4 +1,5 @@
 import type {
+  BasemapStyle,
   CompositeMode,
   OverlayState,
   PaletteId,
@@ -19,6 +20,7 @@ export interface ParsedUrlState {
   hasAnyParam: boolean;
   hasCameraOverride: boolean;
   map?: CameraView;
+  basemap?: BasemapStyle;
   view3D?: boolean;
   terrainExaggeration?: number;
   buildings3D?: boolean;
@@ -58,6 +60,7 @@ export interface ParsedUrlState {
 
 export interface ShareableAppState {
   camera: CameraView;
+  basemap: BasemapStyle;
   view3D: boolean;
   terrainExaggeration: number;
   buildings3D: boolean;
@@ -106,6 +109,8 @@ const VALID_PALETTES = new Set<PaletteId>([
   'radarscope',
   'colorblind',
 ]);
+
+const VALID_BASEMAPS = new Set<BasemapStyle>(['vector', 'satellite', 'night', 'earth']);
 
 const VALID_SATS = new Set<SatelliteMode>([
   'off',
@@ -176,6 +181,12 @@ export function parseUrlHash(hash: string): ParsedUrlState {
         out.hasCameraOverride = true;
       }
     }
+  }
+
+  const baseRaw = params.get('base')?.trim().toLowerCase();
+  if (baseRaw && VALID_BASEMAPS.has(baseRaw as BasemapStyle)) {
+    out.basemap = baseRaw as BasemapStyle;
+    out.hasAnyParam = true;
   }
 
   const view3DVal = parseBoolParam(params.get('3d'));
@@ -476,6 +487,7 @@ export function serializeUrlHash(state: ShareableAppState): string {
   const lon = clamp(state.camera.center[0], -180, 180).toFixed(precision);
   parts.push(`map=${z.toFixed(2)}/${lat}/${lon}`);
 
+  if (state.basemap !== 'vector') parts.push(`base=${state.basemap}`);
   if (state.view3D) parts.push('3d=1');
   const pitch = Math.round(clamp(state.camera.pitch ?? 0, 0, 75));
   if (state.view3D && pitch >= 2) parts.push(`p=${pitch}`);

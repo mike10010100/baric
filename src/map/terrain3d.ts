@@ -1,5 +1,5 @@
 import type * as maplibregl from 'maplibre-gl';
-import type { ResolvedTheme } from '../types/radar';
+import type { BasemapStyle, ResolvedTheme } from '../types/radar';
 
 export const TERRAIN_DEM_SOURCE_ID = 'baric-terrain-dem';
 export const TERRAIN_HILLSHADE_SOURCE_ID = 'baric-hillshade-dem';
@@ -15,6 +15,7 @@ export const MAPTERHORN_DEM_TILES = ['https://tiles.mapterhorn.com/{z}/{x}/{y}.w
 export interface World3DOptions {
   enabled: boolean;
   theme: ResolvedTheme;
+  basemap?: BasemapStyle;
   exaggeration: number;
   buildings3D: boolean;
   anchorLayerId?: string;
@@ -110,8 +111,11 @@ function findBuildingVectorSource(map: maplibregl.Map): string | null {
  * Lazily adds DEM source ONLY when 3D is turned on so 2D mode incurs zero extra network cost.
  */
 export function apply3DWorldState(map: maplibregl.Map, opts: World3DOptions): void {
-  const { enabled, theme, exaggeration, buildings3D, anchorLayerId } = opts;
-  const isDark = theme === 'dark';
+  const { enabled, theme, basemap = 'vector', exaggeration, buildings3D, anchorLayerId } = opts;
+  const isSatelliteBasemap = basemap !== 'vector';
+  const isDark = isSatelliteBasemap ? true : theme === 'dark';
+  const skyTheme: ResolvedTheme = isSatelliteBasemap ? 'dark' : theme;
+  const hillExag = isSatelliteBasemap ? (basemap === 'night' ? 0.2 : 0.24) : isDark ? 0.34 : 0.28;
 
   // 1. Always use MapLibre v6 Globe projection (smoothly curves into a 3D Earth when zoomed out,
   //    and transitions seamlessly to local flat perspective at metro zoom levels).
@@ -123,7 +127,7 @@ export function apply3DWorldState(map: maplibregl.Map, opts: World3DOptions): vo
 
   // 2. Always apply subtle atmospheric space limb for the Globe (and full horizon fog when pitched in 3D)
   try {
-    map.setSky(buildSkySpecification(theme));
+    map.setSky(buildSkySpecification(skyTheme));
   } catch {
     // Graceful degradation on environments without sky support
   }
@@ -163,7 +167,7 @@ export function apply3DWorldState(map: maplibregl.Map, opts: World3DOptions): vo
           source: TERRAIN_HILLSHADE_SOURCE_ID,
           layout: { visibility: 'visible' },
           paint: {
-            'hillshade-exaggeration': isDark ? 0.34 : 0.28,
+            'hillshade-exaggeration': hillExag,
             'hillshade-shadow-color': isDark ? '#030814' : '#5f7694',
             'hillshade-highlight-color': isDark ? '#4a6890' : '#ffffff',
             'hillshade-accent-color': isDark ? '#263a57' : '#8aa2bf',
@@ -177,7 +181,7 @@ export function apply3DWorldState(map: maplibregl.Map, opts: World3DOptions): vo
       map.setPaintProperty(
         TERRAIN_HILLSHADE_LAYER_ID,
         'hillshade-exaggeration',
-        isDark ? 0.34 : 0.28,
+        hillExag,
       );
       map.setPaintProperty(
         TERRAIN_HILLSHADE_LAYER_ID,
