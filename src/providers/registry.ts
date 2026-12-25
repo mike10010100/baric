@@ -312,6 +312,24 @@ const BOUNDS = {
  * - Companion layer (`canada-eccc`) runs non-blockingly in parallel for Canada clipped to the
  *   northern side of the US-Canada border so ECCC GeoMet's slower WMS never stalls US paint or loops.
  */
+// Exact measured IEM HRRR 4326 GeoTIFF bounds (`refd_0060.wld`: -126.0..50.0, 3050x1340 @ 0.02°)
+export const HRRR_BOUNDS: GeoBounds = { west: -126.0, south: 23.2, east: -65.0, north: 50.0 };
+
+export function tileIntersectsHrrr(z: number, x: number, y: number): boolean {
+  return intersects(tileToGeoBounds(z, x, y), HRRR_BOUNDS);
+}
+
+/** True when a tile lies strictly inside the unfeathered CONUS HRRR interior. */
+export function tileFullyInsideHrrrCore(z: number, x: number, y: number): boolean {
+  const geo = tileToGeoBounds(z, x, y);
+  return (
+    geo.west >= HRRR_BOUNDS.west + 1.85 &&
+    geo.east <= HRRR_BOUNDS.east - 1.85 &&
+    geo.south >= HRRR_BOUNDS.south + 1.85 &&
+    geo.north <= HRRR_BOUNDS.north - 1.85
+  );
+}
+
 export function resolveUpstreamTasks(
   mode: CompositeMode,
   z: number,
@@ -332,8 +350,7 @@ export function resolveUpstreamTasks(
   // in the exact same single TMS tile request (zero extra upstream load!).
   if (timeIso.startsWith('hrrr:')) {
     const fCode = timeIso.slice(5); // e.g. 'F0180'
-    const hrrrBounds = { west: -130.0, south: 21.0, east: -62.0, north: 53.5 };
-    if (intersects(geo, hrrrBounds)) {
+    if (intersects(geo, HRRR_BOUNDS)) {
       if (winterPrecip) {
         tasks.push({
           id: `hrrr-refp-${fCode}`,
@@ -863,8 +880,10 @@ export async function fetchHrrrMetadata(): Promise<HrrrRunMeta | null> {
 
 /**
  * Builds seamless Future Radar prediction frames extending past NOW:
- * 1. +15m, +30m, +45m: Instant global browser Optical-Flow Nowcast (0 extra forecast APIs)
- * 2. +1h, +2h, +3h, +4h, +6h: Real NOAA HRRR 3 km physics-model simulated reflectivity
+ * 1. +15m: 100% Steering-Guided Optical-Flow Nowcast
+ * 2. +30m (80/20), +45m (50/50), +1h (20/80): Smooth Lagrangian Optical-Flow -> NOAA HRRR blend
+ *    (outside CONUS where HRRR has no coverage, stays 100% guided optical flow cleanly!)
+ * 3. +2h, +3h, +4h, +6h: Real NOAA HRRR 3 km physics-model simulated reflectivity
  */
 export function buildForecastFrames(
   observedFrames: TimelineFrame[],
@@ -879,14 +898,42 @@ export function buildForecastFrames(
   const baseIso = live.isoTime; // '' for live
   const prevIso = prev.isoTime;
 
+  const fallbackInitMs =
+    Math.floor((Date.now() - 75 * 60 * 1000) / (60 * 60 * 1000)) * (60 * 60 * 1000);
+  const initMs = hrrrMeta?.modelInitMs ?? fallbackInitMs;
+  const initIso =
+    hrrrMeta?.modelInitIso ??
+    new Date(initMs).toISOString().replace(/\.\d{3}Z$/, 'Z');
+
+  const resolveHrrrStep = (targetMs: number) => {
+    const rawStep = Math.round((targetMs - initMs) / 60000);
+    const snappedStep = Math.max(15, Math.min(1080, Math.round(rawStep / 15) * 15));
+    return {
+      snappedStep,
+      fCode: `F${String(snappedStep).padStart(4, '0')}`,
+      validMs: initMs + snappedStep * 60 * 1000,
+    };
+  };
+
   const forecast: TimelineFrame[] = [];
 
-  // Tier 1: Global Browser Optical-Flow Nowcast (+15m, +30m, +45m)
+  // Tier 1: Steering-Guided Optical Flow (+15m) smoothly blending into NOAA HRRR (+30m, +45m, +60m)
   const dtSec = Math.round(dtMin * 60);
-  for (const leadMin of [15, 30, 45]) {
+  const tier1Schedule: Array<{ leadMin: number; hrrrWeight: number }> = [
+    { leadMin: 15, hrrrWeight: 0 },
+    { leadMin: 30, hrrrWeight: 0.2 },
+    { leadMin: 45, hrrrWeight: 0.5 },
+    { leadMin: 60, hrrrWeight: 0.8 },
+  ];
+
+  for (const { leadMin, hrrrWeight } of tier1Schedule) {
     const scale = Number((leadMin / dtMin).toFixed(2));
     const ts = live.timestampMs + leadMin * 60 * 1000;
-    const encodedTime = `nowcast:${scale}|${baseIso || 'live'}|${prevIso || 'live'}|${dtSec}`;
+    const hrrrStep = hrrrWeight > 0 ? resolveHrrrStep(ts) : null;
+    const encodedTime = hrrrStep
+      ? `nowcast:${scale}|${baseIso || 'live'}|${prevIso || 'live'}|${dtSec}|${hrrrStep.fCode}|${hrrrWeight}`
+      : `nowcast:${scale}|${baseIso || 'live'}|${prevIso || 'live'}|${dtSec}`;
+
     forecast.push({
       id: `nowcast-${leadMin}`,
       timestampMs: ts,
@@ -899,24 +946,17 @@ export function buildForecastFrames(
       nowcastBaseIso: baseIso,
       nowcastPrevIso: prevIso,
       nowcastScale: scale,
+      hrrrForecastMin: hrrrStep?.snappedStep,
+      hrrrModelInitIso: hrrrStep ? initIso : undefined,
+      hrrrBlendWeight: hrrrWeight > 0 ? hrrrWeight : undefined,
     });
   }
 
-  // Tier 2: NOAA HRRR 3km Model Forecast (+1h, +2h, +3h, +4h, +6h)
-  const fallbackInitMs =
-    Math.floor((Date.now() - 75 * 60 * 1000) / (60 * 60 * 1000)) * (60 * 60 * 1000);
-  const initMs = hrrrMeta?.modelInitMs ?? fallbackInitMs;
-  const initIso =
-    hrrrMeta?.modelInitIso ??
-    new Date(initMs).toISOString().replace(/\.\d{3}Z$/, 'Z');
-
-  for (const leadMin of [60, 120, 180, 240, 360]) {
+  // Tier 2: Pure NOAA HRRR 3km Model Forecast (+2h, +3h, +4h, +6h)
+  for (const leadMin of [120, 180, 240, 360]) {
     const targetMs = live.timestampMs + leadMin * 60 * 1000;
-    const rawStep = Math.round((targetMs - initMs) / 60000);
-    const snappedStep = Math.max(15, Math.min(1080, Math.round(rawStep / 15) * 15));
-    const fCode = `F${String(snappedStep).padStart(4, '0')}`;
-    const validMs = initMs + snappedStep * 60 * 1000;
-    const actualLeadMin = Math.max(30, Math.round((validMs - live.timestampMs) / 60000));
+    const { snappedStep, fCode, validMs } = resolveHrrrStep(targetMs);
+    const actualLeadMin = Math.max(90, Math.round((validMs - live.timestampMs) / 60000));
 
     forecast.push({
       id: `hrrr-${fCode}`,

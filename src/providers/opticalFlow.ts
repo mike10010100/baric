@@ -442,21 +442,39 @@ export function estimateOpticalFlow(
   return estimatePaddedOpticalFlow(pPrev, pCurr);
 }
 
+export interface NowcastAdvectOptions {
+  /** Optional padded 3×3 NOAA 1 km Echo Tops heightfield (bytes 0..255 -> 0..70 kft) */
+  echoTopPadded?: PaddedField | null;
+}
+
 /**
  * Backward-advects `currPadded` forward in time along `flow * scale` with bilinear sampling
  * directly across the `padPx` neighbor halo — producing a 100% seamless `resPx × resPx` tile
  * with ZERO black boundary gaps and ZERO shear seams!
+ *
+ * When a cached padded NOAA Echo Tops heightfield is supplied, modulates per-pixel reflectivity
+ * persistence at the Lagrangian source coordinate `(sx, sy)`:
+ * - Deep convective cores (>= 32 kft): ~0.98× retention per 15-min step
+ * - Shallow dying stratiform drizzle (<= 15 kft): ~0.88× retention per 15-min step
  */
 export function advectPaddedNowcastField(
   currPadded: PaddedField,
   flow: OpticalFlowField,
   scale: number,
   confidenceDecay = 0.94,
+  options?: NowcastAdvectOptions,
 ): Uint8Array {
   const { data, size, resPx, padPx } = currPadded;
   const out = new Uint8Array(resPx * resPx);
   const dim = flow.dim; // 9 (vertices 0..8 spanning 0..resPx)
   const maxPadded = size - 1;
+
+  const echoPad = options?.echoTopPadded ?? null;
+  const echoData = echoPad ? echoPad.data : null;
+  const echoSize = echoPad ? echoPad.size : 0;
+  const echoScale = echoPad ? echoSize / size : 0;
+  // Approximate number of 15-min steps (typical base-prev dt is ~12 min -> scale 1.25 ≈ 1 step)
+  const steps15 = Math.max(0.5, Math.min(4.5, scale * 0.8));
 
   for (let y = 0; y < resPx; y++) {
     // Map pixel center (y + 0.5) / resPx smoothly across [0..dim-1]
@@ -507,7 +525,20 @@ export function advectPaddedNowcastField(
 
       const vTop = v00 + (v10 - v00) * fx;
       const vBot = v01 + (v11 - v01) * fx;
-      const val = Math.round((vTop + (vBot - vTop) * fy) * confidenceDecay);
+      let pixelDecay = confidenceDecay;
+      if (echoData) {
+        const ex = Math.min(echoSize - 1, Math.max(0, Math.round(sx * echoScale)));
+        const ey = Math.min(echoSize - 1, Math.max(0, Math.round(sy * echoScale)));
+        const echoByte = echoData[ey * echoSize + ex];
+        if (echoByte > 0) {
+          // Matches ECHO_TOP_MAX_KFT = 70 in echoTopsDecoder.ts
+          const kft = (echoByte / 255) * 70;
+          const t = kft <= 15 ? 0 : kft >= 32 ? 1 : (kft - 15) / 17;
+          const stepRetention = 0.88 + t * 0.10;
+          pixelDecay = Math.max(0.55, Math.min(0.99, Math.pow(stepRetention, steps15)));
+        }
+      }
+      const val = Math.round((vTop + (vBot - vTop) * fy) * pixelDecay);
       if (val <= 1) continue;
 
       // Intensity-weighted bilinear class voting preserves Rain / Snow / Mix / Freezing Rain cleanly
@@ -535,6 +566,157 @@ export function advectPaddedNowcastField(
       if (w3 > bestW) { bestCls = 3; }
 
       out[rowOut + x] = (bestCls << 6) | Math.min(63, val);
+    }
+  }
+
+  return out;
+}
+
+export interface HrrrBlendBounds {
+  west: number;
+  south: number;
+  east: number;
+  north: number;
+}
+
+// Exact IEM HRRR 4326 raster cutoff (`refd_0060.wld`: -126..-65 lon, 23.2..50.0 lat)
+const HRRR_EDGE_WEST = -126.0;
+const HRRR_EDGE_EAST = -65.0;
+const HRRR_EDGE_SOUTH = 23.2;
+const HRRR_EDGE_NORTH = 50.0;
+const HRRR_EDGE_PAD_DEG = 0.08;
+const HRRR_FEATHER_DEG = 1.8;
+
+function edgeFeather1D(coord: number, minEdge: number, maxEdge: number): number {
+  const dMin = coord - (minEdge + HRRR_EDGE_PAD_DEG);
+  const dMax = maxEdge - HRRR_EDGE_PAD_DEG - coord;
+  const d = Math.min(dMin, dMax);
+  if (d <= 0) return 0;
+  if (d >= HRRR_FEATHER_DEG) return 1;
+  const t = d / HRRR_FEATHER_DEG;
+  return t * t * (3 - 2 * t);
+}
+
+/**
+ * Smoothly blends an advected optical-flow `packedField` with an aligned NOAA HRRR `packedField`
+ * (or clear-sky dissipation inside the HRRR domain when `hrrrField === null && fadeToClear`).
+ *
+ * When `tileBounds` is supplied on a border tile straddling IEM's exact HRRR raster boundary
+ * (`[-126..-65] × [23.2..50.0]`), applies a smooth ~150 km per-pixel cubic feather mask so
+ * blended frames never show a hard rectangular cutoff across Atlantic Canada, northern Canada,
+ * Mexico, or coastal oceans.
+ * Uses weighted intensity blending plus dominant-weight precip-class voting so Rain / Snow /
+ * Mix / Freezing Rain boundaries stay crisp without color-fringe artifacts.
+ */
+export function blendNowcastWithHrrr(
+  flowField: Uint8Array,
+  hrrrField: Uint8Array | null,
+  hrrrWeight: number,
+  fadeToClear = false,
+  tileBounds?: HrrrBlendBounds | null,
+): Uint8Array {
+  const w = Math.max(0, Math.min(1, hrrrWeight));
+  if (w <= 0.001) return flowField;
+  const usableHrrr = hrrrField && hrrrField.length === flowField.length ? hrrrField : null;
+  if (!usableHrrr && !fadeToClear) return flowField;
+
+  const len = flowField.length;
+  const resPx = Math.round(Math.sqrt(len));
+
+  // Fast check: if tileBounds is provided and lies completely inside the unfeathered HRRR core,
+  // skip per-pixel domain masking entirely!
+  let colMask: Float32Array | null = null;
+  let rowMask: Float32Array | null = null;
+  if (tileBounds && resPx * resPx === len) {
+    const coreMinLon = HRRR_EDGE_WEST + HRRR_EDGE_PAD_DEG + HRRR_FEATHER_DEG;
+    const coreMaxLon = HRRR_EDGE_EAST - HRRR_EDGE_PAD_DEG - HRRR_FEATHER_DEG;
+    const coreMinLat = HRRR_EDGE_SOUTH + HRRR_EDGE_PAD_DEG + HRRR_FEATHER_DEG;
+    const coreMaxLat = HRRR_EDGE_NORTH - HRRR_EDGE_PAD_DEG - HRRR_FEATHER_DEG;
+
+    const fullyOutside =
+      tileBounds.east <= HRRR_EDGE_WEST + HRRR_EDGE_PAD_DEG ||
+      tileBounds.west >= HRRR_EDGE_EAST - HRRR_EDGE_PAD_DEG ||
+      tileBounds.north <= HRRR_EDGE_SOUTH + HRRR_EDGE_PAD_DEG ||
+      tileBounds.south >= HRRR_EDGE_NORTH - HRRR_EDGE_PAD_DEG;
+    if (fullyOutside) return flowField;
+
+    const straddlesEdge =
+      tileBounds.west < coreMinLon ||
+      tileBounds.east > coreMaxLon ||
+      tileBounds.south < coreMinLat ||
+      tileBounds.north > coreMaxLat;
+
+    if (straddlesEdge) {
+      colMask = new Float32Array(resPx);
+      rowMask = new Float32Array(resPx);
+      const lonSpan = tileBounds.east - tileBounds.west;
+      for (let x = 0; x < resPx; x++) {
+        const lon = tileBounds.west + ((x + 0.5) / resPx) * lonSpan;
+        colMask[x] = edgeFeather1D(lon, HRRR_EDGE_WEST, HRRR_EDGE_EAST);
+      }
+      // Tile row y=0 is north, y=resPx-1 is south (Mercator Y->lat mapping)
+      const radN = (Math.max(-85, Math.min(85, tileBounds.north)) * Math.PI) / 180;
+      const radS = (Math.max(-85, Math.min(85, tileBounds.south)) * Math.PI) / 180;
+      const myN = (1 - Math.log(Math.tan(radN) + 1 / Math.cos(radN)) / Math.PI) / 2;
+      const myS = (1 - Math.log(Math.tan(radS) + 1 / Math.cos(radS)) / Math.PI) / 2;
+      const mySpan = myS - myN;
+      for (let y = 0; y < resPx; y++) {
+        const my = myN + ((y + 0.5) / resPx) * mySpan;
+        const lat = (Math.atan(Math.sinh(Math.PI * (1 - 2 * my))) * 180) / Math.PI;
+        rowMask[y] = edgeFeather1D(lat, HRRR_EDGE_SOUTH, HRRR_EDGE_NORTH);
+      }
+    }
+  }
+
+  const out = new Uint8Array(len);
+
+  if (!colMask || !rowMask) {
+    const wf = 1 - w;
+    for (let p = 0; p < len; p++) {
+      const pf = flowField[p];
+      const ph = usableHrrr ? usableHrrr[p] : 0;
+      const vf = pf & 63;
+      const vh = ph & 63;
+      if (vf === 0 && vh === 0) continue;
+
+      const wfVal = vf * wf;
+      const whVal = vh * w;
+      const val = Math.round(wfVal + whVal);
+      if (val <= 1) continue;
+
+      const cf = (pf >> 6) & 3;
+      const ch = (ph >> 6) & 3;
+      const cls = whVal > wfVal ? ch : cf;
+      out[p] = (cls << 6) | Math.min(63, val);
+    }
+    return out;
+  }
+
+  for (let y = 0; y < resPx; y++) {
+    const rm = rowMask[y];
+    const rowOff = y * resPx;
+    for (let x = 0; x < resPx; x++) {
+      const p = rowOff + x;
+      const pf = flowField[p];
+      const effW = w * rm * colMask[x];
+      if (effW <= 0.001) {
+        out[p] = pf;
+        continue;
+      }
+      const ph = usableHrrr ? usableHrrr[p] : 0;
+      const vf = pf & 63;
+      const vh = ph & 63;
+      if (vf === 0 && vh === 0) continue;
+
+      const wfVal = vf * (1 - effW);
+      const whVal = vh * effW;
+      const val = Math.round(wfVal + whVal);
+      if (val <= 1) continue;
+
+      const cf = (pf >> 6) & 3;
+      const ch = (ph >> 6) & 3;
+      const cls = whVal > wfVal ? ch : cf;
+      out[p] = (cls << 6) | Math.min(63, val);
     }
   }
 

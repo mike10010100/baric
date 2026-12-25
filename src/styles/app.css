@@ -2554,6 +2554,12 @@ input[type="range"].baric-range:focus-visible {
   border: 1px solid rgba(168, 85, 247, 0.52);
 }
 
+.forecast-pill.is-blend {
+  background: linear-gradient(90deg, rgba(168, 85, 247, 0.2), rgba(99, 102, 241, 0.22));
+  color: var(--purple);
+  border: 1px solid rgba(139, 92, 246, 0.56);
+}
+
 .forecast-pill.is-hrrr {
   background: rgba(99, 102, 241, 0.2);
   color: #6366f1;

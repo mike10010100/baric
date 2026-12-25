@@ -18,9 +18,11 @@ import {
 import {
   PAD_RATIO,
   advectPaddedNowcastField,
+  blendNowcastWithHrrr,
   buildPaddedField,
   encodeFlowToRgba,
   estimatePaddedOpticalFlow,
+  type HrrrBlendBounds,
   type OpticalFlowPrior,
 } from './opticalFlow';
 import type { UpstreamTileTask } from './registry';
@@ -130,6 +132,12 @@ export type TileWorkerRequest =
       decay: number;
       paletteId: PaletteId;
       prior?: OpticalFlowPrior | null;
+      echoTopRing?: Array<Uint8Array | undefined>;
+      echoTopResPx?: number;
+      hrrrField?: Uint8Array | null;
+      hrrrWeight?: number;
+      hrrrFadeToClear?: boolean;
+      tileBounds?: HrrrBlendBounds;
     }
   | {
       type: 'flow';
@@ -378,14 +386,42 @@ self.onmessage = async (ev: MessageEvent<TileWorkerRequest>) => {
 
   if (msg.type === 'nowcast') {
     const padPx = Math.round(msg.resPx * PAD_RATIO);
-    const currPadded = buildPaddedField(msg.currRing, msg.resPx, padPx);
+    const hasAnyCurr = msg.currRing.some(Boolean);
+    const echoTopPadded =
+      msg.echoTopRing && msg.echoTopResPx
+        ? buildPaddedField(
+            msg.echoTopRing,
+            msg.echoTopResPx,
+            Math.round(msg.echoTopResPx * PAD_RATIO),
+          )
+        : null;
+
     let advected: Uint8Array;
-    if (msg.prevRing.some(Boolean)) {
-      const prevPadded = buildPaddedField(msg.prevRing, msg.resPx, padPx);
-      const flow = estimatePaddedOpticalFlow(prevPadded, currPadded, msg.prior);
-      advected = advectPaddedNowcastField(currPadded, flow, msg.scale, msg.decay);
+    if (hasAnyCurr) {
+      const currPadded = buildPaddedField(msg.currRing, msg.resPx, padPx);
+      if (msg.prevRing.some(Boolean)) {
+        const prevPadded = buildPaddedField(msg.prevRing, msg.resPx, padPx);
+        const flow = estimatePaddedOpticalFlow(prevPadded, currPadded, msg.prior);
+        advected = advectPaddedNowcastField(currPadded, flow, msg.scale, msg.decay, {
+          echoTopPadded,
+        });
+      } else {
+        advected = msg.currRing[4]
+          ? new Uint8Array(msg.currRing[4])
+          : new Uint8Array(msg.resPx * msg.resPx);
+      }
     } else {
-      advected = msg.currRing[4] ? new Uint8Array(msg.currRing[4]) : new Uint8Array(msg.resPx * msg.resPx);
+      advected = new Uint8Array(msg.resPx * msg.resPx);
+    }
+
+    if (msg.hrrrWeight && msg.hrrrWeight > 0) {
+      advected = blendNowcastWithHrrr(
+        advected,
+        msg.hrrrField ?? null,
+        msg.hrrrWeight,
+        Boolean(msg.hrrrFadeToClear),
+        msg.tileBounds,
+      );
     }
 
     let anyEcho = false;
