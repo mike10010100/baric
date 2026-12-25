@@ -15,6 +15,7 @@ import {
   sampleStops,
 } from '../data/palettes';
 import { formatUtcTime } from '../providers/registry';
+import type { Level2ScanRef } from '../nexrad/s3Client';
 import type {
   CompositeMode,
   PaletteId,
@@ -46,6 +47,11 @@ interface TimelineDockProps {
   selectedStation: RadarStation | null;
   selectedMoment: SingleSiteProduct;
   singleSiteTimestampMs: number | null;
+  level2Scans: Level2ScanRef[];
+  level2ActiveIndex: number;
+  level2ReadyIndices: number[];
+  level2LoadingScanKey: string | null;
+  onChangeLevel2Index: (idx: number) => void;
 }
 
 export function TimelineDock(props: TimelineDockProps) {
@@ -71,28 +77,43 @@ export function TimelineDock(props: TimelineDockProps) {
     selectedStation,
     selectedMoment,
     singleSiteTimestampMs,
+    level2Scans,
+    level2ActiveIndex,
+    level2ReadyIndices,
+    level2LoadingScanKey,
+    onChangeLevel2Index,
   } = props;
 
   const sliderRef = useRef<HTMLInputElement | null>(null);
-  const maxIdx = Math.max(0, frames.length - 1);
+  const isSingleWsr =
+    proMode && selectedStation !== null && selectedStation.stationType === 'WSR-88D';
+  const useLevel2Timeline = isSingleWsr && level2Scans.length > 0;
+
+  const maxIdx = useLevel2Timeline
+    ? Math.max(0, level2Scans.length - 1)
+    : Math.max(0, frames.length - 1);
+  const currentIdx = useLevel2Timeline
+    ? Math.max(0, Math.min(maxIdx, level2ActiveIndex))
+    : activeIndex;
   const activeFrame = frames[activeIndex];
+  const activeL2Scan = useLevel2Timeline ? level2Scans[currentIdx] : null;
+  const l2ReadySet = new Set(level2ReadyIndices);
 
   useEffect(() => {
     const el = sliderRef.current;
     if (!el) return;
     el.style.setProperty('--attr-min', '0');
     el.style.setProperty('--attr-max', String(Math.max(1, maxIdx)));
-    el.style.setProperty('--control-value', String(activeIndex));
-  }, [activeIndex, maxIdx]);
+    el.style.setProperty('--control-value', String(currentIdx));
+  }, [currentIdx, maxIdx]);
 
-  const isSingleWsr =
-    proMode && selectedStation !== null && selectedStation.stationType === 'WSR-88D';
   const momentSpec = isSingleWsr
     ? getMomentColorSpec(selectedMoment, palette)
     : null;
   const paletteMeta = RADAR_PALETTES[palette];
-  const displayTs =
-    isSingleWsr && singleSiteTimestampMs
+  const displayTs = useLevel2Timeline
+    ? activeL2Scan?.timestampMs ?? singleSiteTimestampMs ?? Date.now()
+    : isSingleWsr && singleSiteTimestampMs
       ? singleSiteTimestampMs
       : activeFrame?.timestampMs ?? Date.now();
 
@@ -106,11 +127,25 @@ export function TimelineDock(props: TimelineDockProps) {
   const hrrrRunShort = activeFrame?.hrrrModelInitIso
     ? formatUtcTime(Date.parse(activeFrame.hrrrModelInitIso))
     : null;
-  const isBuffering = isPlaying && frames.length > 1 && readyCount < Math.min(frames.length, liveIndex + 1);
-  const showResolutionShimmer =
-    !isSingleWsr &&
-    !isPlaying &&
-    (radarQuality === 'loading' || radarQuality === 'sharpening');
+  const isL2Streaming =
+    useLevel2Timeline &&
+    (level2LoadingScanKey !== null || level2ReadyIndices.length < level2Scans.length);
+  const isBuffering = useLevel2Timeline
+    ? isPlaying && level2ReadyIndices.length < 2
+    : isPlaying && frames.length > 1 && readyCount < Math.min(frames.length, liveIndex + 1);
+  const showResolutionShimmer = useLevel2Timeline
+    ? level2LoadingScanKey !== null
+    : !isSingleWsr &&
+      !isPlaying &&
+      (radarQuality === 'loading' || radarQuality === 'sharpening');
+
+  const handleSelectIdx = (nextIdx: number) => {
+    if (useLevel2Timeline) {
+      onChangeLevel2Index(nextIdx);
+    } else {
+      onChangeIndex(nextIdx);
+    }
+  };
 
   const showWinterLegend =
     !isSingleWsr &&
@@ -133,9 +168,11 @@ export function TimelineDock(props: TimelineDockProps) {
         role="progressbar"
         aria-hidden={!showResolutionShimmer}
         aria-label={
-          radarQuality === 'loading'
-            ? 'Loading radar tiles'
-            : 'Sharpening radar to 512px HD'
+          useLevel2Timeline
+            ? `Buffering NEXRAD Level II scans (${level2ReadyIndices.length} of ${level2Scans.length} ready)`
+            : radarQuality === 'loading'
+              ? 'Loading radar tiles'
+              : 'Sharpening radar to 512px HD'
         }
       >
         <div className="dock-progress-shimmer" />
@@ -153,14 +190,20 @@ export function TimelineDock(props: TimelineDockProps) {
             onClick={onTogglePlay}
             aria-label={isPlaying ? 'Pause radar loop' : 'Play radar loop'}
             title={
-              isBuffering
-                ? `Buffering radar frames (${readyCount}/${frames.length})…`
-                : isPlaying
-                  ? 'Pause (Space)'
-                  : 'Play loop (Space)'
+              useLevel2Timeline
+                ? isBuffering
+                  ? `Buffering ${selectedStation?.id} Level II loop (${level2ReadyIndices.length}/${level2Scans.length})…`
+                  : isPlaying
+                    ? 'Pause Level II polar loop (Space)'
+                    : `Play ${selectedStation?.id} 60 FPS Level II loop (Space)`
+                : isBuffering
+                  ? `Buffering radar frames (${readyCount}/${frames.length})…`
+                  : isPlaying
+                    ? 'Pause (Space)'
+                    : 'Play loop (Space)'
             }
           >
-            {isBuffering && readyCount < 3 ? (
+            {isBuffering && (useLevel2Timeline ? level2ReadyIndices.length < 2 : readyCount < 3) ? (
               <Loader2 size={16} className="spin" />
             ) : isPlaying ? (
               <Pause size={16} />
@@ -173,9 +216,9 @@ export function TimelineDock(props: TimelineDockProps) {
             type="button"
             className="icon-mini-btn"
             onClick={() =>
-              onChangeIndex(activeIndex <= 0 ? maxIdx : activeIndex - 1)
+              handleSelectIdx(currentIdx <= 0 ? maxIdx : currentIdx - 1)
             }
-            aria-label="Previous radar frame"
+            aria-label={useLevel2Timeline ? 'Previous Level II scan' : 'Previous radar frame'}
             title="Step back (←)"
           >
             <ChevronLeft size={16} />
@@ -185,9 +228,9 @@ export function TimelineDock(props: TimelineDockProps) {
             type="button"
             className="icon-mini-btn"
             onClick={() =>
-              onChangeIndex(activeIndex >= maxIdx ? 0 : activeIndex + 1)
+              handleSelectIdx(currentIdx >= maxIdx ? 0 : currentIdx + 1)
             }
-            aria-label="Next radar frame"
+            aria-label={useLevel2Timeline ? 'Next Level II scan' : 'Next radar frame'}
             title="Step forward (→)"
           >
             <ChevronRight size={16} />
@@ -207,24 +250,43 @@ export function TimelineDock(props: TimelineDockProps) {
             min={0}
             max={maxIdx}
             step={1}
-            value={activeIndex}
-            aria-label="Radar time scrubber"
-            aria-valuetext={
-              activeFrame
-                ? `${activeFrame.label} (${formatUtcTime(activeFrame.timestampMs)})`
-                : 'Live'
+            value={currentIdx}
+            aria-label={
+              useLevel2Timeline
+                ? `${selectedStation?.id} NEXRAD Level II scan scrubber`
+                : 'Radar time scrubber'
             }
-            onChange={(e) => onChangeIndex(Number(e.target.value))}
+            aria-valuetext={
+              useLevel2Timeline && activeL2Scan
+                ? `${selectedStation?.id} ${activeL2Scan.label} (${l2ReadySet.has(currentIdx) ? 'buffered' : 'loading'})`
+                : activeFrame
+                  ? `${activeFrame.label} (${formatUtcTime(activeFrame.timestampMs)})`
+                  : 'Live'
+            }
+            onChange={(e) => handleSelectIdx(Number(e.target.value))}
           />
           <div className="frame-ticks" aria-hidden="true">
-            {frames.map((f, idx) => (
-              <span
-                key={f.id}
-                className={`frame-tick ${idx === activeIndex ? 'is-active' : ''} ${
-                  futureEnabled && idx === liveIndex ? 'is-now-divider' : ''
-                } ${f.kind !== 'observed' ? 'is-forecast' : ''}`}
-              />
-            ))}
+            {useLevel2Timeline
+              ? level2Scans.map((sc, idx) => {
+                  const isReady = l2ReadySet.has(idx);
+                  const isLoading = level2LoadingScanKey === sc.key;
+                  return (
+                    <span
+                      key={sc.key}
+                      className={`frame-tick is-l2-dot ${
+                        isReady ? 'is-ready' : isLoading ? 'is-loading' : 'is-pending'
+                      } ${idx === currentIdx ? 'is-active' : ''}`}
+                    />
+                  );
+                })
+              : frames.map((f, idx) => (
+                  <span
+                    key={f.id}
+                    className={`frame-tick ${idx === activeIndex ? 'is-active' : ''} ${
+                      futureEnabled && idx === liveIndex ? 'is-now-divider' : ''
+                    } ${f.kind !== 'observed' ? 'is-forecast' : ''}`}
+                  />
+                ))}
           </div>
         </div>
 
@@ -240,7 +302,37 @@ export function TimelineDock(props: TimelineDockProps) {
             <span className="time-utc">{formatUtcTime(displayTs)}</span>
           </div>
           <div className="timeline-status-slot">
-            {isBuffering ? (
+            {useLevel2Timeline ? (
+              isL2Streaming ? (
+                <span
+                  className="buffer-pill"
+                  title={`Buffering NOAA S3 Level II volume scans (${level2ReadyIndices.length} of ${level2Scans.length} ready)`}
+                >
+                  <Loader2 size={10} className="spin" aria-hidden="true" />
+                  L2 {level2ReadyIndices.length}/{level2Scans.length}
+                </span>
+              ) : currentIdx === level2Scans.length - 1 ? (
+                <>
+                  <span className="live-pill">LIVE</span>
+                  <span
+                    className="quality-pill is-hd"
+                    title={`${level2Scans.length} NEXRAD Level II volume scans cached for 60 FPS playback`}
+                  >
+                    L2
+                  </span>
+                </>
+              ) : (
+                <>
+                  <span className="delta-pill">-{minsDelta}m</span>
+                  <span
+                    className="quality-pill is-hd"
+                    title={`${level2Scans.length} NEXRAD Level II volume scans cached for 60 FPS playback`}
+                  >
+                    L2
+                  </span>
+                </>
+              )
+            ) : isBuffering ? (
               <span className="buffer-pill" title="Buffering historical radar frames">
                 <Loader2 size={10} className="spin" />
                 {readyCount}/{frames.length}

@@ -7,7 +7,22 @@ export type WorkerRequest =
       type: 'load-station';
       requestId: number;
       stationId: string;
-      scanKey?: string;
+      maxScans?: number;
+      compactMobile?: boolean;
+      initialScanKey?: string;
+      cachedKeys?: string[];
+    }
+  | {
+      type: 'prioritize-scan';
+      requestId: number;
+      scanKey: string;
+    }
+  | {
+      type: 'set-paused';
+      paused: boolean;
+    }
+  | {
+      type: 'cancel';
     };
 
 export type WorkerResponse =
@@ -18,10 +33,35 @@ export type WorkerResponse =
       scans?: Level2ScanRef[];
     }
   | {
+      type: 'scans';
+      requestId: number;
+      stationId: string;
+      scans: Level2ScanRef[];
+    }
+  | {
+      type: 'scan-loading';
+      requestId: number;
+      scanKey: string;
+    }
+  | {
       type: 'volume';
       requestId: number;
+      stationId: string;
+      scanKey: string;
       volume: Level2Volume;
       scans: Level2ScanRef[];
+      isInitial: boolean;
+    }
+  | {
+      type: 'scan-error';
+      requestId: number;
+      scanKey: string;
+      message: string;
+    }
+  | {
+      type: 'loop-complete';
+      requestId: number;
+      stationId: string;
     }
   | {
       type: 'error';
@@ -29,68 +69,271 @@ export type WorkerResponse =
       message: string;
     };
 
-let activeController: AbortController | null = null;
+interface ActiveSession {
+  requestId: number;
+  stationId: string;
+  controller: AbortController;
+  pendingQueue: Level2ScanRef[];
+  urgentKeys: Set<string>;
+}
+
+let activeSession: ActiveSession | null = null;
+let bgPaused = false;
+let resumeResolvers: Array<() => void> = [];
+
+function wakePausedWaiters(): void {
+  const waiters = resumeResolvers;
+  resumeResolvers = [];
+  for (const resolve of waiters) resolve();
+}
+
+function waitUntilResumedOrUrgent(session: ActiveSession): Promise<void> {
+  if (!bgPaused || session.controller.signal.aborted || session.urgentKeys.size > 0) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    const onAbort = () => resolve();
+    session.controller.signal.addEventListener('abort', onAbort, { once: true });
+    resumeResolvers.push(() => {
+      session.controller.signal.removeEventListener('abort', onAbort);
+      resolve();
+    });
+  });
+}
+
+function cancelActiveSession(): void {
+  if (activeSession) {
+    activeSession.controller.abort();
+    activeSession = null;
+  }
+  wakePausedWaiters();
+}
+
+async function fetchScanBuffer(
+  scan: Level2ScanRef,
+  signal: AbortSignal,
+): Promise<ArrayBuffer> {
+  const res = await fetch(scan.url, { mode: 'cors', signal });
+  if (!res.ok) {
+    throw new Error(`Failed downloading scan (${res.status})`);
+  }
+  return res.arrayBuffer();
+}
+
+function collectTransferables(volume: Level2Volume): Transferable[] {
+  const transferables: Transferable[] = [];
+  for (const tilt of volume.tilts) {
+    transferables.push(tilt.azimuths.buffer);
+    for (const slice of Object.values(tilt.moments)) {
+      if (slice) transferables.push(slice.raw.buffer);
+    }
+  }
+  return transferables;
+}
 
 self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
   const msg = event.data;
+
+  if (msg.type === 'cancel') {
+    cancelActiveSession();
+    return;
+  }
+
+  if (msg.type === 'set-paused') {
+    bgPaused = msg.paused;
+    if (!bgPaused) wakePausedWaiters();
+    return;
+  }
+
+  if (msg.type === 'prioritize-scan') {
+    if (!activeSession || activeSession.requestId !== msg.requestId) return;
+    const idx = activeSession.pendingQueue.findIndex((s) => s.key === msg.scanKey);
+    if (idx > 0) {
+      const [item] = activeSession.pendingQueue.splice(idx, 1);
+      activeSession.pendingQueue.unshift(item);
+    }
+    if (idx >= 0) {
+      activeSession.urgentKeys.add(msg.scanKey);
+      wakePausedWaiters();
+    }
+    return;
+  }
+
   if (msg.type !== 'load-station') return;
 
-  if (activeController) {
-    activeController.abort();
-  }
+  cancelActiveSession();
   const controller = new AbortController();
-  activeController = controller;
-  const { requestId, stationId, scanKey } = msg;
+  const { requestId, stationId, initialScanKey, compactMobile } = msg;
+  const maxScans = Math.max(2, Math.min(10, msg.maxScans ?? 8));
+  const cachedSet = new Set(msg.cachedKeys ?? []);
+
+  const session: ActiveSession = {
+    requestId,
+    stationId,
+    controller,
+    pendingQueue: [],
+    urgentKeys: new Set(),
+  };
+  activeSession = session;
 
   try {
-    post({ type: 'progress', requestId, stage: `Querying NOAA S3 for ${stationId}…` });
-    const scans = await listRecentLevel2Scans(stationId, 8, controller.signal);
+    post({
+      type: 'progress',
+      requestId,
+      stage: `Querying NOAA S3 for ${stationId}…`,
+    });
+
+    const scans = await listRecentLevel2Scans(stationId, maxScans, controller.signal);
+    if (controller.signal.aborted) return;
+
     if (scans.length === 0) {
       throw new Error(`No recent NEXRAD Level II scans found for ${stationId}`);
     }
 
-    const target = scanKey
-      ? scans.find((s) => s.key === scanKey) ?? scans[scans.length - 1]
+    post({ type: 'scans', requestId, stationId, scans });
+
+    // Determine initial display scan (requested scan or latest)
+    const initialScan = initialScanKey
+      ? scans.find((s) => s.key === initialScanKey) ?? scans[scans.length - 1]
       : scans[scans.length - 1];
 
-    const sizeMb = (target.size / (1024 * 1024)).toFixed(1);
-    post({
-      type: 'progress',
-      requestId,
-      stage: `Streaming ${stationId} ${target.label} (${sizeMb} MB)…`,
-      scans,
-    });
-
-    const res = await fetch(target.url, { mode: 'cors', signal: controller.signal });
-    if (!res.ok) {
-      throw new Error(`Failed downloading scan (${res.status})`);
+    // Queue uncached scans: initial scan first, then newest-to-oldest so the
+    // contiguous playhead range anchored at the latest scan expands immediately!
+    const ordered: Level2ScanRef[] = [];
+    if (!cachedSet.has(initialScan.key)) {
+      ordered.push(initialScan);
+      session.urgentKeys.add(initialScan.key);
     }
-    const buf = await res.arrayBuffer();
-    if (controller.signal.aborted) return;
+    for (let i = scans.length - 1; i >= 0; i--) {
+      const sc = scans[i];
+      if (sc.key === initialScan.key || cachedSet.has(sc.key)) continue;
+      ordered.push(sc);
+    }
+    session.pendingQueue = ordered;
 
-    post({
-      type: 'progress',
-      requestId,
-      stage: `Decoding BZip2 + Message 31 sweeps…`,
-      scans,
-    });
+    // 1-ahead fetch pipeline: while JS decodes BZip2 + Msg31 for scan N, the browser
+    // network thread downloads scan N-1 (strictly 1 active HTTP download at a time!).
+    const prefetched = new Map<string, Promise<ArrayBuffer>>();
+    let decodedCount = cachedSet.size;
+    let isFirstPending = !cachedSet.has(initialScan.key);
 
-    const volume = parseNexradLevel2(buf, stationId, target.key);
-    if (controller.signal.aborted) return;
+    while (session.pendingQueue.length > 0) {
+      if (controller.signal.aborted) return;
 
-    // Collect transferable Float32Array buffers for zero-copy handoff to main thread
-    const transferables: Transferable[] = [];
-    for (const tilt of volume.tilts) {
-      transferables.push(tilt.azimuths.buffer);
-      for (const slice of Object.values(tilt.moments)) {
-        if (slice) transferables.push(slice.values.buffer);
+      const peek = session.pendingQueue[0];
+      if (!isFirstPending && !session.urgentKeys.has(peek.key) && bgPaused) {
+        await waitUntilResumedOrUrgent(session);
+        if (controller.signal.aborted) return;
       }
+
+      const target = session.pendingQueue.shift();
+      if (!target) break;
+      const isInitial = isFirstPending && target.key === initialScan.key;
+      session.urgentKeys.delete(target.key);
+
+      post({ type: 'scan-loading', requestId, scanKey: target.key });
+      if (isInitial) {
+        const sizeMb = (target.size / (1024 * 1024)).toFixed(1);
+        post({
+          type: 'progress',
+          requestId,
+          stage: `Streaming ${stationId} ${target.label} (${sizeMb} MB)…`,
+          scans,
+        });
+      }
+
+      let buf: ArrayBuffer;
+      try {
+        const existingPromise = prefetched.get(target.key);
+        if (existingPromise) {
+          prefetched.delete(target.key);
+          buf = await existingPromise;
+        } else {
+          buf = await fetchScanBuffer(target, controller.signal);
+        }
+      } catch (fetchErr) {
+        if (controller.signal.aborted) return;
+        const message =
+          fetchErr instanceof Error ? fetchErr.message : 'Scan download failed';
+        if (isInitial && decodedCount === 0) {
+          throw new Error(message);
+        }
+        post({ type: 'scan-error', requestId, scanKey: target.key, message });
+        isFirstPending = false;
+        continue;
+      }
+
+      if (controller.signal.aborted) return;
+
+      if (isInitial) {
+        post({
+          type: 'progress',
+          requestId,
+          stage: `Decoding BZip2 + Message 31 sweeps…`,
+          scans,
+        });
+      }
+
+      // Kick off 1-ahead network fetch for the next queued scan while decoding this scan
+      const nextUp = session.pendingQueue[0];
+      if (
+        nextUp &&
+        !bgPaused &&
+        prefetched.size === 0 &&
+        !prefetched.has(nextUp.key)
+      ) {
+        const nextPromise = fetchScanBuffer(nextUp, controller.signal);
+        // Prevent unhandled rejection if session cancels or prioritizes another scan
+        nextPromise.catch(() => {});
+        prefetched.set(nextUp.key, nextPromise);
+      }
+
+      let volume: Level2Volume;
+      try {
+        // Keep full elevation stack on desktop initial scan (ready for M9 vertical cross-sections);
+        // keep selectable tilts (<= 5.5°) + 8-bit compacted moments on historical loop scans & mobile
+        // to stay well within mobile RAM budgets (~15 MB/scan vs ~46 MB raw).
+        const parseOpts =
+          compactMobile || !isInitial
+            ? { maxElevationDeg: 5.5, compact16Bit: true }
+            : undefined;
+        volume = parseNexradLevel2(buf, stationId, target.key, parseOpts);
+      } catch (parseErr) {
+        if (controller.signal.aborted) return;
+        const message =
+          parseErr instanceof Error ? parseErr.message : 'NEXRAD decode error';
+        if (isInitial && decodedCount === 0) {
+          throw new Error(message);
+        }
+        post({ type: 'scan-error', requestId, scanKey: target.key, message });
+        isFirstPending = false;
+        continue;
+      }
+
+      if (controller.signal.aborted) return;
+      decodedCount++;
+      const transferables = collectTransferables(volume);
+      (self as unknown as Worker).postMessage(
+        {
+          type: 'volume',
+          requestId,
+          stationId,
+          scanKey: target.key,
+          volume,
+          scans,
+          isInitial,
+        } satisfies WorkerResponse,
+        transferables,
+      );
+      isFirstPending = false;
+
+      // Yield briefly between background decodes so incoming prioritize/cancel messages run promptly
+      await new Promise((r) => setTimeout(r, 0));
     }
 
-    (self as unknown as Worker).postMessage(
-      { type: 'volume', requestId, volume, scans } satisfies WorkerResponse,
-      transferables,
-    );
+    if (!controller.signal.aborted) {
+      post({ type: 'loop-complete', requestId, stationId });
+    }
   } catch (err) {
     if (controller.signal.aborted) return;
     const message = err instanceof Error ? err.message : 'Unknown NEXRAD decode error';

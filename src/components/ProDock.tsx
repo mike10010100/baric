@@ -7,6 +7,8 @@ import {
   Layers,
   Loader2,
   PanelLeftClose,
+  Pause,
+  Play,
   Radio,
   Radar,
   Ruler,
@@ -64,8 +66,13 @@ interface ProDockProps {
   onSelectStation: (station: RadarStation | null) => void;
   level2Volume: Level2Volume | null;
   level2Scans: Level2ScanRef[];
+  level2Volumes: Record<string, Level2Volume>;
+  level2ActiveIndex: number;
+  level2LoadingScanKey: string | null;
   level2Status: string | null;
   level2Error: string | null;
+  isPlaying: boolean;
+  onTogglePlay: () => void;
   onSelectScanKey: (key: string) => void;
   selectedMoment: SingleSiteProduct;
   onSelectMoment: (m: SingleSiteProduct) => void;
@@ -122,8 +129,13 @@ export function ProDock(props: ProDockProps) {
     onSelectStation,
     level2Volume,
     level2Scans,
+    level2Volumes,
+    level2ActiveIndex,
+    level2LoadingScanKey,
     level2Status,
     level2Error,
+    isPlaying,
+    onTogglePlay,
     onSelectScanKey,
     selectedMoment,
     onSelectMoment,
@@ -418,25 +430,81 @@ export function ProDock(props: ProDockProps) {
                   </>
                 )}
 
-                {/* Recent S3 Volume Scans */}
-                {level2Scans.length > 1 && (
-                  <>
-                    <div className="pro-sublabel">NOAA S3 Volume Scan</div>
-                    <select
-                      className="scan-select"
-                      aria-label="Select NEXRAD Level II scan time"
-                      value={level2Volume?.scanKey ?? level2Scans[level2Scans.length - 1]?.key}
-                      onChange={(e) => onSelectScanKey(e.target.value)}
-                    >
-                      {[...level2Scans].reverse().map((sc, i) => (
-                        <option key={sc.key} value={sc.key}>
-                          {sc.label} {i === 0 ? '(Latest)' : ''} ·{' '}
-                          {(sc.size / 1048576).toFixed(1)} MB
-                        </option>
-                      ))}
-                    </select>
-                  </>
-                )}
+                {/* Recent S3 Volume Scans & Loop Buffer */}
+                {level2Scans.length > 1 && (() => {
+                  const readyCount = level2Scans.filter((sc) => Boolean(level2Volumes[sc.key])).length;
+                  const activeKey =
+                    level2Scans[level2ActiveIndex]?.key ??
+                    level2Volume?.scanKey ??
+                    level2Scans[level2Scans.length - 1]?.key;
+                  return (
+                    <>
+                      <div className="l2-loop-head">
+                        <div className="pro-sublabel" style={{ marginTop: 0 }}>
+                          Level II Loop ({readyCount}/{level2Scans.length})
+                        </div>
+                        <button
+                          type="button"
+                          className={`l2-loop-btn ${isPlaying ? 'is-playing' : ''}`}
+                          onClick={onTogglePlay}
+                          disabled={readyCount < 2}
+                          title={
+                            readyCount < 2
+                              ? 'Waiting for at least 2 decoded Level II scans…'
+                              : isPlaying
+                                ? 'Pause 60 FPS polar loop (Space)'
+                                : 'Play 60 FPS polar loop (Space)'
+                          }
+                        >
+                          {isPlaying ? <Pause size={11} /> : <Play size={11} />}
+                          <span>{isPlaying ? 'Pause' : 'Play'}</span>
+                        </button>
+                      </div>
+                      <div
+                        className="l2-buffer-dots"
+                        role="status"
+                        aria-label={`${readyCount} of ${level2Scans.length} NEXRAD Level II scans buffered`}
+                      >
+                        {level2Scans.map((sc, idx) => {
+                          const isReady = Boolean(level2Volumes[sc.key]);
+                          const isLoading = level2LoadingScanKey === sc.key;
+                          const isActive = idx === level2ActiveIndex;
+                          return (
+                            <button
+                              key={sc.key}
+                              type="button"
+                              className={`l2-buf-seg ${
+                                isReady ? 'is-ready' : isLoading ? 'is-loading' : 'is-pending'
+                              } ${isActive ? 'is-active' : ''}`}
+                              onClick={() => onSelectScanKey(sc.key)}
+                              title={`${sc.label} · ${
+                                isReady ? 'Buffered' : isLoading ? 'Streaming…' : 'Queued'
+                              }`}
+                              aria-label={`Jump to ${sc.label} scan (${isReady ? 'buffered' : 'queued'})`}
+                            />
+                          );
+                        })}
+                      </div>
+                      <select
+                        className="scan-select"
+                        aria-label="Select NEXRAD Level II scan time"
+                        value={activeKey}
+                        onChange={(e) => onSelectScanKey(e.target.value)}
+                      >
+                        {[...level2Scans].reverse().map((sc, i) => {
+                          const cached = Boolean(level2Volumes[sc.key]);
+                          return (
+                            <option key={sc.key} value={sc.key}>
+                              {cached ? '● ' : '○ '}
+                              {sc.label} {i === 0 ? '(Latest)' : ''} ·{' '}
+                              {(sc.size / 1048576).toFixed(1)} MB
+                            </option>
+                          );
+                        })}
+                      </select>
+                    </>
+                  );
+                })()}
               </>
             ) : (
               <>

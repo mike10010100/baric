@@ -99,8 +99,13 @@ export interface Level2MomentSlice {
   scale: number;
   offset: number;
   dataWordSize: 8 | 16;
-  /** Row-major array [radialIndex * gateCount + gateIndex], raw scaled float or NaN for below-threshold/RF */
-  values: Float32Array;
+  /**
+   * Compact row-major raw NEXRAD gate values [radialIndex * gateCount + gateIndex].
+   * 0 = below threshold, 1 = range-folded (RF), >= 2 = (raw - offset) / scale.
+   * Uses Uint8Array (8-bit moments: REF/VEL/RHO/ZDR/SW) or Uint16Array (16-bit: PHI)
+   * for ~4x lower RAM and zero-copy Web Worker transfer across multi-scan loops.
+   */
+  raw: Uint8Array | Uint16Array;
   minVal: number;
   maxVal: number;
 }

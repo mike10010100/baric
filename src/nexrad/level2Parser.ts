@@ -23,7 +23,17 @@ interface RawRadialMoment {
   scale: number;
   offset: number;
   dataWordSize: 8 | 16;
-  values: Float32Array;
+  raw: Uint8Array | Uint16Array;
+}
+
+/**
+ * Decodes a single compact raw NEXRAD Level II gate to physical units (dBZ, m/s, CC, dB, etc.),
+ * returning NaN for below-threshold (0) or range-folded (1) sentinel codes.
+ */
+export function readSliceGate(slice: Level2MomentSlice, index: number): number {
+  const code = slice.raw[index];
+  if (code <= 1) return Number.NaN;
+  return (code - slice.offset) / (slice.scale || 1);
 }
 
 interface RawRadial {
@@ -42,17 +52,26 @@ function readAscii(view: DataView, offset: number, length: number): string {
   return out;
 }
 
+export interface ParseLevel2Options {
+  /** Skip elevation sweeps above this angle (deg) to reduce memory on historical loop scans & mobile. */
+  maxElevationDeg?: number;
+  /** Down-quantize 16-bit moments (e.g. PHI) to 8-bit Uint8Array (matches 256-entry GPU LUT, halves RAM). */
+  compact16Bit?: boolean;
+}
+
 /**
  * Parses a full NOAA NEXRAD Level II Archive2 (.V06 / AR2V0006..0008) binary volume scan
  * directly in the browser or Web Worker per NOAA ICD 2620010.
  *
- * Extracts all Message Type 31 high-resolution radials and moments (REF, VEL, RHO/CC, ZDR, SW, PHI)
- * grouped by elevation sweep and sorted cleanly by azimuth [0..360°).
+ * Extracts Message Type 31 high-resolution radials and moments (REF, VEL, RHO/CC, ZDR, SW, PHI)
+ * grouped by elevation sweep, sorted cleanly by azimuth [0..360°), and pruned of unreachable
+ * split-cut duplicates for mobile-safe multi-scan loop memory.
  */
 export function parseNexradLevel2(
   buffer: ArrayBuffer,
   fallbackStationId: string,
   scanKey: string,
+  options?: ParseLevel2Options,
 ): Level2Volume {
   const bytes = new Uint8Array(buffer);
   const view = new DataView(buffer);
@@ -109,7 +128,11 @@ export function parseNexradLevel2(
       blockBytes = rawBlock;
     }
 
-    const foundVcp = parseLdmBlock(blockBytes, radialsByElev);
+    const foundVcp = parseLdmBlock(
+      blockBytes,
+      radialsByElev,
+      options?.maxElevationDeg,
+    );
     if (foundVcp !== null && vcp === null) vcp = foundVcp;
   }
 
@@ -168,39 +191,100 @@ export function parseNexradLevel2(
     const availableMoments: SingleSiteProduct[] = [];
 
     for (const [momentKey, meta] of momentMeta.entries()) {
-      const matrix = new Float32Array(radialCount * meta.gateCount);
-      matrix.fill(Number.NaN);
-      let minVal = Infinity;
-      let maxVal = -Infinity;
+      const totalGates = radialCount * meta.gateCount;
+      const matrix =
+        meta.dataWordSize === 16
+          ? new Uint16Array(totalGates)
+          : new Uint8Array(totalGates);
+      const maxCode = meta.dataWordSize === 16 ? 65535 : 255;
+      let minRaw = maxCode + 1;
+      let maxRaw = -1;
 
       for (let r = 0; r < radialCount; r++) {
         const m = radials[r].moments.find((item) => item.moment === momentKey);
         if (!m) continue;
         const copyLen = Math.min(m.gateCount, meta.gateCount);
         const rowOffset = r * meta.gateCount;
-        for (let g = 0; g < copyLen; g++) {
-          const val = m.values[g];
-          if (!Number.isNaN(val)) {
-            matrix[rowOffset + g] = val;
-            if (val < minVal) minVal = val;
-            if (val > maxVal) maxVal = val;
+        const sameEncoding =
+          m.scale === meta.scale &&
+          m.offset === meta.offset &&
+          m.dataWordSize === meta.dataWordSize;
+
+        if (sameEncoding) {
+          matrix.set(m.raw.subarray(0, copyLen), rowOffset);
+          for (let g = 0; g < copyLen; g++) {
+            const code = m.raw[g];
+            if (code > 1) {
+              if (code < minRaw) minRaw = code;
+              if (code > maxRaw) maxRaw = code;
+            }
+          }
+        } else {
+          const invSrcScale = m.scale !== 0 ? 1 / m.scale : 1;
+          for (let g = 0; g < copyLen; g++) {
+            const srcCode = m.raw[g];
+            if (srcCode <= 1) continue;
+            const val = (srcCode - m.offset) * invSrcScale;
+            const remapped = Math.max(
+              2,
+              Math.min(maxCode, Math.round(val * meta.scale + meta.offset)),
+            );
+            matrix[rowOffset + g] = remapped;
+            if (remapped < minRaw) minRaw = remapped;
+            if (remapped > maxRaw) maxRaw = remapped;
           }
         }
       }
 
-      if (minVal <= maxVal) {
-        moments[momentKey] = {
-          moment: momentKey,
-          gateCount: meta.gateCount,
-          firstGateM: meta.firstGateM,
-          gateSizeM: meta.gateSizeM,
-          scale: meta.scale,
-          offset: meta.offset,
-          dataWordSize: meta.dataWordSize,
-          values: matrix,
-          minVal,
-          maxVal,
-        };
+      if (minRaw <= maxRaw) {
+        const invMetaScale = meta.scale !== 0 ? 1 / meta.scale : 1;
+        const vA = (minRaw - meta.offset) * invMetaScale;
+        const vB = (maxRaw - meta.offset) * invMetaScale;
+        const minVal = Math.min(vA, vB);
+        const maxVal = Math.max(vA, vB);
+
+        if (options?.compact16Bit && meta.dataWordSize === 16) {
+          // Quantize 16-bit moment into 8-bit [2..255] linearly across [minVal..maxVal]
+          // (matches 256-entry GPU color LUT precision while cutting memory by 50%)
+          const span = maxVal - minVal || 1;
+          const qScale = 253 / span;
+          const qOffset = 2 - minVal * qScale;
+          const compacted = new Uint8Array(totalGates);
+          for (let i = 0; i < totalGates; i++) {
+            const code = matrix[i];
+            if (code <= 1) continue;
+            const val = (code - meta.offset) * invMetaScale;
+            compacted[i] = Math.max(
+              2,
+              Math.min(255, Math.round(val * qScale + qOffset)),
+            );
+          }
+          moments[momentKey] = {
+            moment: momentKey,
+            gateCount: meta.gateCount,
+            firstGateM: meta.firstGateM,
+            gateSizeM: meta.gateSizeM,
+            scale: qScale,
+            offset: qOffset,
+            dataWordSize: 8,
+            raw: compacted,
+            minVal,
+            maxVal,
+          };
+        } else {
+          moments[momentKey] = {
+            moment: momentKey,
+            gateCount: meta.gateCount,
+            firstGateM: meta.firstGateM,
+            gateSizeM: meta.gateSizeM,
+            scale: meta.scale,
+            offset: meta.offset,
+            dataWordSize: meta.dataWordSize,
+            raw: matrix,
+            minVal,
+            maxVal,
+          };
+        }
         availableMoments.push(momentKey);
       }
     }
@@ -226,13 +310,53 @@ export function parseNexradLevel2(
     throw new Error('No Message Type 31 sweeps decoded in this scan');
   }
 
+  // Prune redundant split-cut moment copies that selectSweepForMoment never selects
+  // (e.g. shorter-range REF/ZDR/RHO/PHI duplicated on the Doppler cut at the same elevation).
+  const prunedTilts = pruneSplitCutDuplicates(tilts);
+
   return {
     stationId,
     scanKey,
     timestampMs,
     vcp,
-    tilts,
+    tilts: prunedTilts,
   };
+}
+
+function pruneSplitCutDuplicates(tilts: Level2Tilt[]): Level2Tilt[] {
+  const groups: Level2Tilt[][] = [];
+  for (const tilt of tilts) {
+    const group = groups.find(
+      (g) => Math.abs(g[0].elevationDeg - tilt.elevationDeg) < 0.18,
+    );
+    if (group) group.push(tilt);
+    else groups.push([tilt]);
+  }
+
+  const allMoments: SingleSiteProduct[] = ['REF', 'VEL', 'RHO', 'ZDR', 'SW', 'PHI'];
+  for (const group of groups) {
+    if (group.length <= 1) continue;
+    for (const moment of allMoments) {
+      const candidates = group.filter((t) => Boolean(t.moments[moment]));
+      if (candidates.length <= 1) continue;
+      const winner =
+        moment === 'VEL' || moment === 'SW'
+          ? [...candidates].sort((a, b) => (b.nyquistMs ?? 0) - (a.nyquistMs ?? 0))[0]
+          : [...candidates].sort(
+              (a, b) =>
+                (b.moments[moment]?.gateCount ?? 0) -
+                (a.moments[moment]?.gateCount ?? 0),
+            )[0];
+      for (const tilt of candidates) {
+        if (tilt !== winner) {
+          delete tilt.moments[moment];
+          tilt.availableMoments = tilt.availableMoments.filter((m) => m !== moment);
+        }
+      }
+    }
+  }
+
+  return tilts.filter((t) => t.availableMoments.length > 0);
 }
 
 /**
@@ -293,6 +417,7 @@ export function selectSweepForMoment(
 function parseLdmBlock(
   blockBytes: Uint8Array,
   radialsByElev: Map<number, RawRadial[]>,
+  maxElevationDeg?: number,
 ): number | null {
   const view = new DataView(
     blockBytes.buffer,
@@ -318,6 +443,16 @@ function parseLdmBlock(
       const elevationNumber = view.getUint8(payloadBase + 22);
       const elevationDeg = view.getFloat32(payloadBase + 24, false);
       const blockCount = view.getUint16(payloadBase + 30, false);
+
+      // Skip high-angle tilts early when parsing compact loop/mobile volumes
+      if (
+        maxElevationDeg !== undefined &&
+        Number.isFinite(elevationDeg) &&
+        elevationDeg > maxElevationDeg + 0.35
+      ) {
+        pos += totalBytes;
+        continue;
+      }
 
       let nyquistMs: number | null = null;
       const moments: RawRadialMoment[] = [];
@@ -353,27 +488,15 @@ function parseLdmBlock(
           const dataStart = blockOff + 28;
           if (dataStart + gateCount * bytesPerGate > pos + totalBytes) continue;
 
-          const values = new Float32Array(gateCount);
-          const invScale = scale !== 0 ? 1 / scale : 1;
-
+          let raw: Uint8Array | Uint16Array;
           if (dataWordSize === 8) {
-            for (let g = 0; g < gateCount; g++) {
-              const raw = view.getUint8(dataStart + g);
-              if (raw <= 1) {
-                values[g] = Number.NaN;
-              } else {
-                values[g] = (raw - offset) * invScale;
-              }
-            }
+            raw = blockBytes.slice(dataStart, dataStart + gateCount);
           } else {
+            const u16 = new Uint16Array(gateCount);
             for (let g = 0; g < gateCount; g++) {
-              const raw = view.getUint16(dataStart + g * 2, false);
-              if (raw <= 1) {
-                values[g] = Number.NaN;
-              } else {
-                values[g] = (raw - offset) * invScale;
-              }
+              u16[g] = view.getUint16(dataStart + g * 2, false);
             }
+            raw = u16;
           }
 
           moments.push({
@@ -384,7 +507,7 @@ function parseLdmBlock(
             scale,
             offset,
             dataWordSize: dataWordSize as 8 | 16,
-            values,
+            raw,
           });
         }
       }

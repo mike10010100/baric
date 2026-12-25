@@ -1553,6 +1553,78 @@ input[type="range"].baric-range:focus-visible {
   font-size: 11.5px;
 }
 
+.l2-loop-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.l2-loop-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 10.5px;
+  font-weight: 600;
+  transition: background 130ms ease, border-color 130ms ease, color 130ms ease;
+}
+
+.l2-loop-btn:not(:disabled):hover {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.l2-loop-btn.is-playing {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: #04101d;
+}
+
+.l2-loop-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.l2-buffer-dots {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: 1fr;
+  gap: 4px;
+  margin: 2px 0 4px;
+}
+
+.l2-buf-seg {
+  height: 6px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: var(--border);
+  transition: background 160ms ease, transform 130ms ease, box-shadow 160ms ease;
+}
+
+.l2-buf-seg.is-ready {
+  background: color-mix(in srgb, var(--accent) 55%, transparent);
+}
+
+.l2-buf-seg.is-loading {
+  background: var(--accent);
+  animation: l2DotPulse 0.9s ease-in-out infinite;
+}
+
+.l2-buf-seg.is-active {
+  background: var(--accent);
+  transform: scaleY(1.35);
+  box-shadow: 0 0 8px color-mix(in srgb, var(--accent) 65%, transparent);
+}
+
 .composite-list {
   display: flex;
   flex-direction: column;
@@ -1687,7 +1759,9 @@ input[type="range"].baric-range:focus-visible {
     background: var(--accent);
     opacity: 0.7;
   }
-  .spin {
+  .spin,
+  .l2-buf-seg.is-loading,
+  .frame-tick.is-l2-dot.is-loading {
     animation: none;
   }
 }
@@ -1763,6 +1837,41 @@ input[type="range"].baric-range:focus-visible {
 .frame-tick.is-active {
   height: 7px;
   background: var(--accent);
+}
+
+/* Per-scan NEXRAD Level II buffer progress dots along the timeline scrubber */
+.frame-tick.is-l2-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  transition: background 180ms ease, transform 150ms ease, box-shadow 180ms ease;
+}
+
+.frame-tick.is-l2-dot.is-pending {
+  background: transparent;
+  border: 1px solid var(--border-strong);
+}
+
+.frame-tick.is-l2-dot.is-ready {
+  background: color-mix(in srgb, var(--accent) 68%, transparent);
+}
+
+.frame-tick.is-l2-dot.is-loading {
+  background: var(--accent);
+  animation: l2DotPulse 0.9s ease-in-out infinite;
+}
+
+.frame-tick.is-l2-dot.is-active {
+  width: 6px;
+  height: 6px;
+  background: var(--accent);
+  transform: scale(1.25);
+  box-shadow: 0 0 7px color-mix(in srgb, var(--accent) 75%, transparent);
+}
+
+@keyframes l2DotPulse {
+  0%, 100% { opacity: 0.35; transform: scale(0.92); }
+  50% { opacity: 1; transform: scale(1.18); }
 }
 
 .time-meta {
@@ -3038,6 +3147,9 @@ input[type="range"].baric-range:focus-visible {
   .pro-toggle-btn.is-pro,
   .tilt-chip.is-active,
   .pro-pill-moment.is-active,
+  .l2-loop-btn.is-playing,
+  .l2-buf-seg.is-active,
+  .frame-tick.is-l2-dot.is-active,
   .play-btn,
   .quality-pill.is-sharpening,
   .quality-pill.is-loading,
