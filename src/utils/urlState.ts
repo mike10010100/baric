@@ -46,6 +46,10 @@ export interface ParsedUrlState {
   tiltDeg?: number;
   splitView?: boolean;
   secondaryMoment?: SingleSiteProduct;
+  volumetric3D?: boolean;
+  volCutoffDbz?: number;
+  volExaggeration?: number;
+  volDensity?: number;
   tdwrProduct?: TdwrProduct;
   pin?: { lat: number; lon: number };
 }
@@ -73,6 +77,10 @@ export interface ShareableAppState {
   selectedElevationDeg: number;
   splitView: boolean;
   secondaryMoment: SingleSiteProduct;
+  volumetric3D: boolean;
+  volCutoffDbz: number;
+  volExaggeration: number;
+  volDensity: number;
   tdwrProduct: TdwrProduct;
   selectedPin: { lat: number; lon: number } | null;
 }
@@ -365,6 +373,43 @@ export function parseUrlHash(hash: string): ParsedUrlState {
     out.hasAnyParam = true;
   }
 
+  const volVal = parseBoolParam(params.get('vol'));
+  if (volVal !== undefined) {
+    out.volumetric3D = volVal;
+    if (volVal) {
+      out.proMode = true;
+      out.view3D = true;
+    }
+    out.hasAnyParam = true;
+  }
+
+  const vDbzRaw = params.get('vdbz');
+  if (vDbzRaw !== null) {
+    const n = Number(vDbzRaw);
+    if (Number.isFinite(n)) {
+      out.volCutoffDbz = Math.round(clamp(n, 5, 45));
+      out.hasAnyParam = true;
+    }
+  }
+
+  const vExagRaw = params.get('vexag');
+  if (vExagRaw !== null) {
+    const n = Number(vExagRaw);
+    if (Number.isFinite(n)) {
+      out.volExaggeration = Math.round(clamp(n, 1, 4) * 10) / 10;
+      out.hasAnyParam = true;
+    }
+  }
+
+  const vDensRaw = params.get('vdens');
+  if (vDensRaw !== null) {
+    const n = Number(vDensRaw);
+    if (Number.isFinite(n)) {
+      out.volDensity = Math.round(clamp(n, 0.4, 1.4) * 100) / 100;
+      out.hasAnyParam = true;
+    }
+  }
+
   const tdwrRaw = params.get('tm')?.trim().toLowerCase();
   if (tdwrRaw && VALID_TDWR.has(tdwrRaw as TdwrProduct)) {
     out.tdwrProduct = tdwrRaw as TdwrProduct;
@@ -445,6 +490,18 @@ export function serializeUrlHash(state: ShareableAppState): string {
         parts.push('split=1');
         if (state.secondaryMoment !== 'VEL') {
           parts.push(`m2=${state.secondaryMoment}`);
+        }
+      }
+      if (state.volumetric3D) {
+        parts.push('vol=1');
+        if (Math.abs(state.volCutoffDbz - 15) >= 1) {
+          parts.push(`vdbz=${Math.round(state.volCutoffDbz)}`);
+        }
+        if (Math.abs(state.volExaggeration - 2.2) >= 0.1) {
+          parts.push(`vexag=${state.volExaggeration.toFixed(1)}`);
+        }
+        if (Math.abs(state.volDensity - 0.95) >= 0.04) {
+          parts.push(`vdens=${state.volDensity.toFixed(2)}`);
         }
       }
     }

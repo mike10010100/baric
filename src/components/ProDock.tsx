@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react';
 import {
   AlertTriangle,
+  Box,
   Cloud,
   Columns2,
   Compass,
@@ -90,6 +91,14 @@ interface ProDockProps {
   onResetStormMotionAuto: () => void;
   rhiMode: boolean;
   onToggleRhi: () => void;
+  volumetric3D: boolean;
+  onToggleVolumetric3D: () => void;
+  volCutoffDbz: number;
+  onChangeVolCutoffDbz: (dbz: number) => void;
+  volExaggeration: number;
+  onChangeVolExaggeration: (exag: number) => void;
+  volDensity: number;
+  onChangeVolDensity: (dens: number) => void;
   tdwrProduct: TdwrProduct;
   onSelectTdwrProduct: (p: TdwrProduct) => void;
 }
@@ -161,6 +170,14 @@ export function ProDock(props: ProDockProps) {
     onResetStormMotionAuto,
     rhiMode,
     onToggleRhi,
+    volumetric3D,
+    onToggleVolumetric3D,
+    volCutoffDbz,
+    onChangeVolCutoffDbz,
+    volExaggeration,
+    onChangeVolExaggeration,
+    volDensity,
+    onChangeVolDensity,
     tdwrProduct,
     onSelectTdwrProduct,
   } = props;
@@ -259,6 +276,17 @@ export function ProDock(props: ProDockProps) {
 
             {selectedStation.stationType === 'WSR-88D' && (
               <>
+                <button
+                  type="button"
+                  className={`pro-pill-tool ${volumetric3D ? 'is-active' : ''}`}
+                  onClick={onToggleVolumetric3D}
+                  disabled={!level2Volume}
+                  aria-pressed={volumetric3D}
+                  aria-label="Toggle Volumetric 3D Storm Clouds"
+                  title="Volumetric 3D Storm Raymarcher (V)"
+                >
+                  <Box size={13} aria-hidden="true" />
+                </button>
                 <button
                   type="button"
                   className={`pro-pill-tool ${splitView ? 'is-active' : ''}`}
@@ -439,8 +467,19 @@ export function ProDock(props: ProDockProps) {
                   </div>
                 )}
 
-                {/* Pro Workstation Tools: Dual-Pane Split View & 3D Vertical Cross-Section (RHI) */}
-                <div className="workstation-actions">
+                {/* Pro Workstation Tools: Volumetric 3D Storm Cloud, Dual-Pane Split & Vertical Slice (RHI) */}
+                <div className="workstation-actions is-3col">
+                  <button
+                    type="button"
+                    className={`workstation-btn ${volumetric3D ? 'is-active' : ''}`}
+                    onClick={onToggleVolumetric3D}
+                    aria-pressed={volumetric3D}
+                    disabled={!level2Volume}
+                    title="Raymarch all 15–18 Level II tilts as true volumetric 3D storm clouds in WebGL2 (V)"
+                  >
+                    <Box size={13} aria-hidden="true" />
+                    <span>Vol 3D</span>
+                  </button>
                   <button
                     type="button"
                     className={`workstation-btn ${splitView ? 'is-active' : ''}`}
@@ -449,7 +488,7 @@ export function ProDock(props: ProDockProps) {
                     title="Compare two synchronized Level II moments side-by-side (S)"
                   >
                     <Columns2 size={13} aria-hidden="true" />
-                    <span>Split View</span>
+                    <span>Split</span>
                   </button>
                   <button
                     type="button"
@@ -457,12 +496,91 @@ export function ProDock(props: ProDockProps) {
                     onClick={onToggleRhi}
                     aria-pressed={rhiMode}
                     disabled={!level2Volume}
-                    title="Slice vertically through all elevation tilts (0.5°–19.5°) (X)"
+                    title="Slice vertically through all elevation tilts with terrain profile (X)"
                   >
                     <Scissors size={13} aria-hidden="true" />
-                    <span>3D Slice (RHI)</span>
+                    <span>3D Slice</span>
                   </button>
                 </div>
+
+                {/* Volumetric 3D Cloud Controls (Core Cutoff, Height Scale, Optical Density) */}
+                {volumetric3D && level2Volume && (
+                  <div className="vol3d-controls-box">
+                    <div className="srv-motion-head">
+                      <span className="pro-sublabel" style={{ marginTop: 0 }}>
+                        3D Volume Cloud
+                      </span>
+                      <span className="micro-badge">
+                        {level2Volume.tilts.length} Tilts · GPU 3D
+                      </span>
+                    </div>
+                    <div className="srv-slider-grid">
+                      <label className="srv-slider-row">
+                        <span>Cutoff</span>
+                        <input
+                          type="range"
+                          className="baric-range"
+                          min={5}
+                          max={45}
+                          step={1}
+                          value={volCutoffDbz}
+                          style={
+                            {
+                              '--attr-min': 5,
+                              '--attr-max': 45,
+                              '--control-value': volCutoffDbz,
+                            } as React.CSSProperties
+                          }
+                          aria-label="Volumetric 3D reflectivity core cutoff in dBZ"
+                          onChange={(e) => onChangeVolCutoffDbz(Number(e.target.value))}
+                        />
+                        <span className="vol3d-val">{volCutoffDbz} dBZ</span>
+                      </label>
+                      <label className="srv-slider-row">
+                        <span>Height</span>
+                        <input
+                          type="range"
+                          className="baric-range"
+                          min={1}
+                          max={4}
+                          step={0.2}
+                          value={volExaggeration}
+                          style={
+                            {
+                              '--attr-min': 1,
+                              '--attr-max': 4,
+                              '--control-value': volExaggeration,
+                            } as React.CSSProperties
+                          }
+                          aria-label="Volumetric 3D vertical altitude exaggeration"
+                          onChange={(e) => onChangeVolExaggeration(Number(e.target.value))}
+                        />
+                        <span className="vol3d-val">{volExaggeration.toFixed(1)}×</span>
+                      </label>
+                      <label className="srv-slider-row">
+                        <span>Density</span>
+                        <input
+                          type="range"
+                          className="baric-range"
+                          min={40}
+                          max={140}
+                          step={5}
+                          value={Math.round(volDensity * 100)}
+                          style={
+                            {
+                              '--attr-min': 40,
+                              '--attr-max': 140,
+                              '--control-value': Math.round(volDensity * 100),
+                            } as React.CSSProperties
+                          }
+                          aria-label="Volumetric 3D cloud optical density"
+                          onChange={(e) => onChangeVolDensity(Number(e.target.value) / 100)}
+                        />
+                        <span className="vol3d-val">{Math.round(volDensity * 100)}%</span>
+                      </label>
+                    </div>
+                  </div>
+                )}
 
                 {/* Moment product tabs */}
                 <div className="pro-sublabel">Radar Moment (Browser-Decoded L2)</div>

@@ -5,6 +5,7 @@ import 'maplibre-gl/dist/maplibre-gl.css';
 
 maplibregl.setWorkerUrl(maplibreWorkerUrl);
 import { PolarRadarLayer, type PolarSweepRef } from '../nexrad/PolarRadarLayer';
+import { VolumetricRadarLayer } from '../nexrad/VolumetricRadarLayer';
 import { resolveRawMoment, selectSweepForMoment } from '../nexrad/level2Parser';
 import {
   applyStormRelativeVelocity,
@@ -115,6 +116,10 @@ interface RadarMapProps {
   stormMotion: StormMotionVector;
   splitView: boolean;
   secondaryMoment: SingleSiteProduct;
+  volumetric3D: boolean;
+  volCutoffDbz: number;
+  volExaggeration: number;
+  volDensity: number;
   dualPaneSyncBus: DualPaneSyncBus;
   rhiMode: boolean;
   rhiPoints: MeasurePoint[];
@@ -315,6 +320,10 @@ export function RadarMap(props: RadarMapProps) {
     selectedElevationDeg,
     stormMotion,
     splitView,
+    volumetric3D,
+    volCutoffDbz,
+    volExaggeration,
+    volDensity,
     rhiMode,
     rhiPoints,
     rhiPreview,
@@ -346,6 +355,7 @@ export function RadarMap(props: RadarMapProps) {
   const styleReadyRef = useRef(false);
   const anchorLayerRef = useRef<string | undefined>(undefined);
   const polarLayerRef = useRef<PolarRadarLayer | null>(null);
+  const volumetricLayerRef = useRef<VolumetricRadarLayer | null>(null);
   const gpuLayerRef = useRef<GpuRadarLayer | null>(null);
   const windLayerRef = useRef<WindParticleLayer | null>(null);
   const windGridRef = useRef<WindGrid | null>(null);
@@ -436,6 +446,7 @@ export function RadarMap(props: RadarMapProps) {
     });
 
     polarLayerRef.current = new PolarRadarLayer();
+    volumetricLayerRef.current = new VolumetricRadarLayer();
     gpuLayerRef.current = new GpuRadarLayer();
     windLayerRef.current = new WindParticleLayer();
     mapRef.current = map;
@@ -1208,6 +1219,7 @@ export function RadarMap(props: RadarMapProps) {
             anchor,
             gpuLayerRef.current!,
             polarLayerRef.current!,
+            volumetricLayerRef.current!,
             windLayerRef.current!,
             latestRef.current.theme,
             latestRef.current.units,
@@ -1222,13 +1234,20 @@ export function RadarMap(props: RadarMapProps) {
           if (isobarBundleRef.current && latestRef.current.isobarsEnabled) {
             applyIsobarBundleToMap(map, isobarBundleRef.current, true);
           }
-          syncAllDynamicLayers(map, anchor, latestRef.current, polarLayerRef.current!, {
-            frameUrlsRef,
-            caUrlsRef,
-            hiresUrlRef,
-            hiresLoadedRef,
-            lastOpacityRef,
-          });
+          syncAllDynamicLayers(
+            map,
+            anchor,
+            latestRef.current,
+            polarLayerRef.current!,
+            volumetricLayerRef.current!,
+            {
+              frameUrlsRef,
+              caUrlsRef,
+              hiresUrlRef,
+              hiresLoadedRef,
+              lastOpacityRef,
+            },
+          );
           syncGpuVisibilityRef.current();
           evaluateQualityRef.current();
           refreshWindRef.current();
@@ -1496,10 +1515,18 @@ export function RadarMap(props: RadarMapProps) {
 
     const map = mapRef.current;
     const polar = polarLayerRef.current;
-    if (!map || !polar || !styleReadyRef.current) return;
+    const volumetric = volumetricLayerRef.current;
+    if (!map || !polar || !volumetric || !styleReadyRef.current) return;
     const playhead =
       isPlaying && singleWsrMode ? l2PlayheadRef.current : level2ActiveIndex;
-    syncSingleSiteLayers(map, anchorLayerRef.current, latestRef.current, polar, playhead);
+    syncSingleSiteLayers(
+      map,
+      anchorLayerRef.current,
+      latestRef.current,
+      polar,
+      volumetric,
+      playhead,
+    );
   }, [
     proMode,
     selectedStation,
@@ -1513,6 +1540,10 @@ export function RadarMap(props: RadarMapProps) {
     selectedMoment,
     selectedElevationDeg,
     stormMotion,
+    volumetric3D,
+    volCutoffDbz,
+    volExaggeration,
+    volDensity,
     tdwrProduct,
     palette,
     radarOpacity,
@@ -1520,16 +1551,17 @@ export function RadarMap(props: RadarMapProps) {
     overlays.rangeRings,
   ]);
 
-  // 4b. 60 FPS Single-Site NEXRAD Level II Polar Loop Engine
+  // 4b. 60 FPS Single-Site NEXRAD Level II Polar & Volumetric 3D Loop Engine
   // Smoothly glides through the contiguous decoded S3 volume scans using PolarRadarLayer's
-  // bounded GPU texture ring buffer — zero blank frames, instant moment/tilt swaps during playback!
+  // and VolumetricRadarLayer's bounded GPU texture ring buffers!
   useEffect(() => {
     if (!isPlaying || !singleWsrMode || level2Scans.length <= 1) {
       return;
     }
     const polar = polarLayerRef.current;
+    const volumetric = volumetricLayerRef.current;
     const map = mapRef.current;
-    if (!polar || !map || !styleReadyRef.current) return;
+    if (!polar || !volumetric || !map || !styleReadyRef.current) return;
 
     const initRange = l2RangeRef.current;
     if (initRange.count >= 2) {
@@ -1540,7 +1572,7 @@ export function RadarMap(props: RadarMapProps) {
           latestRef.current.onLevel2FrameChange(initRange.start);
         }
       }
-      renderPolarLoopAtPlayhead(polar, latestRef.current, l2PlayheadRef.current);
+      renderPolarLoopAtPlayhead(polar, volumetric, latestRef.current, l2PlayheadRef.current);
     }
 
     let lastNow = performance.now();
@@ -1586,7 +1618,7 @@ export function RadarMap(props: RadarMapProps) {
           hasAdvancedOnce = true;
 
           const cur = latestRef.current;
-          renderPolarLoopAtPlayhead(polar, cur, l2PlayheadRef.current);
+          renderPolarLoopAtPlayhead(polar, volumetric, cur, l2PlayheadRef.current);
           cur.dualPaneSyncBus.syncPolarPlayhead?.(l2PlayheadRef.current);
 
           const floorIdx = Math.max(
@@ -1751,6 +1783,7 @@ function setupOverlayLayers(
   anchor: string | undefined,
   gpuLayer: GpuRadarLayer,
   polarLayer: PolarRadarLayer,
+  volumetricLayer: VolumetricRadarLayer,
   windLayer: WindParticleLayer,
   theme: ResolvedTheme,
   units: UnitsSystem,
@@ -1770,6 +1803,11 @@ function setupOverlayLayers(
   // GPU Wind Streamlines Layer (glides cleanly above radar and beneath city labels/roads)
   if (!map.getLayer(windLayer.id)) {
     map.addLayer(windLayer, anchor);
+  }
+
+  // True WebGL2 TEXTURE_3D Volumetric NEXRAD Storm Raymarcher (soars above 3D terrain & buildings!)
+  if (!map.getLayer(volumetricLayer.id)) {
+    map.addLayer(volumetricLayer);
   }
 
   // Live Baric Isobars (smooth 4 hPa / 2 hPa sea-level pressure contours + inline labels beneath city text)
@@ -2500,10 +2538,11 @@ function syncAllDynamicLayers(
   anchor: string | undefined,
   props: RadarMapProps,
   polar: PolarRadarLayer,
+  volumetric: VolumetricRadarLayer,
   refs: CompositeRefs,
 ): void {
   syncCompositeLayers(map, anchor, props, refs);
-  syncSingleSiteLayers(map, anchor, props, polar);
+  syncSingleSiteLayers(map, anchor, props, polar, volumetric);
   syncOverlaysAndVectors(map, anchor, props);
 }
 
@@ -2806,6 +2845,7 @@ function resolvePolarSweep(
 
 function renderPolarLoopAtPlayhead(
   polar: PolarRadarLayer,
+  volumetric: VolumetricRadarLayer,
   props: RadarMapProps,
   playhead: number,
 ): void {
@@ -2818,6 +2858,10 @@ function renderPolarLoopAtPlayhead(
     selectedMoment,
     selectedElevationDeg,
     stormMotion,
+    volumetric3D,
+    volCutoffDbz,
+    volExaggeration,
+    volDensity,
     palette,
     radarOpacity,
     smoothRadar,
@@ -2831,6 +2875,7 @@ function renderPolarLoopAtPlayhead(
     selectedStation.stationType !== 'WSR-88D'
   ) {
     polar.setLoopFrame(null);
+    volumetric.setVolumeInput(null);
     return;
   }
 
@@ -2839,20 +2884,46 @@ function renderPolarLoopAtPlayhead(
   const scanA = level2Scans[idxA];
   const volA = (scanA ? level2Volumes[scanA.key] : null) ?? level2Volume;
   const sweepA = resolvePolarSweep(volA, selectedElevationDeg, selectedMoment);
-  if (!sweepA) {
+  if (!sweepA || !volA) {
     polar.setLoopFrame(null);
+    volumetric.setVolumeInput(null);
     return;
   }
 
   let sweepB: PolarSweepRef | null = null;
+  let volB: Level2Volume | null = null;
   let mix = 0;
   if (isPlaying && liquidFlow && frac > 0.001 && idxA + 1 < level2Scans.length) {
     const scanB = level2Scans[idxA + 1];
-    const volB = scanB ? level2Volumes[scanB.key] : null;
-    sweepB = resolvePolarSweep(volB, selectedElevationDeg, selectedMoment);
-    if (sweepB) {
+    const candidateVolB = scanB ? level2Volumes[scanB.key] : null;
+    sweepB = resolvePolarSweep(candidateVolB, selectedElevationDeg, selectedMoment);
+    if (sweepB && candidateVolB) {
+      volB = candidateVolB;
       mix = frac;
     }
+  }
+
+  // When Volumetric 3D Cloud Mode is active, drive the WebGL2 TEXTURE_3D raymarcher directly
+  // above the 3D terrain and soften the terrain-draped polar footprint to a 24% ground shadow!
+  if (volumetric3D) {
+    volumetric.setVolumeInput({
+      stationId: selectedStation.id,
+      stationLat: selectedStation.lat,
+      stationLon: selectedStation.lon,
+      stationElevationM: selectedStation.elevationM,
+      moment: selectedMoment,
+      stormMotion,
+      volumeA: volA,
+      volumeB: volB,
+      mix,
+      palette,
+      opacity: Math.min(1, radarOpacity * 1.12),
+      cutoffDbz: volCutoffDbz,
+      verticalExaggeration: volExaggeration,
+      density: volDensity,
+    });
+  } else {
+    volumetric.setVolumeInput(null);
   }
 
   polar.setLoopFrame({
@@ -2865,7 +2936,7 @@ function renderPolarLoopAtPlayhead(
     sweepB,
     mix,
     palette,
-    opacity: radarOpacity,
+    opacity: volumetric3D ? radarOpacity * 0.24 : radarOpacity,
     smooth: smoothRadar,
   });
 }
@@ -2875,6 +2946,7 @@ function syncSingleSiteLayers(
   anchor: string | undefined,
   props: RadarMapProps,
   polar: PolarRadarLayer,
+  volumetric: VolumetricRadarLayer,
   playheadOverride?: number,
 ): void {
   const {
@@ -2892,6 +2964,7 @@ function syncSingleSiteLayers(
 
   if (wantTdwr && selectedStation) {
     polar.setLoopFrame(null);
+    volumetric.setVolumeInput(null);
     const code = selectedStation.id.toLowerCase();
     const wmsUrl =
       `https://opengeo.ncep.noaa.gov/geoserver/${code}/${code}_${tdwrProduct}/ows` +
@@ -2933,9 +3006,10 @@ function syncSingleSiteLayers(
     if (map.getLayer(TDWR_LAYER)) map.removeLayer(TDWR_LAYER);
     if (map.getSource(TDWR_SOURCE)) map.removeSource(TDWR_SOURCE);
 
-    // WSR-88D native browser-decoded Level II WebGL Polar Renderer (static or 60 FPS loop!)
+    // WSR-88D native browser-decoded Level II WebGL Polar + Volumetric 3D Renderer
     renderPolarLoopAtPlayhead(
       polar,
+      volumetric,
       props,
       playheadOverride ?? props.level2ActiveIndex,
     );

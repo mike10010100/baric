@@ -1617,6 +1617,41 @@ input[type="range"].baric-range:focus-visible {
   margin-top: 2px;
 }
 
+.workstation-actions.is-3col {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 5px;
+}
+
+.workstation-actions.is-3col .workstation-btn {
+  padding: 0 5px;
+  font-size: 11px;
+  gap: 4px;
+}
+
+.vol3d-controls-box {
+  margin-top: 6px;
+  padding: 8px 9px;
+  border-radius: 10px;
+  border: 1px solid rgba(56, 189, 248, 0.32);
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.vol3d-controls-box .srv-slider-row {
+  grid-template-columns: 46px 1fr 44px;
+}
+
+.vol3d-val {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--accent);
+  min-width: 44px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
 .workstation-btn {
   display: inline-flex;
   align-items: center;
@@ -1861,6 +1896,11 @@ input[type="range"].baric-range:focus-visible {
 
 .rhi-stat-val {
   color: var(--accent);
+  font-weight: 700;
+}
+
+.rhi-stat-terrain {
+  color: #f59e0b;
   font-weight: 700;
 }
 
@@ -3881,23 +3921,23 @@ input[type="range"].baric-range:focus-visible {
   }
 
   .pro-collapsed-bar {
-    gap: 4px;
-    padding: 3px 5px 3px 8px;
+    gap: 3px;
+    padding: 3px 4px 3px 7px;
   }
 
   .pro-pill-moment {
-    padding: 0 5.5px;
+    padding: 0 4.5px;
     font-size: 10.5px;
   }
 
   .pro-pill-tool {
-    width: 26px;
-    height: 26px;
+    width: 24px;
+    height: 24px;
   }
 
   .pro-pill-expand {
-    height: 26px;
-    padding: 0 6px;
+    height: 24px;
+    padding: 0 5px;
   }
 
   .pro-pill-close {

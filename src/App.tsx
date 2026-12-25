@@ -325,6 +325,16 @@ export function App() {
   const [rhiBaseline, setRhiBaseline] = useState<CrossSectionBaseline | null>(null);
   const [rhiMoment, setRhiMoment] = useState<SingleSiteProduct>('REF');
   const [rhiHoverCoord, setRhiHoverCoord] = useState<MeasurePoint | null>(null);
+  const [volumetric3D, setVolumetric3D] = useState<boolean>(
+    initialUrl.volumetric3D ?? false,
+  );
+  const [volCutoffDbz, setVolCutoffDbz] = useState<number>(
+    initialUrl.volCutoffDbz ?? 15,
+  );
+  const [volExaggeration, setVolExaggeration] = useState<number>(
+    initialUrl.volExaggeration ?? 2.2,
+  );
+  const [volDensity, setVolDensity] = useState<number>(initialUrl.volDensity ?? 0.95);
   const dualPaneSyncBusRef = useRef(createDualPaneSyncBus());
   const [tdwrProduct, setTdwrProduct] = useState<TdwrProduct>(
     initialUrl.tdwrProduct ?? 'bref1',
@@ -859,6 +869,17 @@ export function App() {
     });
   }, [selectedMoment]);
 
+  const handleToggleVolumetric3D = useCallback(() => {
+    setVolumetric3D((prev) => {
+      const next = !prev;
+      if (next) {
+        setView3D(true);
+        if (isCompactViewport()) setProPanelOpen(false);
+      }
+      return next;
+    });
+  }, []);
+
   const handleToggleRhi = useCallback(() => {
     setRhiMode((prev) => {
       if (prev) {
@@ -915,6 +936,7 @@ export function App() {
   const handleExitPro = useCallback(() => {
     setIsPlaying(false);
     setSplitView(false);
+    setVolumetric3D(false);
     setRhiMode(false);
     setRhiBaseline(null);
     setRhiPoints([]);
@@ -1009,6 +1031,8 @@ export function App() {
         handleToggleRhi();
       } else if (e.key.toLowerCase() === 's' && !e.metaKey && !e.ctrlKey && isSingleWsr) {
         handleToggleSplitView();
+      } else if (e.key.toLowerCase() === 'v' && !e.metaKey && !e.ctrlKey && isSingleWsr) {
+        handleToggleVolumetric3D();
       } else if (e.key === 'Escape') {
         if (rhiMode) {
           setRhiMode(false);
@@ -1042,6 +1066,7 @@ export function App() {
     handleTogglePro,
     handleToggleRhi,
     handleToggleSplitView,
+    handleToggleVolumetric3D,
     isSingleWsr,
     measureMode,
     proMode,
@@ -1067,6 +1092,7 @@ export function App() {
         workerRef.current?.postMessage({ type: 'cancel' } satisfies WorkerRequest);
         pendingDeepLinkTiltRef.current = null;
         setSplitView(false);
+        setVolumetric3D(false);
         setRhiMode(false);
         setRhiPoints([]);
         setRhiPreview(null);
@@ -1119,6 +1145,7 @@ export function App() {
         workerRef.current?.postMessage({ type: 'cancel' } satisfies WorkerRequest);
         pendingDeepLinkTiltRef.current = null;
         setSplitView(false);
+        setVolumetric3D(false);
         setRhiMode(false);
         setRhiPoints([]);
         setRhiPreview(null);
@@ -1229,6 +1256,10 @@ export function App() {
         selectedElevationDeg,
         splitView: splitViewActive,
         secondaryMoment,
+        volumetric3D: isSingleWsr && volumetric3D,
+        volCutoffDbz,
+        volExaggeration,
+        volDensity,
         tdwrProduct,
         selectedPin,
       }),
@@ -1253,6 +1284,11 @@ export function App() {
       selectedElevationDeg,
       splitViewActive,
       secondaryMoment,
+      isSingleWsr,
+      volumetric3D,
+      volCutoffDbz,
+      volExaggeration,
+      volDensity,
       tdwrProduct,
       selectedPin,
     ],
@@ -1287,6 +1323,10 @@ export function App() {
     selectedElevationDeg,
     splitViewActive,
     secondaryMoment,
+    volumetric3D,
+    volCutoffDbz,
+    volExaggeration,
+    volDensity,
     tdwrProduct,
     selectedPin,
   ]);
@@ -1583,6 +1623,10 @@ export function App() {
           stormMotion={stormMotion}
           splitView={splitViewActive}
           secondaryMoment={secondaryMoment}
+          volumetric3D={isSingleWsr && volumetric3D}
+          volCutoffDbz={volCutoffDbz}
+          volExaggeration={volExaggeration}
+          volDensity={volDensity}
           dualPaneSyncBus={dualPaneSyncBusRef.current}
           rhiMode={rhiMode}
           rhiPoints={rhiPoints}
@@ -1844,6 +1888,14 @@ export function App() {
           onResetStormMotionAuto={handleResetStormMotionAuto}
           rhiMode={rhiMode}
           onToggleRhi={handleToggleRhi}
+          volumetric3D={isSingleWsr && volumetric3D}
+          onToggleVolumetric3D={handleToggleVolumetric3D}
+          volCutoffDbz={volCutoffDbz}
+          onChangeVolCutoffDbz={setVolCutoffDbz}
+          volExaggeration={volExaggeration}
+          onChangeVolExaggeration={setVolExaggeration}
+          volDensity={volDensity}
+          onChangeVolDensity={setVolDensity}
           tdwrProduct={tdwrProduct}
           onSelectTdwrProduct={setTdwrProduct}
         />
