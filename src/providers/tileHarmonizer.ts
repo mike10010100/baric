@@ -1084,6 +1084,83 @@ export function buildBaricTileUrl(
   return `baric-tile://${mode}/${palette}/${resPx}/${wFlag}/${t}/${iem}/{z}/{x}/{y}`;
 }
 
+export interface FineRadarSample {
+  /** True when a cached live radar tile covers this exact coordinate */
+  covered: boolean;
+  dbz: number;
+  precipType: PrecipType;
+}
+
+/**
+ * Samples the highest-resolution cached live `packedField` (256×256 or 512×512) directly in RAM
+ * for crisp ~1–2 km upwind storm raycasting. Distinguishes verified clear sky (`covered: true, dbz: 0`)
+ * from uncached off-screen tiles (`covered: false`) so Dark Sky ETAs never invent fake dry gaps.
+ */
+export function sampleLiveFieldFineAt(
+  lat: number,
+  lon: number,
+  zoom: number,
+  winterPrecip = true,
+): FineRadarSample {
+  if (Math.abs(lat) > 84) return { covered: false, dbz: 0, precipType: 'rain' };
+  const baseZ = Math.min(8, Math.max(2, Math.floor(zoom)));
+  const zCandidates = Array.from(
+    new Set([baseZ, Math.min(8, baseZ + 1), Math.max(2, baseZ - 1), 6, 5, 4, 3]),
+  );
+  const latRad = (lat * Math.PI) / 180;
+  const mercY = (1 - Math.log(Math.tan(latRad) + 1 / Math.cos(latRad)) / Math.PI) / 2;
+  const mercX = (lon + 180) / 360;
+
+  const modes: CompositeMode[] = ['unified', 'canada-eccc', 'us-noaa', 'us-iem', 'europe-beta', 'japan-jma'];
+  const resolutions = [512, 256];
+
+  for (const z of zCandidates) {
+    const n = 2 ** z;
+    const xFloat = mercX * n;
+    const yFloat = mercY * n;
+    const x = Math.floor(xFloat);
+    const y = Math.floor(yFloat);
+    if (x < 0 || x >= n || y < 0 || y >= n) continue;
+
+    let anyCovered = false;
+    let bestDbz = 0;
+    let bestType: PrecipType = 'rain';
+
+    for (const mode of modes) {
+      for (const resPx of resolutions) {
+        const entry = fieldCache.get(
+          buildFieldCacheKey(mode, resPx, '', '', z, x, y, winterPrecip),
+        );
+        if (!entry) continue;
+        anyCovered = true;
+        if (entry.empty || !entry.packedField) continue;
+        const px = Math.min(entry.resPx - 1, Math.max(0, Math.floor((xFloat - x) * entry.resPx)));
+        const py = Math.min(entry.resPx - 1, Math.max(0, Math.floor((yFloat - y) * entry.resPx)));
+        const packed = entry.packedField[py * entry.resPx + px];
+        const intensity = (packed & PRECIP_INTENSITY_MASK) / 63;
+        const dbz = intensity > 0.02 ? Math.round(intensity * 75) : 0;
+        if (dbz > bestDbz) {
+          bestDbz = dbz;
+          bestType = precipClassToType((packed >> PRECIP_CLASS_SHIFT) & 3);
+        }
+        break; // Prefer 512 over 256 for this mode
+      }
+      if (bestDbz > 0 && mode === 'unified') break;
+    }
+
+    if (anyCovered) {
+      return { covered: true, dbz: bestDbz, precipType: bestType };
+    }
+  }
+
+  // Fallback to 32×32 telemetry grid if full packedField was evicted
+  const coarse = sampleCompositeAt(lat, lon, zoom, '', winterPrecip);
+  if (coarse) {
+    return { covered: true, dbz: coarse.dbz, precipType: coarse.precipType };
+  }
+  return { covered: false, dbz: 0, precipType: 'rain' };
+}
+
 export function sampleCompositeAt(
   lat: number,
   lon: number,

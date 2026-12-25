@@ -179,6 +179,8 @@ interface LightweightPlaceWeather {
   precipMm: number;
   weatherCode: number;
   isDay: boolean;
+  steeringWindKmh?: number;
+  steeringWindFromDeg?: number;
   minutely15: Minutely15Point[];
   fetchedAtMs: number;
 }
@@ -645,6 +647,7 @@ async function fetchLightweightWeather(
       const url =
         `https://api.open-meteo.com/v1/forecast?latitude=${lat.toFixed(3)}&longitude=${lon.toFixed(3)}` +
         `&current=temperature_2m,apparent_temperature,is_day,precipitation,weather_code,wind_gusts_10m` +
+        `&hourly=wind_speed_700hPa,wind_direction_700hPa&forecast_hours=6` +
         `&minutely_15=precipitation,rain,snowfall,weather_code&forecast_minutely_15=24&timezone=auto`;
       const res = await fetch(url, { signal });
       if (!res.ok) {
@@ -670,6 +673,9 @@ async function fetchLightweightWeather(
         weatherCode: m15Code[i] ?? 0,
       }));
 
+      const steerSpd = om.hourly?.wind_speed_700hPa?.[0];
+      const steerDir = om.hourly?.wind_direction_700hPa?.[0];
+
       const snapshot: LightweightPlaceWeather = {
         lat,
         lon,
@@ -679,6 +685,10 @@ async function fetchLightweightWeather(
         precipMm: om.current.precipitation ?? 0,
         weatherCode: om.current.weather_code ?? 0,
         isDay: Boolean(om.current.is_day),
+        steeringWindKmh:
+          typeof steerSpd === 'number' && Number.isFinite(steerSpd) ? steerSpd : undefined,
+        steeringWindFromDeg:
+          typeof steerDir === 'number' && Number.isFinite(steerDir) ? steerDir : undefined,
         minutely15,
         fetchedAtMs: Date.now(),
       };
@@ -847,6 +857,8 @@ export async function evaluateAllWatchedPlaces(opts: {
         precipMm: wx.precipMm,
         weatherCode: wx.weatherCode,
         isDay: wx.isDay,
+        steeringWindKmh: wx.steeringWindKmh,
+        steeringWindFromDeg: wx.steeringWindFromDeg,
         minutely15: wx.minutely15,
         hourly: [],
       };

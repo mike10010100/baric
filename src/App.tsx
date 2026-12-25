@@ -52,6 +52,7 @@ import {
   type ActiveSatelliteMode,
 } from './providers/satellite';
 import { computePrecipEta } from './providers/precipEta';
+import { onSteeringUpdated, setSharedStormTracks } from './providers/steeringFlow';
 import { fetchNexradStormTracks } from './providers/stormTracks';
 import {
   buildForecastFrames,
@@ -974,6 +975,11 @@ export function App() {
     }
   }, [proMode, proPanelOpen]);
 
+  // Mirror live NEXRAD storm-cell vectors into shared steering flow engine (PR 1–5 fusion)
+  useEffect(() => {
+    setSharedStormTracks(stormTracksBundle);
+  }, [stormTracksBundle]);
+
   // Auto-seed SRV storm motion vector from nearby live NEXRAD Storm Tracks (unless user manually tuned sliders)
   useEffect(() => {
     if (!selectedStation || !stormTracksBundle || stormMotion.source === 'manual') return;
@@ -1613,17 +1619,24 @@ export function App() {
     return findAlertsAtPoint(selectedPin.lat, selectedPin.lon, alertsList);
   }, [selectedPin, alertsList]);
 
-  // Refresh Precip ETA reactively if optical-flow / HRRR tiles finish caching while drawer is open
+  // Refresh Precip ETA reactively if radar/nowcast tiles or steering winds update while drawer is open
   useEffect(() => {
     if (!pointWeather) return;
     let raf = 0;
-    return onTileFieldCached(() => {
+    const bump = () => {
       if (raf) return;
       raf = requestAnimationFrame(() => {
         raf = 0;
         setRadarCacheTick((n) => n + 1);
       });
-    });
+    };
+    const offTiles = onTileFieldCached(bump);
+    const offSteering = onSteeringUpdated(bump);
+    return () => {
+      if (raf) cancelAnimationFrame(raf);
+      offTiles();
+      offSteering();
+    };
   }, [pointWeather]);
 
   const pointPrecipEta = useMemo(() => {
