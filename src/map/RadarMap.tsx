@@ -30,6 +30,8 @@ import type {
 } from '../providers/isobarWorker';
 import {
   buildBaricGlmTileUrl,
+  getCachedGlmFlashes,
+  onGlmFlashesUpdated,
   registerBaricGlmProtocol,
 } from '../providers/lightning';
 import { SATELLITE_LAYERS } from '../providers/satellite';
@@ -40,8 +42,10 @@ import {
   sampleCompositeAt,
 } from '../providers/tileHarmonizer';
 import {
+  computeVectorShearKt,
   fetchWindGrid,
   samplePressureAt,
+  sampleUpperWindAt,
   sampleWindAt,
   windGridCoversViewport,
 } from '../providers/wind';
@@ -69,6 +73,7 @@ import type {
   WindGrid,
 } from '../types/radar';
 import { GpuRadarLayer } from './GpuRadarLayer';
+import { StormColumns3DLayer } from './StormColumns3DLayer';
 import { StormReliefLayer } from './StormReliefLayer';
 import { WindParticleLayer } from './WindParticleLayer';
 import { findRadarAnchorLayer, loadBasemapStyle } from './basemap';
@@ -368,6 +373,7 @@ export function RadarMap(props: RadarMapProps) {
   const polarLayerRef = useRef<PolarRadarLayer | null>(null);
   const volumetricLayerRef = useRef<VolumetricRadarLayer | null>(null);
   const stormReliefLayerRef = useRef<StormReliefLayer | null>(null);
+  const stormColumnsLayerRef = useRef<StormColumns3DLayer | null>(null);
   const gpuLayerRef = useRef<GpuRadarLayer | null>(null);
   const windLayerRef = useRef<WindParticleLayer | null>(null);
   const windGridRef = useRef<WindGrid | null>(null);
@@ -404,6 +410,7 @@ export function RadarMap(props: RadarMapProps) {
   const evaluateQualityRef = useRef<() => void>(() => {});
   const syncGpuVisibilityRef = useRef<() => void>(() => {});
   const refreshWindRef = useRef<() => void>(() => {});
+  const syncStormColumnsRef = useRef<() => void>(() => {});
 
   // Keep latest callbacks/data accessible in map event handlers without rebinding
   const latestRef = useRef(props);
@@ -460,6 +467,7 @@ export function RadarMap(props: RadarMapProps) {
     polarLayerRef.current = new PolarRadarLayer();
     volumetricLayerRef.current = new VolumetricRadarLayer();
     stormReliefLayerRef.current = new StormReliefLayer();
+    stormColumnsLayerRef.current = new StormColumns3DLayer();
     gpuLayerRef.current = new GpuRadarLayer();
     windLayerRef.current = new WindParticleLayer();
     mapRef.current = map;
@@ -716,6 +724,14 @@ export function RadarMap(props: RadarMapProps) {
         cur.windEnabled && windGridRef.current
           ? sampleWindAt(windGridRef.current, lat, lon, forecastHour)
           : null;
+      const upperWindSample =
+        cur.windEnabled && cur.windAltitude === 'stacked' && windGridRef.current
+          ? sampleUpperWindAt(windGridRef.current, lat, lon, forecastHour)
+          : null;
+      const windShearKt =
+        windSample && upperWindSample
+          ? computeVectorShearKt(windSample, upperWindSample)
+          : null;
       const pressureSample =
         cur.isobarsEnabled && windGridRef.current
           ? samplePressureAt(windGridRef.current, lat, lon, forecastHour)
@@ -753,6 +769,9 @@ export function RadarMap(props: RadarMapProps) {
         windSpeedKmh: windSample?.speedKmh ?? null,
         windDirectionDeg: windSample?.directionFromDeg ?? null,
         windAltitude: cur.windEnabled ? cur.windAltitude : undefined,
+        windUpperSpeedKmh: upperWindSample?.speedKmh ?? null,
+        windUpperDirectionDeg: upperWindSample?.directionFromDeg ?? null,
+        windShearKt,
         pressureHpa: pressureSample,
       });
     });
@@ -1003,6 +1022,8 @@ export function RadarMap(props: RadarMapProps) {
         windAbortRef.current = null;
         windLayer.setConfig({
           enabled: false,
+          view3D: cur.view3D,
+          terrainExaggeration: cur.terrainExaggeration,
           theme: cur.theme,
           grid: windGridRef.current,
           hourFloat: forecastHour,
@@ -1014,6 +1035,8 @@ export function RadarMap(props: RadarMapProps) {
       if (!cur.windEnabled) {
         windLayer.setConfig({
           enabled: false,
+          view3D: cur.view3D,
+          terrainExaggeration: cur.terrainExaggeration,
           theme: cur.theme,
           grid: windGridRef.current,
           hourFloat: forecastHour,
@@ -1037,6 +1060,8 @@ export function RadarMap(props: RadarMapProps) {
         if (cur.windEnabled) {
           windLayer.setConfig({
             enabled: true,
+            view3D: cur.view3D,
+            terrainExaggeration: cur.terrainExaggeration,
             theme: cur.theme,
             grid: windGridRef.current,
             hourFloat: forecastHour,
@@ -1059,6 +1084,8 @@ export function RadarMap(props: RadarMapProps) {
           const hr = Math.max(0, (af?.forecastMinutes ?? 0) / 60);
           windLayer.setConfig({
             enabled: latest.windEnabled,
+            view3D: latest.view3D,
+            terrainExaggeration: latest.terrainExaggeration,
             theme: latest.theme,
             grid,
             hourFloat: hr,
@@ -1070,6 +1097,25 @@ export function RadarMap(props: RadarMapProps) {
         });
     };
     refreshWindRef.current = refreshWind;
+
+    const syncStormColumns = () => {
+      const cur = latestRef.current;
+      const colLayer = stormColumnsLayerRef.current;
+      if (!colLayer) return;
+      const af = cur.frames[cur.activeFrameIndex];
+      colLayer.setConfig({
+        view3D: cur.view3D,
+        terrainExaggeration: cur.terrainExaggeration,
+        theme: cur.theme,
+        stormTracksEnabled: cur.overlays.stormTracks,
+        cells: cur.stormTracksBundle?.cells ?? [],
+        selectedCellId: cur.selectedStormCellId,
+        lightningEnabled: cur.overlays.lightning,
+        flashes: cur.overlays.lightning ? getCachedGlmFlashes(cur.lightningBucket) : [],
+        activeTimeIso: af?.isoTime ?? '',
+      });
+    };
+    syncStormColumnsRef.current = syncStormColumns;
 
     // Track progressive resolution state (loading -> sharpening SD→HD -> hd) and manage seamless 256px->512px handoff
     const evaluateQuality = () => {
@@ -1138,6 +1184,10 @@ export function RadarMap(props: RadarMapProps) {
     });
     const unsubEchoTops = onEchoTopsCached(() => {
       stormReliefLayerRef.current?.triggerRepaint();
+      syncStormColumnsRef.current();
+    });
+    const unsubGlm = onGlmFlashesUpdated(() => {
+      syncStormColumnsRef.current();
     });
 
     // Smooth hardware WebGL zoom during playback:
@@ -1246,6 +1296,7 @@ export function RadarMap(props: RadarMapProps) {
     return () => {
       unsubField();
       unsubEchoTops();
+      unsubGlm();
       resizeObserver.disconnect();
       syncBus.syncFromSecondary = null;
       syncBus.setPrimaryMirrorCoord = null;
@@ -1296,6 +1347,7 @@ export function RadarMap(props: RadarMapProps) {
             gpuLayerRef.current!,
             polarLayerRef.current!,
             stormReliefLayerRef.current!,
+            stormColumnsLayerRef.current!,
             volumetricLayerRef.current!,
             windLayerRef.current!,
             latestRef.current.theme,
@@ -1328,6 +1380,7 @@ export function RadarMap(props: RadarMapProps) {
           syncGpuVisibilityRef.current();
           evaluateQualityRef.current();
           refreshWindRef.current();
+          syncStormColumnsRef.current();
         };
 
         map.once('style.load', onStyleReady);
@@ -1473,7 +1526,24 @@ export function RadarMap(props: RadarMapProps) {
       );
       latestRef.current.onMeasureWindSpeedChange?.(ws ? ws.speedKmh : null);
     }
-  }, [windEnabled, windAltitude, isobarsEnabled, theme, activeFrameIndex, frames]);
+  }, [windEnabled, windAltitude, isobarsEnabled, view3D, terrainExaggeration, theme, activeFrameIndex, frames]);
+
+  // 3b1. Synchronize 3D Severe Storm Columns (Hail/Meso/TVS) & Elevated GOES GLM Lightning Glows
+  useEffect(() => {
+    if (!styleReadyRef.current) return;
+    syncStormColumnsRef.current();
+  }, [
+    view3D,
+    terrainExaggeration,
+    theme,
+    overlays.stormTracks,
+    stormTracksBundle,
+    selectedStormCellId,
+    overlays.lightning,
+    lightningBucket,
+    activeFrameIndex,
+    frames,
+  ]);
 
   // 3b2. Switch isobar contour & H/L center unit labels live between hPa (metric) and inHg (imperial)
   useEffect(() => {
@@ -1869,6 +1939,7 @@ function setupOverlayLayers(
   gpuLayer: GpuRadarLayer,
   polarLayer: PolarRadarLayer,
   stormReliefLayer: StormReliefLayer,
+  stormColumnsLayer: StormColumns3DLayer,
   volumetricLayer: VolumetricRadarLayer,
   windLayer: WindParticleLayer,
   theme: ResolvedTheme,
@@ -1886,14 +1957,19 @@ function setupOverlayLayers(
     map.addLayer(polarLayer, anchor);
   }
 
-  // GPU Wind Streamlines Layer (glides cleanly above radar and beneath city labels/roads)
-  if (!map.getLayer(windLayer.id)) {
-    map.addLayer(windLayer, anchor);
-  }
-
   // CONUS 3D Sculpted Storm-Height Relief Layer (NOAA conus_neet_v18 Enhanced Echo Tops)
   if (!map.getLayer(stormReliefLayer.id)) {
     map.addLayer(stormReliefLayer);
+  }
+
+  // True 3D Multi-Altitude Wind Ribbons & Stacked 3D Shear Layer (10 m / 850 hPa / 250 hPa)
+  if (!map.getLayer(windLayer.id)) {
+    map.addLayer(windLayer);
+  }
+
+  // 3D Severe Storm Columns (Hail / Mesocyclone / TVS) & Elevated GOES GLM Lightning Glows
+  if (!map.getLayer(stormColumnsLayer.id)) {
+    map.addLayer(stormColumnsLayer);
   }
 
   // True WebGL2 TEXTURE_3D Volumetric NEXRAD Storm Raymarcher (soars above 3D terrain & buildings!)

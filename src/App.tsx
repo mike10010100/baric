@@ -634,9 +634,27 @@ export function App() {
   }, []);
 
   const handleCycleWindAltitude = useCallback(() => {
-    setWindAltitude((cur) =>
-      cur === '10m' ? '850hPa' : cur === '850hPa' ? '250hPa' : '10m',
-    );
+    setWindAltitude((cur) => {
+      const next: WindAltitude =
+        cur === '10m'
+          ? '850hPa'
+          : cur === '850hPa'
+            ? '250hPa'
+            : cur === '250hPa'
+              ? 'stacked'
+              : '10m';
+      if (next === 'stacked') {
+        setView3D(true);
+      }
+      return next;
+    });
+  }, []);
+
+  const handleChangeWindAltitude = useCallback((alt: WindAltitude) => {
+    setWindAltitude(alt);
+    if (alt === 'stacked') {
+      setView3D(true);
+    }
   }, []);
 
   // On-demand fetch for Pro overlays (SPC Day 1 & Local Storm Reports)
@@ -1861,7 +1879,7 @@ export function App() {
           windEnabled={windEnabled}
           onToggleWind={() => setWindEnabled((v) => !v)}
           windAltitude={windAltitude}
-          onChangeWindAltitude={setWindAltitude}
+          onChangeWindAltitude={handleChangeWindAltitude}
           isobarsEnabled={isobarsEnabled}
           onToggleIsobars={() => setIsobarsEnabled((v) => !v)}
           measureMode={measureMode}

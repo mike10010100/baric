@@ -886,12 +886,13 @@ export function ProDock(props: ProDockProps) {
         </div>
 
         <div className="pro-sublabel">Wind Altitude Level</div>
-        <div className="segmented-3" role="radiogroup" aria-label="Wind streamline altitude">
+        <div className="segmented-4" role="radiogroup" aria-label="Wind streamline altitude">
           {(
             [
-              ['10m', 'Surface'],
-              ['850hPa', '850 hPa'],
-              ['250hPa', 'Jet 250'],
+              ['10m', 'SFC'],
+              ['850hPa', '850'],
+              ['250hPa', 'Jet'],
+              ['stacked', 'Shear'],
             ] as Array<[WindAltitude, string]>
           ).map(([alt, lbl]) => (
             <button
@@ -900,6 +901,11 @@ export function ProDock(props: ProDockProps) {
               role="radio"
               aria-checked={windAltitude === alt}
               className={`seg-btn ${windAltitude === alt ? 'is-active' : ''}`}
+              title={
+                alt === 'stacked'
+                  ? 'Render Surface (10 m) cyan and Jet Stream (250 hPa) gold ribbons simultaneously in 3D to expose vertical wind shear'
+                  : undefined
+              }
               onClick={() => {
                 onChangeWindAltitude(alt);
                 if (!windEnabled) onToggleWind();

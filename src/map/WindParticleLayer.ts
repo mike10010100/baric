@@ -1,5 +1,9 @@
 import * as maplibregl from 'maplibre-gl';
-import { WIND_ALTITUDES, sampleWindAt } from '../providers/wind';
+import {
+  WIND_ALTITUDES,
+  sampleUpperWindAt,
+  sampleWindAt,
+} from '../providers/wind';
 import {
   buildProjectionVertexSource,
   getProjectionUniformLocations,
@@ -9,10 +13,11 @@ import {
 } from './projectionUniforms';
 import type { ResolvedTheme, WindGrid } from '../types/radar';
 
-const PARTICLE_COUNT = 2300;
+const PARTICLE_COUNT = 2400; // Even count so Stacked 3D splits cleanly 1200 SFC + 1200 Jet
+const HALF_PARTICLES = PARTICLE_COUNT >> 1;
 const TRAIL_LEN = 13; // 12 quad segments per smooth curved streamline ribbon
 const SEGMENTS = TRAIL_LEN - 1;
-const FLOATS_PER_VERTEX = 8; // pos(2), other(2), side(1), progress(1), speed(1), life(1)
+const FLOATS_PER_VERTEX = 9; // pos(2), other(2), side(1), progress(1), speed(1), life(1), layer(1)
 const VERTS_PER_SEG = 6;
 const TOTAL_VERTS = PARTICLE_COUNT * SEGMENTS * VERTS_PER_SEG;
 
@@ -25,58 +30,79 @@ in float a_side;
 in float a_progress;
 in float a_speed;
 in float a_life;
+in float a_layer; // 0.0 = primary/surface, 1.0 = upper Jet (250 hPa) in Stacked 3D
 
 uniform vec2 u_resolution;
 uniform float u_dpr;
-uniform float u_elevationM;
-uniform float u_elevationMerc;
+uniform float u_elevLowM;
+uniform float u_elevHighM;
+uniform float u_shadowPass; // 1.0 = ground shadow ribbon under elevated 3D wind
+uniform float u_minLayer;   // -0.5 = draw all, 0.5 = draw upper layer only
 
 out float v_edge;
 out float v_progress;
 out float v_speed;
 out float v_life;
+out float v_layer;
+out float v_horizonVis;
 
-vec4 projectWindPoint(vec2 p) {
+vec4 projectWindPoint(vec2 p, float elevM, out float horizonVis) {
+  float coshLat = cosh(3.14159265359 * (1.0 - 2.0 * p.y));
+  float elevMerc = (elevM / 40075016.686) * coshLat;
 #ifdef GLOBE
   vec3 spherePos = projectToSphereOffset(p, p);
   vec3 elevatedPos =
-    spherePos * (1.0 + u_elevationM / GLOBE_RADIUS) +
-    globeTileOrigin() * (u_elevationM / GLOBE_RADIUS);
+    spherePos * (1.0 + elevM / GLOBE_RADIUS) +
+    globeTileOrigin() * (elevM / GLOBE_RADIUS);
   vec4 globePos = u_projection_matrix * vec4(elevatedPos, 1.0);
-  globePos.z = globeComputeClippingZ(elevatedPos) * globePos.w;
+  float clipDot = dot(elevatedPos, u_projection_clipping_plane.xyz) + u_projection_clipping_plane.w;
+  horizonVis = mix(1.0, smoothstep(-0.02, 0.08, clipDot), u_projection_transition);
   if (u_projection_transition > 0.999) {
     return globePos;
   }
-  vec4 flatPos = u_projection_fallback_matrix * vec4(p, u_elevationMerc, 1.0);
-  vec4 res = globePos;
-  res.z = mix(
-    flatPos.z,
-    globePos.z,
-    clamp((u_projection_transition - 0.2) / 0.8, 0.0, 1.0)
-  );
-  res.xyw = mix(flatPos.xyw, globePos.xyw, u_projection_transition);
-  return res;
+  vec4 flatPos = u_projection_fallback_matrix * vec4(p, elevMerc, 1.0);
+  return mix(flatPos, globePos, u_projection_transition);
 #else
-  return u_projection_matrix * vec4(p, u_elevationMerc, 1.0);
+  horizonVis = 1.0;
+  return u_projection_matrix * vec4(p, elevMerc, 1.0);
 #endif
 }
 
 void main() {
-  vec4 clipPos = projectWindPoint(a_pos);
-  vec4 clipOther = projectWindPoint(a_other);
+  if (a_layer < u_minLayer) {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    v_edge = 0.0;
+    v_progress = 0.0;
+    v_speed = 0.0;
+    v_life = 0.0;
+    v_layer = a_layer;
+    v_horizonVis = 0.0;
+    return;
+  }
+
+  float elevM = u_shadowPass > 0.5
+    ? 180.0
+    : mix(u_elevLowM, u_elevHighM, step(0.5, a_layer));
+
+  float hVisA = 1.0;
+  float hVisB = 1.0;
+  vec4 clipPos = projectWindPoint(a_pos, elevM, hVisA);
+  vec4 clipOther = projectWindPoint(a_other, elevM, hVisB);
+  float hVis = min(hVisA, hVisB);
 
   // Clip ribbons behind the camera or past the spherical 3D Globe horizon
   if (
     clipPos.w <= 0.0001 ||
     clipOther.w <= 0.0001 ||
-    clipPos.z > clipPos.w ||
-    clipOther.z > clipOther.w
+    hVis < 0.02
   ) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     v_edge = 0.0;
     v_progress = 0.0;
     v_speed = 0.0;
     v_life = 0.0;
+    v_layer = a_layer;
+    v_horizonVis = 0.0;
     return;
   }
 
@@ -88,8 +114,9 @@ void main() {
   vec2 tangent = len > 0.0001 ? screenDir / len : vec2(1.0, 0.0);
   vec2 normal = vec2(-tangent.y, tangent.x);
 
-  // Taper smoothly from slender tail to luminous head, boosted subtly by wind speed
-  float halfWidthPx = mix(0.42, 1.55 + a_speed * 0.95, a_progress) * u_dpr;
+  // Taper smoothly from slender tail to luminous head; elevated jet ribbons slightly wider in 3D
+  float widthMult = u_shadowPass > 0.5 ? 1.45 : mix(1.0, 1.18, step(0.5, a_layer));
+  float halfWidthPx = mix(0.42, 1.55 + a_speed * 0.95, a_progress) * widthMult * u_dpr;
   vec2 offsetNdc = normal * (a_side * halfWidthPx * 2.0 / u_resolution);
 
   gl_Position = vec4(clipPos.xy + offsetNdc * clipPos.w, clipPos.z, clipPos.w);
@@ -97,19 +124,25 @@ void main() {
   v_progress = a_progress;
   v_speed = a_speed;
   v_life = a_life;
+  v_layer = a_layer;
+  v_horizonVis = hVis;
 }
 `;
 
 const FRAGMENT_SHADER_300 = `#version 300 es
-precision mediump float;
+precision highp float;
 
 uniform float u_isDark;
 uniform float u_opacity;
+uniform float u_stacked;
+uniform float u_shadowPass;
 
 in float v_edge;
 in float v_progress;
 in float v_speed;
 in float v_life;
+in float v_layer;
+in float v_horizonVis;
 
 out vec4 fragColor;
 
@@ -137,16 +170,62 @@ vec3 windColorLight(float s) {
   return mix(c3, c4, clamp((s - 0.78) / 0.22, 0.0, 1.0));
 }
 
-void main() {
-  float edgeFeather = 1.0 - smoothstep(0.32, 1.0, abs(v_edge));
-  float tailFade = pow(clamp(v_progress, 0.0, 1.0), 1.45);
-  float headSpark = smoothstep(0.84, 1.0, v_progress) * 0.28;
+// Distinct dual-altitude palettes in Stacked 3D Shear mode:
+// Surface (10 m) = crisp cool cyan/teal, Jet Stream (250 hPa) = luminous gold/coral/magenta
+vec3 stackedSurfaceColor(float s, float isDark) {
+  if (isDark > 0.5) {
+    vec3 a = vec3(0.54, 0.88, 0.98);
+    vec3 b = vec3(0.18, 0.86, 0.78);
+    vec3 c = vec3(0.24, 0.96, 0.58);
+    return s < 0.5 ? mix(a, b, s * 2.0) : mix(b, c, (s - 0.5) * 2.0);
+  }
+  vec3 a = vec3(0.05, 0.46, 0.68);
+  vec3 b = vec3(0.04, 0.58, 0.54);
+  vec3 c = vec3(0.04, 0.64, 0.38);
+  return s < 0.5 ? mix(a, b, s * 2.0) : mix(b, c, (s - 0.5) * 2.0);
+}
 
-  vec3 baseColor = u_isDark > 0.5 ? windColorDark(v_speed) : windColorLight(v_speed);
+vec3 stackedJetColor(float s, float isDark) {
+  if (isDark > 0.5) {
+    vec3 a = vec3(0.99, 0.78, 0.32); // sunlit gold
+    vec3 b = vec3(0.99, 0.48, 0.36); // warm coral-amber
+    vec3 c = vec3(0.94, 0.36, 0.98); // extreme jet magenta
+    return s < 0.55 ? mix(a, b, s / 0.55) : mix(b, c, (s - 0.55) / 0.45);
+  }
+  vec3 a = vec3(0.84, 0.46, 0.06);
+  vec3 b = vec3(0.86, 0.22, 0.24);
+  vec3 c = vec3(0.68, 0.14, 0.78);
+  return s < 0.55 ? mix(a, b, s / 0.55) : mix(b, c, (s - 0.55) / 0.45);
+}
+
+void main() {
+  if (v_horizonVis < 0.02) discard;
+
+  float edgeFeather = 1.0 - smoothstep(0.28, 1.0, abs(v_edge));
+  float tailFade = pow(clamp(v_progress, 0.0, 1.0), 1.45);
+  float speedBoost = mix(0.55, 1.0, clamp(v_speed * 1.15, 0.0, 1.0));
+
+  if (u_shadowPass > 0.5) {
+    float sAlpha = edgeFeather * tailFade * v_life * speedBoost * u_opacity * v_horizonVis;
+    if (sAlpha < 0.008) discard;
+    vec3 shadowCol = u_isDark > 0.5 ? vec3(0.01, 0.03, 0.08) : vec3(0.12, 0.18, 0.28);
+    fragColor = vec4(shadowCol * sAlpha, sAlpha);
+    return;
+  }
+
+  float headSpark = smoothstep(0.84, 1.0, v_progress) * 0.28;
+  vec3 baseColor;
+  if (u_stacked > 0.5) {
+    baseColor = v_layer > 0.5
+      ? stackedJetColor(v_speed, u_isDark)
+      : stackedSurfaceColor(v_speed, u_isDark);
+  } else {
+    baseColor = u_isDark > 0.5 ? windColorDark(v_speed) : windColorLight(v_speed);
+  }
   vec3 color = mix(baseColor, vec3(1.0), headSpark * u_isDark);
 
-  float speedBoost = mix(0.55, 1.0, clamp(v_speed * 1.15, 0.0, 1.0));
-  float alpha = edgeFeather * tailFade * v_life * speedBoost * u_opacity;
+  float layerAlpha = u_stacked > 0.5 ? (v_layer > 0.5 ? 1.0 : 0.84) : 1.0;
+  float alpha = edgeFeather * tailFade * v_life * speedBoost * u_opacity * layerAlpha * v_horizonVis;
   if (alpha < 0.012) discard;
 
   fragColor = vec4(color * alpha, alpha);
@@ -162,12 +241,16 @@ interface WindProgramBundle {
   aProgress: number;
   aSpeed: number;
   aLife: number;
+  aLayer: number;
   uResolution: WebGLUniformLocation | null;
   uDpr: WebGLUniformLocation | null;
-  uElevationM: WebGLUniformLocation | null;
-  uElevationMerc: WebGLUniformLocation | null;
+  uElevLowM: WebGLUniformLocation | null;
+  uElevHighM: WebGLUniformLocation | null;
+  uShadowPass: WebGLUniformLocation | null;
+  uMinLayer: WebGLUniformLocation | null;
   uIsDark: WebGLUniformLocation | null;
   uOpacity: WebGLUniformLocation | null;
+  uStacked: WebGLUniformLocation | null;
 }
 
 function buildWindProgramBundle(
@@ -190,12 +273,16 @@ function buildWindProgramBundle(
     aProgress: gl.getAttribLocation(program, 'a_progress'),
     aSpeed: gl.getAttribLocation(program, 'a_speed'),
     aLife: gl.getAttribLocation(program, 'a_life'),
+    aLayer: gl.getAttribLocation(program, 'a_layer'),
     uResolution: gl.getUniformLocation(program, 'u_resolution'),
     uDpr: gl.getUniformLocation(program, 'u_dpr'),
-    uElevationM: gl.getUniformLocation(program, 'u_elevationM'),
-    uElevationMerc: gl.getUniformLocation(program, 'u_elevationMerc'),
+    uElevLowM: gl.getUniformLocation(program, 'u_elevLowM'),
+    uElevHighM: gl.getUniformLocation(program, 'u_elevHighM'),
+    uShadowPass: gl.getUniformLocation(program, 'u_shadowPass'),
+    uMinLayer: gl.getUniformLocation(program, 'u_minLayer'),
     uIsDark: gl.getUniformLocation(program, 'u_isDark'),
     uOpacity: gl.getUniformLocation(program, 'u_opacity'),
+    uStacked: gl.getUniformLocation(program, 'u_stacked'),
   };
 }
 
@@ -215,25 +302,30 @@ function mercatorToLngLat(mx: number, my: number): [number, number] {
 }
 
 /**
- * Custom MapLibre GL WebGL Layer rendering 2,000+ Mercator-locked tapered atmospheric
- * wind streamlines in ONE WebGL draw call — zero FBO pan/zoom smear, anti-aliased Retina
- * ribbons, multi-altitude color grading, and automatic battery/reduced-motion throttling.
+ * Custom MapLibre GL WebGL2 3D Wind Streamline Layer (`renderingMode: '3d'`).
+ *
+ * Renders 2,400 Mercator/Globe-locked tapered wind ribbons positioned at true atmospheric
+ * altitude (`10m` hugging terrain, `850 hPa` ~5 kft, `250 hPa` ~34 kft Jet Stream), casts
+ * altitude-cued ground shadows when pitched in 3D, and supports **Stacked 3D Shear** mode
+ * rendering Surface (`10m`) and Jet Stream (`250 hPa`) simultaneously at distinct heights.
  */
 export class WindParticleLayer implements maplibregl.CustomLayerInterface {
   readonly id = 'baric-wind-streamlines';
   readonly type = 'custom' as const;
-  readonly renderingMode = '2d' as const;
+  readonly renderingMode = '3d' as const;
 
   private map: maplibregl.Map | null = null;
   private programs = new Map<string, WindProgramBundle>();
   private vbo: WebGLBuffer | null = null;
 
   private enabled = false;
+  private view3D = false;
+  private terrainExaggeration = 1.35;
   private theme: ResolvedTheme = 'dark';
   private grid: WindGrid | null = null;
   private hourFloat = 0;
 
-  // Particle state stored in tight flat typed arrays for <0.4ms per-frame advection
+  // Particle state stored in tight flat typed arrays for <0.45ms per-frame advection
   private trailX = new Float32Array(PARTICLE_COUNT * TRAIL_LEN);
   private trailY = new Float32Array(PARTICLE_COUNT * TRAIL_LEN);
   private ages = new Float32Array(PARTICLE_COUNT);
@@ -253,6 +345,8 @@ export class WindParticleLayer implements maplibregl.CustomLayerInterface {
 
   setConfig(opts: {
     enabled: boolean;
+    view3D: boolean;
+    terrainExaggeration: number;
     theme: ResolvedTheme;
     grid: WindGrid | null;
     hourFloat: number;
@@ -260,6 +354,8 @@ export class WindParticleLayer implements maplibregl.CustomLayerInterface {
     const gridChanged = opts.grid !== this.grid;
     const turnedOn = opts.enabled && !this.enabled;
     this.enabled = opts.enabled;
+    this.view3D = opts.view3D;
+    this.terrainExaggeration = opts.terrainExaggeration;
     this.theme = opts.theme;
     this.grid = opts.grid;
     this.hourFloat = opts.hourFloat;
@@ -332,6 +428,17 @@ export class WindParticleLayer implements maplibregl.CustomLayerInterface {
     ];
   }
 
+  private isStackedGrid(): boolean {
+    return Boolean(this.grid && this.grid.altitude === 'stacked' && this.grid.uUpper && this.grid.vUpper);
+  }
+
+  private computeSpeedScale(zoom: number, isUpper: boolean): number {
+    const alt = isUpper ? '250hPa' : this.grid?.altitude === 'stacked' ? '10m' : this.grid?.altitude;
+    const altitudeBoost =
+      alt === '250hPa' ? 0.52 : alt === '850hPa' ? 1.25 : 1.85;
+    return 18500 * Math.pow(2, 4.2 - zoom) * altitudeBoost;
+  }
+
   private respawnParticle(
     i: number,
     minX: number,
@@ -339,6 +446,7 @@ export class WindParticleLayer implements maplibregl.CustomLayerInterface {
     maxX: number,
     maxY: number,
     stepScale: number,
+    isUpper: boolean,
     preRoll: boolean,
   ): void {
     const mx = minX + Math.random() * (maxX - minX);
@@ -356,16 +464,19 @@ export class WindParticleLayer implements maplibregl.CustomLayerInterface {
       return;
     }
 
-    // Pre-integrate a short streamline along the live vector field so ribbons appear full on frame 1!
     let cx = mx;
     let cy = my;
-    const colorMax = WIND_ALTITUDES[this.grid.altitude].colorMaxMs;
+    const colorMax = isUpper
+      ? WIND_ALTITUDES['250hPa'].colorMaxMs
+      : WIND_ALTITUDES[this.grid.altitude].colorMaxMs;
     let lastSpd = 0;
     for (let t = 0; t < TRAIL_LEN; t++) {
       this.trailX[base + t] = cx;
       this.trailY[base + t] = cy;
       const [lon, lat] = mercatorToLngLat(cx, cy);
-      const s = sampleWindAt(this.grid, lat, lon, this.hourFloat);
+      const s = isUpper
+        ? sampleUpperWindAt(this.grid, lat, lon, this.hourFloat)
+        : sampleWindAt(this.grid, lat, lon, this.hourFloat);
       if (s) {
         const cosLat = Math.max(0.22, Math.cos((lat * Math.PI) / 180));
         const mToMerc = 1 / (EARTH_CIRCUMFERENCE_M * cosLat);
@@ -381,36 +492,43 @@ export class WindParticleLayer implements maplibregl.CustomLayerInterface {
     if (!this.map || !this.grid) return;
     const [minX, minY, maxX, maxY] = this.getSpawnMercatorBounds();
     const zoom = this.map.getZoom();
-    const stepScale = this.computeSpeedScale(zoom);
+    const stacked = this.isStackedGrid();
+    const lowScale = this.computeSpeedScale(zoom, false);
+    const highScale = this.computeSpeedScale(zoom, true);
     for (let i = 0; i < PARTICLE_COUNT; i++) {
-      this.respawnParticle(i, minX, minY, maxX, maxY, stepScale, true);
+      const isUpper = stacked && i >= HALF_PARTICLES;
+      this.respawnParticle(
+        i,
+        minX,
+        minY,
+        maxX,
+        maxY,
+        isUpper ? highScale : lowScale,
+        isUpper,
+        true,
+      );
     }
     this.seeded = true;
     this.lastTickMs = performance.now();
-  }
-
-  private computeSpeedScale(zoom: number): number {
-    // Scales visually smoothly across continental (z=3.5) to metro (z=9) zooms,
-    // balancing gentle 10 m surface breezes against 150 kt 250 hPa jet cores.
-    const altitudeBoost =
-      this.grid?.altitude === '250hPa'
-        ? 0.52
-        : this.grid?.altitude === '850hPa'
-          ? 1.25
-          : 1.85;
-    return 18500 * Math.pow(2, 4.2 - zoom) * altitudeBoost;
   }
 
   private advanceParticles(dtSec: number): void {
     if (!this.map || !this.grid) return;
     const [minX, minY, maxX, maxY] = this.getSpawnMercatorBounds();
     const zoom = this.map.getZoom();
-    const stepScale = this.computeSpeedScale(zoom);
+    const stacked = this.isStackedGrid();
+    const lowScale = this.computeSpeedScale(zoom, false);
+    const highScale = this.computeSpeedScale(zoom, true);
     const motionFactor = this.reducedMotion ? 0.22 : 1.0;
     const effDt = Math.min(0.05, Math.max(0.008, dtSec)) * motionFactor;
-    const colorMax = WIND_ALTITUDES[this.grid.altitude].colorMaxMs;
+    const lowColorMax = WIND_ALTITUDES[this.grid.altitude].colorMaxMs;
+    const highColorMax = WIND_ALTITUDES['250hPa'].colorMaxMs;
 
     for (let i = 0; i < PARTICLE_COUNT; i++) {
+      const isUpper = stacked && i >= HALF_PARTICLES;
+      const stepScale = isUpper ? highScale : lowScale;
+      const colorMax = isUpper ? highColorMax : lowColorMax;
+
       this.ages[i] += effDt;
       const base = i * TRAIL_LEN;
       const headIdx = base + TRAIL_LEN - 1;
@@ -424,14 +542,16 @@ export class WindParticleLayer implements maplibregl.CustomLayerInterface {
         hy < minY ||
         hy > maxY
       ) {
-        this.respawnParticle(i, minX, minY, maxX, maxY, stepScale, false);
+        this.respawnParticle(i, minX, minY, maxX, maxY, stepScale, isUpper, false);
         continue;
       }
 
       const [lon, lat] = mercatorToLngLat(hx, hy);
-      const sample = sampleWindAt(this.grid, lat, lon, this.hourFloat);
+      const sample = isUpper
+        ? sampleUpperWindAt(this.grid, lat, lon, this.hourFloat)
+        : sampleWindAt(this.grid, lat, lon, this.hourFloat);
       if (!sample || sample.speedMs < 0.25) {
-        this.respawnParticle(i, minX, minY, maxX, maxY, stepScale, false);
+        this.respawnParticle(i, minX, minY, maxX, maxY, stepScale, isUpper, false);
         continue;
       }
 
@@ -440,7 +560,6 @@ export class WindParticleLayer implements maplibregl.CustomLayerInterface {
       const nx = hx + sample.u * mToMerc * stepScale * effDt;
       const ny = hy - sample.v * mToMerc * stepScale * effDt;
 
-      // Shift trail ring forward by 1 step
       for (let t = 0; t < TRAIL_LEN - 1; t++) {
         this.trailX[base + t] = this.trailX[base + t + 1];
         this.trailY[base + t] = this.trailY[base + t + 1];
@@ -451,18 +570,18 @@ export class WindParticleLayer implements maplibregl.CustomLayerInterface {
     }
   }
 
-  private packVertices(): number {
+  private packVertices(stacked: boolean): number {
     const out = this.vertexData;
     let ptr = 0;
 
     for (let i = 0; i < PARTICLE_COUNT; i++) {
       const base = i * TRAIL_LEN;
       const ageNorm = Math.min(1, Math.max(0, this.ages[i] / (this.maxAges[i] || 1)));
-      // Smooth sine envelope so ribbons gently fade in & fade out without harsh popping
       const life = Math.sin(ageNorm * Math.PI);
       if (life < 0.02) continue;
 
       const spd = this.speeds[i];
+      const layerFlag = stacked && i >= HALF_PARTICLES ? 1.0 : 0.0;
 
       for (let s = 0; s < SEGMENTS; s++) {
         const x0 = this.trailX[base + s];
@@ -470,39 +589,34 @@ export class WindParticleLayer implements maplibregl.CustomLayerInterface {
         const x1 = this.trailX[base + s + 1];
         const y1 = this.trailY[base + s + 1];
 
-        // Skip zero-length newborn segments
         const dx = x1 - x0;
         const dy = y1 - y0;
         if (dx * dx + dy * dy < 1e-13) continue;
 
         const p0 = s / SEGMENTS;
         const p1 = (s + 1) / SEGMENTS;
-
-        // Triangle 1: (0,-1), (0,+1), (1,-1)
-        // For end vertex (x1,y1), pass (x1+dx, y1+dy) as a_other so forward tangent stays consistent!
         const nx1 = x1 + dx;
         const ny1 = y1 + dy;
 
         // V0: P0, side -1
         out[ptr++] = x0; out[ptr++] = y0; out[ptr++] = x1; out[ptr++] = y1;
-        out[ptr++] = -1; out[ptr++] = p0; out[ptr++] = spd; out[ptr++] = life;
+        out[ptr++] = -1; out[ptr++] = p0; out[ptr++] = spd; out[ptr++] = life; out[ptr++] = layerFlag;
         // V1: P0, side +1
         out[ptr++] = x0; out[ptr++] = y0; out[ptr++] = x1; out[ptr++] = y1;
-        out[ptr++] = 1; out[ptr++] = p0; out[ptr++] = spd; out[ptr++] = life;
+        out[ptr++] = 1; out[ptr++] = p0; out[ptr++] = spd; out[ptr++] = life; out[ptr++] = layerFlag;
         // V2: P1, side -1
         out[ptr++] = x1; out[ptr++] = y1; out[ptr++] = nx1; out[ptr++] = ny1;
-        out[ptr++] = -1; out[ptr++] = p1; out[ptr++] = spd; out[ptr++] = life;
+        out[ptr++] = -1; out[ptr++] = p1; out[ptr++] = spd; out[ptr++] = life; out[ptr++] = layerFlag;
 
-        // Triangle 2: (0,+1), (1,+1), (1,-1)
         // V3: P0, side +1
         out[ptr++] = x0; out[ptr++] = y0; out[ptr++] = x1; out[ptr++] = y1;
-        out[ptr++] = 1; out[ptr++] = p0; out[ptr++] = spd; out[ptr++] = life;
+        out[ptr++] = 1; out[ptr++] = p0; out[ptr++] = spd; out[ptr++] = life; out[ptr++] = layerFlag;
         // V4: P1, side +1
         out[ptr++] = x1; out[ptr++] = y1; out[ptr++] = nx1; out[ptr++] = ny1;
-        out[ptr++] = 1; out[ptr++] = p1; out[ptr++] = spd; out[ptr++] = life;
+        out[ptr++] = 1; out[ptr++] = p1; out[ptr++] = spd; out[ptr++] = life; out[ptr++] = layerFlag;
         // V5: P1, side -1
         out[ptr++] = x1; out[ptr++] = y1; out[ptr++] = nx1; out[ptr++] = ny1;
-        out[ptr++] = -1; out[ptr++] = p1; out[ptr++] = spd; out[ptr++] = life;
+        out[ptr++] = -1; out[ptr++] = p1; out[ptr++] = spd; out[ptr++] = life; out[ptr++] = layerFlag;
       }
     }
 
@@ -527,7 +641,8 @@ export class WindParticleLayer implements maplibregl.CustomLayerInterface {
       this.advanceParticles(dt);
     }
 
-    const vertCount = this.packVertices();
+    const stacked = this.isStackedGrid();
+    const vertCount = this.packVertices(stacked);
     if (vertCount === 0) {
       if (!document.hidden) this.map.triggerRepaint();
       return;
@@ -540,37 +655,60 @@ export class WindParticleLayer implements maplibregl.CustomLayerInterface {
     const canvas = gl.canvas as HTMLCanvasElement;
     const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
 
-    // Lift wind streamlines cleanly above 3D mountains according to selected altitude layer
-    const terrainSpec = this.map.getTerrain();
-    const terrainExag = terrainSpec?.exaggeration ?? 1;
-    let elevationM = 0;
-    if (terrainSpec) {
-      const baseM =
-        this.grid.altitude === '250hPa'
-          ? 10500
-          : this.grid.altitude === '850hPa'
-            ? 4500
-            : 2800;
-      elevationM = baseM * Math.max(1, terrainExag);
+    // Harmonize 3D streamline altitude with StormReliefLayer's adaptive vertical exaggeration
+    // so 34 kft Jet Stream ribbons soar cleanly at true 34 kft cloud-top altitude!
+    const pitch = this.map.getPitch();
+    const zoom = this.map.getZoom();
+    const pitchBlend = this.view3D ? Math.max(0, Math.min(1, (pitch - 3) / 16)) : 0;
+    const reliefMult = Math.max(0.65, Math.min(2.0, this.terrainExaggeration / 1.35));
+    const zoomExag = Math.max(
+      1.65,
+      Math.min(10.5, 1.65 + Math.pow(Math.max(0, 8.8 - zoom), 1.38) * 0.85),
+    );
+    const altScale = zoomExag * reliefMult * pitchBlend;
+
+    let elevLowM = 0;
+    let elevHighM = 0;
+    if (pitchBlend > 0.01) {
+      if (stacked) {
+        // Surface 10 m hugs low near ground while 250 hPa Jet soars ~34,000 ft overhead!
+        elevLowM = 1200 * reliefMult * pitchBlend;
+        elevHighM = WIND_ALTITUDES['250hPa'].altitudeM * altScale;
+      } else if (this.grid.altitude === '250hPa') {
+        elevLowM = WIND_ALTITUDES['250hPa'].altitudeM * altScale;
+        elevHighM = elevLowM;
+      } else if (this.grid.altitude === '850hPa') {
+        elevLowM = WIND_ALTITUDES['850hPa'].altitudeM * altScale * 1.45;
+        elevHighM = elevLowM;
+      } else {
+        // 10 m surface gently clears mountain relief without floating off terrain
+        elevLowM = 1600 * reliefMult * pitchBlend;
+        elevHighM = elevLowM;
+      }
     }
-    const centerLatRad = (this.map.getCenter().lat * Math.PI) / 180;
-    const elevationMerc =
-      elevationM / (EARTH_CIRCUMFERENCE_M * Math.max(0.2, Math.cos(centerLatRad)));
 
     gl.useProgram(bundle.program);
-    gl.disable(gl.DEPTH_TEST);
     gl.disable(gl.STENCIL_TEST);
+    gl.disable(gl.CULL_FACE);
     gl.colorMask(true, true, true, true);
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
 
+    if (pitchBlend > 0.05) {
+      gl.enable(gl.DEPTH_TEST);
+      gl.depthFunc(gl.LEQUAL);
+      gl.depthMask(false);
+    } else {
+      gl.disable(gl.DEPTH_TEST);
+    }
+
     uploadProjectionUniforms(gl, bundle.projLocs, proj);
     gl.uniform2f(bundle.uResolution, canvas.width || 1, canvas.height || 1);
     gl.uniform1f(bundle.uDpr, dpr);
-    gl.uniform1f(bundle.uElevationM, elevationM);
-    gl.uniform1f(bundle.uElevationMerc, elevationMerc);
+    gl.uniform1f(bundle.uElevLowM, elevLowM);
+    gl.uniform1f(bundle.uElevHighM, elevHighM);
     gl.uniform1f(bundle.uIsDark, this.theme === 'dark' ? 1.0 : 0.0);
-    gl.uniform1f(bundle.uOpacity, this.theme === 'dark' ? 0.86 : 0.78);
+    gl.uniform1f(bundle.uStacked, stacked ? 1.0 : 0.0);
 
     gl.bindBuffer(gl.ARRAY_BUFFER, this.vbo);
     gl.bufferSubData(
@@ -592,17 +730,37 @@ export class WindParticleLayer implements maplibregl.CustomLayerInterface {
     gl.vertexAttribPointer(bundle.aSpeed, 1, gl.FLOAT, false, stride, 24);
     gl.enableVertexAttribArray(bundle.aLife);
     gl.vertexAttribPointer(bundle.aLife, 1, gl.FLOAT, false, stride, 28);
+    gl.enableVertexAttribArray(bundle.aLayer);
+    gl.vertexAttribPointer(bundle.aLayer, 1, gl.FLOAT, false, stride, 32);
 
+    // Optional altitude-cued ground shadow pass underneath elevated 850 hPa / 250 hPa / Stacked Jet ribbons!
+    const hasElevatedShadow =
+      pitchBlend > 0.22 &&
+      (stacked || this.grid.altitude === '250hPa' || this.grid.altitude === '850hPa');
+    if (hasElevatedShadow) {
+      gl.uniform1f(bundle.uShadowPass, 1.0);
+      gl.uniform1f(bundle.uMinLayer, stacked ? 0.5 : -0.5);
+      gl.uniform1f(
+        bundle.uOpacity,
+        (this.theme === 'dark' ? 0.34 : 0.22) * pitchBlend,
+      );
+      gl.drawArrays(gl.TRIANGLES, 0, vertCount);
+    }
+
+    // Main luminous multi-altitude 3D wind ribbons pass
+    gl.uniform1f(bundle.uShadowPass, 0.0);
+    gl.uniform1f(bundle.uMinLayer, -0.5);
+    gl.uniform1f(bundle.uOpacity, this.theme === 'dark' ? 0.88 : 0.80);
     gl.drawArrays(gl.TRIANGLES, 0, vertCount);
 
-    // Disable extra vertex attrib slots cleanly so MapLibre internal passes stay unaffected
+    gl.depthMask(true);
     gl.disableVertexAttribArray(bundle.aOther);
     gl.disableVertexAttribArray(bundle.aSide);
     gl.disableVertexAttribArray(bundle.aProgress);
     gl.disableVertexAttribArray(bundle.aSpeed);
     gl.disableVertexAttribArray(bundle.aLife);
+    gl.disableVertexAttribArray(bundle.aLayer);
 
-    // Continuous 60 FPS animation while tab is visible
     if (!document.hidden) {
       this.map.triggerRepaint();
     }

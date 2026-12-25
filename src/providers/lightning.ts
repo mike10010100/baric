@@ -12,6 +12,88 @@ const GOES_WEST_BOUNDS: GeoBounds = { west: -178, south: 6, east: -100, north: 6
 const TILE_PX = 256;
 const MAX_CACHE_ENTRIES = 96;
 
+export interface GlmFlashPoint {
+  lat: number;
+  lon: number;
+  intensity: number;
+}
+
+const glmFlashesByTile = new Map<string, GlmFlashPoint[]>();
+const glmFlashListeners = new Set<() => void>();
+
+function notifyGlmFlashListeners(): void {
+  for (const fn of glmFlashListeners) fn();
+}
+
+export function onGlmFlashesUpdated(listener: () => void): () => void {
+  glmFlashListeners.add(listener);
+  return () => glmFlashListeners.delete(listener);
+}
+
+function extractTileFlashPeaks(
+  field: Float32Array,
+  z: number,
+  x: number,
+  y: number,
+): GlmFlashPoint[] {
+  const n = 2 ** z;
+  const cells = 8;
+  const cellPx = TILE_PX / cells;
+  const peaks: GlmFlashPoint[] = [];
+
+  for (let cy = 0; cy < cells; cy++) {
+    for (let cx = 0; cx < cells; cx++) {
+      let bestVal = 0.14;
+      let bestPx = -1;
+      let bestPy = -1;
+      const y0 = cy * cellPx;
+      const x0 = cx * cellPx;
+      for (let py = y0; py < y0 + cellPx; py += 2) {
+        const row = py * TILE_PX;
+        for (let px = x0; px < x0 + cellPx; px += 2) {
+          const v = field[row + px];
+          if (v > bestVal) {
+            bestVal = v;
+            bestPx = px;
+            bestPy = py;
+          }
+        }
+      }
+      if (bestPx >= 0) {
+        const mx = (x + (bestPx + 0.5) / TILE_PX) / n;
+        const my = (y + (bestPy + 0.5) / TILE_PX) / n;
+        const lon = mx * 360 - 180;
+        const lat = (Math.atan(Math.sinh(Math.PI * (1 - 2 * my))) * 180) / Math.PI;
+        peaks.push({ lat, lon, intensity: bestVal });
+      }
+    }
+  }
+  peaks.sort((a, b) => b.intensity - a.intensity);
+  return peaks.slice(0, 14);
+}
+
+/**
+ * Returns spatially deduplicated elevated GOES GLM lightning flash clusters extracted from
+ * already-fetched `baric-glm://` tiles (zero extra network requests!).
+ */
+export function getCachedGlmFlashes(bucket: number): GlmFlashPoint[] {
+  const prefix = `${bucket}/`;
+  const grid = new Map<string, GlmFlashPoint>();
+  for (const [k, pts] of glmFlashesByTile.entries()) {
+    if (!k.startsWith(prefix)) continue;
+    for (const pt of pts) {
+      const gk = `${Math.round(pt.lat * 6)}:${Math.round(pt.lon * 6)}`;
+      const prev = grid.get(gk);
+      if (!prev || pt.intensity > prev.intensity) {
+        grid.set(gk, pt);
+      }
+    }
+  }
+  const list = Array.from(grid.values());
+  list.sort((a, b) => b.intensity - a.intensity);
+  return list.slice(0, 160);
+}
+
 // Pre-computed 1x1 fully transparent RGBA(0,0,0,0) PNG so empty/out-of-domain tiles resolve in 0ms
 const EMPTY_PNG_BYTES = Uint8Array.from(
   atob(
@@ -255,6 +337,19 @@ export function registerBaricGlmProtocol(): void {
         return { data: EMPTY_PNG_BYTES.slice(0) };
       }
 
+      // Extract elevated 3D flash centroids for StormColumns3DLayer (zero extra fetches!)
+      const peaks = extractTileFlashPeaks(field, z, x, y);
+      if (peaks.length > 0) {
+        const flashKey = `${bucket}/${z}/${x}/${y}`;
+        glmFlashesByTile.set(flashKey, peaks);
+        while (glmFlashesByTile.size > MAX_CACHE_ENTRIES) {
+          const oldest = glmFlashesByTile.keys().next().value;
+          if (!oldest) break;
+          glmFlashesByTile.delete(oldest);
+        }
+        notifyGlmFlashListeners();
+      }
+
       // Apply subtle 1-pixel luminous halo so individual GLM strikes read cleanly over radar
       const out = new Uint8ClampedArray(TILE_PX * TILE_PX * 4);
       for (let py = 0; py < TILE_PX; py++) {
@@ -303,4 +398,6 @@ export function registerBaricGlmProtocol(): void {
 
 export function clearBaricGlmCache(): void {
   tileCache.clear();
+  glmFlashesByTile.clear();
+  notifyGlmFlashListeners();
 }

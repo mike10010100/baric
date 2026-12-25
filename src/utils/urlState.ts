@@ -109,7 +109,7 @@ const VALID_PALETTES = new Set<PaletteId>([
 
 const VALID_SATS = new Set<SatelliteMode>(['off', 'ir', 'vis', 'wv']);
 
-const VALID_WIND_ALTS = new Set<WindAltitude>(['10m', '850hPa', '250hPa']);
+const VALID_WIND_ALTS = new Set<WindAltitude>(['10m', '850hPa', '250hPa', 'stacked']);
 
 const VALID_MOMENTS = new Set<SingleSiteProduct>([
   'REF',
@@ -247,6 +247,9 @@ export function parseUrlHash(hash: string): ParsedUrlState {
     } else if (VALID_WIND_ALTS.has(windRaw as WindAltitude)) {
       out.windEnabled = true;
       out.windAltitude = windRaw as WindAltitude;
+      if (windRaw === 'stacked' && out.view3D === undefined) {
+        out.view3D = true;
+      }
       out.hasAnyParam = true;
     }
   }
