@@ -325,3 +325,57 @@ export interface OverlayState {
   radarDomes: boolean;
   rangeRings: boolean;
 }
+
+export type WatchdogAlertCategory =
+  | 'extreme'
+  | 'severe'
+  | 'lightning'
+  | 'precip'
+  | 'advisory';
+
+export interface AlertWatchdogRules {
+  /** Master toggle for live in-app Dark Sky status banner & watchdog evaluation */
+  enabled: boolean;
+  /** Dispatch native OS / PWA notifications when Notification.permission === 'granted' */
+  browserNotifications: boolean;
+  /** Dark Sky hyperlocal rain / snow starting soon & ending soon alerts */
+  rainOnset: boolean;
+  /** Official NWS / ECCC / MET Norway warnings intersecting watched locations */
+  severeWarnings: boolean;
+  /** Live GOES GLM lightning strike proximity alerts */
+  lightningProximity: boolean;
+  /** Lightning alert radius in km (16 = 10 mi, 24 = 15 mi, 40 = 25 mi) */
+  lightningRadiusKm: 16 | 24 | 40;
+  /** Wind gust alert threshold in km/h (null = off, 48 ≈ 30 mph, 64 ≈ 40 mph, 80 ≈ 50 mph) */
+  highWindThresholdKmh: number | null;
+  /** Alert when temperature or feels-like drops to <= 0°C (32°F) */
+  freezeAlert: boolean;
+  /** Suppress non-extreme OS notifications during 10 PM – 7 AM local time */
+  quietHoursEnabled: boolean;
+}
+
+export interface WatchdogAlertItem {
+  id: string;
+  dedupeKey: string;
+  placeId: string;
+  placeName: string;
+  lat: number;
+  lon: number;
+  category: WatchdogAlertCategory;
+  title: string;
+  body: string;
+  timestampMs: number;
+  officialAlert?: WeatherAlertFeature;
+}
+
+export interface WatchdogLogEntry {
+  id: string;
+  dedupeKey: string;
+  category: WatchdogAlertCategory;
+  title: string;
+  body: string;
+  placeName: string;
+  lat: number;
+  lon: number;
+  firedAtMs: number;
+}

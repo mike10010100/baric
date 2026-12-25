@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import {
   AlertTriangle,
+  Bell,
   ChevronDown,
   ChevronUp,
   Droplets,
@@ -29,6 +30,7 @@ interface LocationDrawerProps {
   precipEta: PrecipEtaSummary | null;
   isSaved: boolean;
   onToggleSave: () => void;
+  onOpenAlertCenter?: () => void;
   units: UnitsSystem;
   onClose: () => void;
   onInspectStation: (station: RadarStation) => void;
@@ -62,6 +64,7 @@ export function LocationDrawer(props: LocationDrawerProps) {
     precipEta,
     isSaved,
     onToggleSave,
+    onOpenAlertCenter,
     units,
     onClose,
     onInspectStation,
@@ -96,17 +99,31 @@ export function LocationDrawer(props: LocationDrawerProps) {
         </div>
         <div className="drawer-header-actions">
           {weather && !loading && (
-            <button
-              type="button"
-              className={`drawer-action-btn drawer-save-btn ${isSaved ? 'is-saved' : ''}`}
-              onClick={onToggleSave}
-              aria-pressed={isSaved}
-              aria-label={isSaved ? 'Remove from Saved Places' : 'Save location'}
-              title={isSaved ? 'Remove from Saved Places' : 'Pin to Saved Places'}
-            >
-              <Star size={15} fill={isSaved ? 'currentColor' : 'none'} aria-hidden="true" />
-              <span className="show-mobile-lbl">{isSaved ? 'Saved' : 'Save'}</span>
-            </button>
+            <>
+              <button
+                type="button"
+                className={`drawer-action-btn drawer-save-btn ${isSaved ? 'is-saved' : ''}`}
+                onClick={onToggleSave}
+                aria-pressed={isSaved}
+                aria-label={isSaved ? 'Stop watching and remove from Saved Places' : 'Save and watch in My Alerts'}
+                title={isSaved ? 'Watched in My Alerts — click to unsave' : 'Save & watch in My Weather Alerts'}
+              >
+                <Star size={15} fill={isSaved ? 'currentColor' : 'none'} aria-hidden="true" />
+                <span className="show-mobile-lbl">{isSaved ? 'Watched' : 'Watch'}</span>
+              </button>
+              {onOpenAlertCenter && (
+                <button
+                  type="button"
+                  className="drawer-action-btn"
+                  onClick={onOpenAlertCenter}
+                  aria-label="Open My Weather Alerts"
+                  title="Configure Dark Sky rain, lightning & warning alerts"
+                >
+                  <Bell size={15} aria-hidden="true" />
+                  <span className="show-mobile-lbl">Alerts</span>
+                </button>
+              )}
+            </>
           )}
           <button
             type="button"
