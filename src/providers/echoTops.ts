@@ -232,6 +232,59 @@ export function getNeighborEchoTopFields(
   return out;
 }
 
+/**
+ * Pure cache-only lookup returning a 3×3 neighbor ring of already-cached NOAA Echo Tops
+ * heightfields aligned to radar tile `(z, x, y)`. Handles `z > 7` by cropping the matching
+ * sub-quadrant from cached `z = 7` parent tiles. NEVER initiates network requests!
+ */
+export function getCachedEchoTopRingForTile(
+  timeIso: string,
+  z: number,
+  x: number,
+  y: number,
+): { ring: Array<Uint8Array | undefined>; resPx: number } | null {
+  const timeKey = resolveEchoTopsTimeKey(timeIso);
+  if (!timeKey) return null;
+
+  if (z <= 7) {
+    const ring = getNeighborEchoTopFields(timeIso, z, x, y);
+    return ring.some(Boolean) ? { ring, resPx: ECHO_TOP_TILE_RES } : null;
+  }
+
+  // Extract sub-tiles from cached z=7 parent Echo Tops tiles (e.g. z=8 -> 64×64 sub-tiles)
+  const shift = z - 7;
+  const subSize = ECHO_TOP_TILE_RES >> shift;
+  if (subSize < 16) return null;
+  const mask = (1 << shift) - 1;
+  const n = 2 ** z;
+  const ring: Array<Uint8Array | undefined> = new Array(9);
+  let anyFound = false;
+
+  for (let dy = -1; dy <= 1; dy++) {
+    const ny = y + dy;
+    for (let dx = -1; dx <= 1; dx++) {
+      const nx = x + dx;
+      const idx = (dy + 1) * 3 + (dx + 1);
+      if (nx < 0 || nx >= n || ny < 0 || ny >= n) continue;
+      const entry = lruGet(buildEchoTopCacheKey(timeKey, 7, nx >> shift, ny >> shift));
+      if (!entry || entry.empty || !entry.heightField) continue;
+      const src = entry.heightField;
+      const srcRes = entry.resPx;
+      const crop = new Uint8Array(subSize * subSize);
+      const ox = (nx & mask) * subSize;
+      const oy = (ny & mask) * subSize;
+      for (let row = 0; row < subSize; row++) {
+        const sOff = (oy + row) * srcRes + ox;
+        crop.set(src.subarray(sOff, sOff + subSize), row * subSize);
+      }
+      ring[idx] = crop;
+      anyFound = true;
+    }
+  }
+
+  return anyFound ? { ring, resPx: subSize } : null;
+}
+
 async function decodeEchoTopsOnMainThread(
   urls: string[],
   size: number,

@@ -338,10 +338,17 @@ export function TimelineDock(props: TimelineDockProps) {
                   <Loader2 size={10} className="spin" />
                   {readyCount}/{frames.length}
                 </span>
+              ) : isForecastFrame && activeFrame?.kind === 'nowcast' && activeFrame.hrrrBlendWeight ? (
+                <span
+                  className="forecast-pill is-blend"
+                  title={`Smooth Forecast Blend: ${Math.round((1 - activeFrame.hrrrBlendWeight) * 100)}% Guided Optical Flow + ${Math.round(activeFrame.hrrrBlendWeight * 100)}% NOAA HRRR${hrrrRunShort ? ` (${hrrrRunShort} run)` : ''}`}
+                >
+                  BLEND {forecastDeltaLabel}
+                </span>
               ) : isForecastFrame && activeFrame?.kind === 'nowcast' ? (
                 <span
                   className="forecast-pill is-nowcast"
-                  title="Browser Optical-Flow Nowcast extrapolated directly from live radar scans"
+                  title="Steering-Guided Optical-Flow Nowcast extrapolated directly from live radar scans"
                 >
                   FLOW {forecastDeltaLabel}
                 </span>

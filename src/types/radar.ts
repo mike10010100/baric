@@ -108,6 +108,8 @@ export interface TimelineFrame {
   hrrrForecastMin?: number;
   /** HRRR run initialization UTC ISO string */
   hrrrModelInitIso?: string;
+  /** Blend weight toward NOAA HRRR on transitional nowcast frames (0 = pure flow, 0.8 = 20% flow / 80% HRRR) */
+  hrrrBlendWeight?: number;
   /** For browser optical-flow nowcast: latest live ISO & prior reference ISO */
   nowcastBaseIso?: string;
   nowcastPrevIso?: string;

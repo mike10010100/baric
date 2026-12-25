@@ -15,12 +15,21 @@ import type { CompositeMode, PaletteId, PrecipType } from '../types/radar';
 import {
   PAD_RATIO,
   advectPaddedNowcastField,
+  blendNowcastWithHrrr,
   buildPaddedField,
   encodeFlowToRgba,
   estimatePaddedOpticalFlow,
+  type HrrrBlendBounds,
   type OpticalFlowPrior,
 } from './opticalFlow';
-import { resolveUpstreamTasks, tileToMercatorBbox, type UpstreamTileTask } from './registry';
+import { getCachedEchoTopRingForTile } from './echoTops';
+import {
+  resolveUpstreamTasks,
+  tileIntersectsHrrr,
+  tileToGeoBounds,
+  tileToMercatorBbox,
+  type UpstreamTileTask,
+} from './registry';
 import { buildTileFlowPrior } from './steeringFlow';
 import type { TileWorkerRequest, TileWorkerResponse } from './tileWorker';
 
@@ -393,6 +402,14 @@ class TileWorkerPool {
     paletteId: PaletteId,
     signal: AbortSignal,
     prior?: OpticalFlowPrior | null,
+    extras?: {
+      echoTopRing?: Array<Uint8Array | undefined>;
+      echoTopResPx?: number;
+      hrrrField?: Uint8Array | null;
+      hrrrWeight?: number;
+      hrrrFadeToClear?: boolean;
+      tileBounds?: HrrrBlendBounds;
+    },
   ): Promise<TileWorkerResponse> {
     if (signal.aborted) {
       return Promise.reject(new DOMException('Aborted', 'AbortError'));
@@ -435,6 +452,12 @@ class TileWorkerPool {
         decay,
         paletteId,
         prior: prior ?? undefined,
+        echoTopRing: extras?.echoTopRing,
+        echoTopResPx: extras?.echoTopResPx,
+        hrrrField: extras?.hrrrField ?? undefined,
+        hrrrWeight: extras?.hrrrWeight,
+        hrrrFadeToClear: extras?.hrrrFadeToClear,
+        tileBounds: extras?.tileBounds,
       } satisfies TileWorkerRequest);
     });
   }
@@ -758,15 +781,24 @@ export function registerBaricTileProtocol(): void {
       return { data: bitmap };
     }
 
-    // Client-side Optical-Flow Nowcast (+15m / +30m / +45m) with seamless 3×3 neighbor halo stitching!
+    // Client-side Steering-Guided Optical-Flow Nowcast (+15m) & Smooth HRRR Blend (+30m / +45m / +60m)
     if (timeIso.startsWith('nowcast:')) {
       const payload = timeIso.slice(8);
-      const [scaleStr, rawBase, rawPrev, rawDtSec] = payload.split('|');
-      const scale = Math.max(0.25, Math.min(5, parseFloat(scaleStr) || 1.25));
+      const [scaleStr, rawBase, rawPrev, rawDtSec, rawHrrrCode, rawHrrrWeight] =
+        payload.split('|');
+      const scale = Math.max(0.25, Math.min(8, parseFloat(scaleStr) || 1.25));
       const baseIso = rawBase === 'live' ? '' : rawBase || '';
       const prevIso = rawPrev === 'live' ? '' : rawPrev || '';
       const parsedDt = rawDtSec ? parseInt(rawDtSec, 10) : NaN;
       const dtSec = Number.isFinite(parsedDt) && parsedDt >= 60 ? parsedDt : 720;
+      const hrrrCode = rawHrrrCode || '';
+      const parsedWeight = rawHrrrWeight ? parseFloat(rawHrrrWeight) : 0;
+      const hrrrWeight = Number.isFinite(parsedWeight)
+        ? Math.max(0, Math.min(1, parsedWeight))
+        : 0;
+      const wantHrrr = Boolean(
+        hrrrCode && hrrrWeight > 0 && tileIntersectsHrrr(z, x, y),
+      );
       const nowRes = 256;
       const padPx = Math.round(nowRes * PAD_RATIO); // 80 px halo
       const n = 2 ** z;
@@ -820,21 +852,50 @@ export function registerBaricTileProtocol(): void {
         return ring;
       };
 
-      const [currRing, prevRing] = await Promise.all([
+      const hrrrMode: CompositeMode = mode === 'canada-eccc' ? 'unified' : mode;
+      const [currRing, prevRing, hrrrEntry] = await Promise.all([
         loadRing(baseIso),
         loadRing(prevIso),
+        wantHrrr
+          ? ensureFieldCached(
+              hrrrMode,
+              nowRes,
+              `hrrr:${hrrrCode}`,
+              '',
+              z,
+              x,
+              y,
+              paletteId,
+              winterPrecip,
+              abortController.signal,
+              false,
+            )
+          : Promise.resolve(null),
       ]);
 
-      // Skip only if BOTH center AND all 8 neighbors are completely empty (storms can move into empty tiles!)
+      const hrrrField =
+        hrrrEntry && !hrrrEntry.empty && hrrrEntry.packedField
+          ? hrrrEntry.packedField
+          : null;
+      const hrrrFadeToClear = Boolean(wantHrrr && hrrrEntry?.empty);
+      const effectiveHrrrWeight = hrrrField || hrrrFadeToClear ? hrrrWeight : 0;
+      const tileBounds = effectiveHrrrWeight > 0 ? tileToGeoBounds(z, x, y) : undefined;
+
+      // Skip only when BOTH live radar ring AND aligned HRRR tile are completely empty
+      // (so brand-new HRRR convective initiation still fades in cleanly at +30m/+45m/+60m!)
       const hasAnyCurr = currRing.some(Boolean);
-      if (!hasAnyCurr) {
+      if (!hasAnyCurr && !hrrrField) {
         fieldCache.set(fieldKey, { empty: true, resPx: nowRes });
         notifyFieldListeners();
         return { data: await createEmptyBitmap() };
       }
 
       const decay = Math.max(0.82, 1 - scale * 0.04);
-      const prior = buildTileFlowPrior(z, x, y, dtSec, 0);
+      const prior = hasAnyCurr ? buildTileFlowPrior(z, x, y, dtSec, 0) : null;
+      // Opportunistically read any already-cached NOAA 1 km Echo Tops ring in RAM (0 extra requests!)
+      const echoTopInfo = hasAnyCurr
+        ? getCachedEchoTopRingForTile(baseIso, z, x, y)
+        : null;
       const pool = getWorkerPool();
 
       if (pool) {
@@ -847,6 +908,14 @@ export function registerBaricTileProtocol(): void {
           paletteId,
           abortController.signal,
           prior,
+          {
+            echoTopRing: echoTopInfo?.ring,
+            echoTopResPx: echoTopInfo?.resPx,
+            hrrrField,
+            hrrrWeight: effectiveHrrrWeight,
+            hrrrFadeToClear,
+            tileBounds,
+          },
         );
         if (resp.type !== 'done' || resp.empty) {
           fieldCache.set(fieldKey, { empty: true, resPx: nowRes });
@@ -869,18 +938,41 @@ export function registerBaricTileProtocol(): void {
       }
 
       // Main-thread fallback only when Workers/OffscreenCanvas are unavailable
-      const currPadded = buildPaddedField(currRing, nowRes, padPx);
+      const echoTopPadded = echoTopInfo
+        ? buildPaddedField(
+            echoTopInfo.ring,
+            echoTopInfo.resPx,
+            Math.round(echoTopInfo.resPx * PAD_RATIO),
+          )
+        : null;
       let advected: Uint8Array;
-      if (prevRing.some(Boolean)) {
-        const prevPadded = buildPaddedField(prevRing, nowRes, padPx);
-        const flow = estimatePaddedOpticalFlow(prevPadded, currPadded, prior);
-        flowRgbaCache.set(
-          `padflow:${mode}/${wTag}/${nowRes}/${prevIso || 'live'}->${baseIso || 'live'}/${z}/${x}/${y}`,
-          { rgba: encodeFlowToRgba(flow), dim: flow.dim, hasMotion: flow.hasMotion },
-        );
-        advected = advectPaddedNowcastField(currPadded, flow, scale, decay);
+      if (hasAnyCurr) {
+        const currPadded = buildPaddedField(currRing, nowRes, padPx);
+        if (prevRing.some(Boolean)) {
+          const prevPadded = buildPaddedField(prevRing, nowRes, padPx);
+          const flow = estimatePaddedOpticalFlow(prevPadded, currPadded, prior);
+          flowRgbaCache.set(
+            `padflow:${mode}/${wTag}/${nowRes}/${prevIso || 'live'}->${baseIso || 'live'}/${z}/${x}/${y}`,
+            { rgba: encodeFlowToRgba(flow), dim: flow.dim, hasMotion: flow.hasMotion },
+          );
+          advected = advectPaddedNowcastField(currPadded, flow, scale, decay, {
+            echoTopPadded,
+          });
+        } else {
+          advected = currRing[4] ?? new Uint8Array(nowRes * nowRes);
+        }
       } else {
-        advected = currRing[4] ?? new Uint8Array(nowRes * nowRes);
+        advected = new Uint8Array(nowRes * nowRes);
+      }
+
+      if (effectiveHrrrWeight > 0) {
+        advected = blendNowcastWithHrrr(
+          advected,
+          hrrrField,
+          effectiveHrrrWeight,
+          hrrrFadeToClear,
+          tileBounds,
+        );
       }
 
       let anyEcho = false;
