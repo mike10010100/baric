@@ -10,6 +10,7 @@ import {
 } from '../nexrad/polarMath';
 import type { Level2ScanRef } from '../nexrad/s3Client';
 import { findRadarAnchorLayer, loadBasemapStyle } from '../map/basemap';
+import { apply3DWorldState } from '../map/terrain3d';
 import { buildGeodesicLine } from '../utils/geoMeasure';
 import type {
   CrossSectionBaseline,
@@ -54,6 +55,11 @@ interface SplitRadarPaneProps {
   theme: ResolvedTheme;
   initialCenter: [number, number];
   initialZoom: number;
+  initialBearing?: number;
+  initialPitch?: number;
+  view3D: boolean;
+  terrainExaggeration: number;
+  buildings3D: boolean;
   station: RadarStation;
   level2Volume: Level2Volume | null;
   level2Scans: Level2ScanRef[];
@@ -224,6 +230,11 @@ export function SplitRadarPane(props: SplitRadarPaneProps) {
     theme,
     initialCenter,
     initialZoom,
+    initialBearing = 0,
+    initialPitch = 0,
+    view3D,
+    terrainExaggeration,
+    buildings3D,
     station,
     level2Volume,
     level2Scans,
@@ -251,6 +262,7 @@ export function SplitRadarPane(props: SplitRadarPaneProps) {
   const crosshairRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<maplibregl.Map | null>(null);
   const polarRef = useRef<PolarRadarLayer | null>(null);
+  const anchorLayerRef = useRef<string | undefined>(undefined);
   const styleReadyRef = useRef(false);
   const latestRef = useRef(props);
   latestRef.current = props;
@@ -275,11 +287,18 @@ export function SplitRadarPane(props: SplitRadarPaneProps) {
       },
       center: initialCenter,
       zoom: initialZoom,
-      minZoom: 2,
-      maxZoom: 14,
-      pitchWithRotate: false,
+      bearing: initialBearing,
+      pitch: view3D ? initialPitch : 0,
+      minZoom: 1.6,
+      maxZoom: 15,
+      maxPitch: view3D ? 75 : 0,
+      pitchWithRotate: true,
       attributionControl: false,
     });
+
+    if (!view3D) {
+      map.touchPitch.disable();
+    }
 
     const polar = new PolarRadarLayer('baric-polar-l2-split');
     polarRef.current = polar;
@@ -423,6 +442,7 @@ export function SplitRadarPane(props: SplitRadarPaneProps) {
       .then((style) => {
         if (cancelled || !mapRef.current) return;
         const anchor = findRadarAnchorLayer(style);
+        anchorLayerRef.current = anchor;
         let mounted = false;
 
         const onStyleReady = () => {
@@ -433,6 +453,14 @@ export function SplitRadarPane(props: SplitRadarPaneProps) {
           if (!map.getLayer(polarRef.current.id)) {
             map.addLayer(polarRef.current, anchor);
           }
+
+          apply3DWorldState(map, {
+            enabled: latestRef.current.view3D,
+            theme: latestRef.current.theme,
+            exaggeration: latestRef.current.terrainExaggeration,
+            buildings3D: latestRef.current.buildings3D,
+            anchorLayerId: anchor,
+          });
 
           const emptyFc: GeoJSON.FeatureCollection = {
             type: 'FeatureCollection',
@@ -550,6 +578,27 @@ export function SplitRadarPane(props: SplitRadarPaneProps) {
       cancelled = true;
     };
   }, [theme]);
+
+  // 2b. Synchronize Globe, 3D Terrain, Buildings & Pitch limits with Primary pane
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+    map.setMaxPitch(view3D ? 75 : 0);
+    if (view3D) {
+      map.touchPitch.enable();
+    } else {
+      map.touchPitch.disable();
+    }
+    if (styleReadyRef.current) {
+      apply3DWorldState(map, {
+        enabled: view3D,
+        theme,
+        exaggeration: terrainExaggeration,
+        buildings3D,
+        anchorLayerId: anchorLayerRef.current,
+      });
+    }
+  }, [view3D, theme, terrainExaggeration, buildings3D]);
 
   // 3. Synchronize polar sweep, moment, SRV storm motion, palette, opacity, and rings
   useEffect(() => {
