@@ -2624,6 +2624,16 @@ input[type="range"].baric-range:focus-visible {
 :root:has(> head > meta[name="color-scheme"][content="light"]) .tel-value.is-mix { color: #7e22ce; }
 :root:has(> head > meta[name="color-scheme"][content="light"]) .tel-value.is-ice { color: #be185d; }
 
+.tel-echotop {
+  color: #0369a1;
+  font-weight: 600;
+}
+
+.tel-echotop.is-est {
+  opacity: 0.86;
+  font-style: italic;
+}
+
 .tel-wind {
   color: #0f766e;
   font-weight: 600;
@@ -2635,6 +2645,9 @@ input[type="range"].baric-range:focus-visible {
 }
 
 @media (prefers-color-scheme: dark) {
+  .tel-echotop {
+    color: #7dd3fc;
+  }
   .tel-wind {
     color: #5eead4;
   }
@@ -2642,11 +2655,17 @@ input[type="range"].baric-range:focus-visible {
     color: #a5b4fc;
   }
 }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .tel-echotop {
+  color: #7dd3fc;
+}
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .tel-wind {
   color: #5eead4;
 }
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .tel-pressure {
   color: #a5b4fc;
+}
+:root:has(> head > meta[name="color-scheme"][content="light"]) .tel-echotop {
+  color: #0369a1;
 }
 :root:has(> head > meta[name="color-scheme"][content="light"]) .tel-wind {
   color: #0f766e;

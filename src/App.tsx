@@ -22,6 +22,7 @@ import {
   fetchSpcDay1Outlook,
   findAlertsAtPoint,
 } from './providers/alerts';
+import { clearEchoTopsCache } from './providers/echoTops';
 import { clearBaricGlmCache } from './providers/lightning';
 import { computePrecipEta } from './providers/precipEta';
 import { fetchNexradStormTracks } from './providers/stormTracks';
@@ -178,6 +179,12 @@ export function App() {
     initialUrl.terrainExaggeration ?? 1.35,
   );
   const [buildings3D, setBuildings3D] = useState<boolean>(initialUrl.buildings3D ?? true);
+  const [stormRelief3D, setStormRelief3D] = useState<boolean>(
+    initialUrl.stormRelief3D ?? true,
+  );
+  const [estimatedRelief3D, setEstimatedRelief3D] = useState<boolean>(
+    initialUrl.estimatedRelief3D ?? false,
+  );
   const [proMode, setProMode] = useState<boolean>(initialUrl.proMode ?? false);
   const [proPanelOpen, setProPanelOpen] = useState<boolean>(() => {
     if (!(initialUrl.proMode ?? false)) return false;
@@ -503,6 +510,7 @@ export function App() {
     if (clearCache) {
       setTimelineLoading(true);
       clearBaricTileCache();
+      clearEchoTopsCache();
       clearBaricGlmCache();
     }
     if (lightningEnabledRef.current || clearCache) {
@@ -1238,6 +1246,8 @@ export function App() {
         view3D,
         terrainExaggeration,
         buildings3D,
+        stormRelief3D,
+        estimatedRelief3D,
         proMode,
         windEnabled,
         windAltitude,
@@ -1267,6 +1277,8 @@ export function App() {
       view3D,
       terrainExaggeration,
       buildings3D,
+      stormRelief3D,
+      estimatedRelief3D,
       proMode,
       windEnabled,
       windAltitude,
@@ -1306,6 +1318,8 @@ export function App() {
     view3D,
     terrainExaggeration,
     buildings3D,
+    stormRelief3D,
+    estimatedRelief3D,
     proMode,
     windEnabled,
     windAltitude,
@@ -1589,6 +1603,8 @@ export function App() {
           view3D={view3D}
           terrainExaggeration={terrainExaggeration}
           buildings3D={buildings3D}
+          stormRelief3D={stormRelief3D}
+          estimatedRelief3D={estimatedRelief3D}
           compositeMode={compositeMode}
           winterPrecip={winterPrecip}
           palette={palette}
@@ -1715,6 +1731,10 @@ export function App() {
         onCycleTerrainExaggeration={handleCycleTerrainExaggeration}
         buildings3D={buildings3D}
         onToggleBuildings3D={() => setBuildings3D((v) => !v)}
+        stormRelief3D={stormRelief3D}
+        onToggleStormRelief3D={() => setStormRelief3D((v) => !v)}
+        estimatedRelief3D={estimatedRelief3D}
+        onToggleEstimatedRelief3D={() => setEstimatedRelief3D((v) => !v)}
         proMode={proMode}
         onTogglePro={handleTogglePro}
         onShareView={handleShareView}

@@ -160,6 +160,9 @@ export interface CursorTelemetry {
   secondaryUnit?: string;
   compositeDbz?: number | null;
   compositePrecipType?: PrecipType | null;
+  /** Measured NOAA Enhanced Echo Top (kft MSL) or optional clearly-labeled estimate */
+  echoTopKft?: number | null;
+  echoTopSource?: 'measured' | 'estimated' | null;
   windSpeedKmh?: number | null;
   windDirectionDeg?: number | null;
   windAltitude?: WindAltitude;

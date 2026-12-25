@@ -1,0 +1,436 @@
+import {
+  KFT_TO_KM,
+  decodeEchoTopByteToKft,
+  decodeNoaaEchoTopKft,
+  encodeEchoTopKftByte,
+  smoothEchoTopField,
+} from './echoTopsDecoder';
+import {
+  tileToGeoBounds,
+  tileToMercatorBbox,
+  type GeoBounds,
+} from './registry';
+import { runEchoTopsWorkerJob } from './tileHarmonizer';
+
+export const ECHO_TOP_TILE_RES = 128;
+
+export interface CachedEchoTopTile {
+  empty: boolean;
+  resPx: number;
+  /** Compact 128x128 8-bit heightfield: 0 = no 18 dBZ echo top, 1..255 = 0..70 kft MSL */
+  heightField?: Uint8Array;
+}
+
+interface EchoTopDomain {
+  id: string;
+  baseUrl: string;
+  layer: string;
+  bounds: GeoBounds;
+}
+
+const NOAA_ECHO_TOP_DOMAINS: EchoTopDomain[] = [
+  {
+    id: 'conus',
+    baseUrl: 'https://opengeo.ncep.noaa.gov/geoserver/conus/conus_neet_v18/ows',
+    layer: 'conus_neet_v18',
+    bounds: { west: -130.0, south: 20.0, east: -60.0, north: 55.0 },
+  },
+  {
+    id: 'alaska',
+    baseUrl: 'https://opengeo.ncep.noaa.gov/geoserver/alaska/alaska_neet_v18/ows',
+    layer: 'alaska_neet_v18',
+    bounds: { west: -178.0, south: 51.0, east: -128.0, north: 72.0 },
+  },
+  {
+    id: 'hawaii',
+    baseUrl: 'https://opengeo.ncep.noaa.gov/geoserver/hawaii/hawaii_neet_v18/ows',
+    layer: 'hawaii_neet_v18',
+    bounds: { west: -162.5, south: 17.5, east: -153.5, north: 24.0 },
+  },
+  {
+    id: 'carib',
+    baseUrl: 'https://opengeo.ncep.noaa.gov/geoserver/carib/carib_neet_v18/ows',
+    layer: 'carib_neet_v18',
+    bounds: { west: -70.5, south: 15.0, east: -62.5, north: 21.5 },
+  },
+];
+
+function intersects(a: GeoBounds, b: GeoBounds): boolean {
+  return a.west < b.east && a.east > b.west && a.south < b.north && a.north > b.south;
+}
+
+export function isPointInNoaaEchoTops(lat: number, lon: number): boolean {
+  for (const d of NOAA_ECHO_TOP_DOMAINS) {
+    const b = d.bounds;
+    if (lon >= b.west && lon <= b.east && lat >= b.south && lat <= b.north) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function tileIntersectsNoaaEchoTops(z: number, x: number, y: number): boolean {
+  const geo = tileToGeoBounds(z, x, y);
+  for (const d of NOAA_ECHO_TOP_DOMAINS) {
+    if (intersects(geo, d.bounds)) return true;
+  }
+  return false;
+}
+
+/**
+ * Normalizes a TimelineFrame's `isoTime` into the canonical Echo Tops timestamp key.
+ * - Observed scans -> exact ISO or ISO window
+ * - Optical-flow nowcast -> inherits the live/base observed Echo Tops scan
+ * - HRRR future model -> returns null (no measured radar echo tops exist in the future!)
+ */
+export function resolveEchoTopsTimeKey(timeIso: string): string | null {
+  if (!timeIso) return 'live';
+  if (timeIso.startsWith('hrrr:')) return null;
+  if (timeIso.startsWith('nowcast:')) {
+    const parts = timeIso.slice(8).split('|');
+    const rawBase = parts[1] ?? '';
+    return !rawBase || rawBase === 'live' ? 'live' : rawBase;
+  }
+  return timeIso;
+}
+
+function buildIsoWindow(iso: string, halfWindowMs: number): string {
+  if (iso.includes('/')) return iso;
+  const ms = Date.parse(iso);
+  if (Number.isNaN(ms)) return iso;
+  const start = new Date(ms - halfWindowMs).toISOString().replace(/\.\d{3}Z$/, 'Z');
+  const end = new Date(ms + halfWindowMs).toISOString().replace(/\.\d{3}Z$/, 'Z');
+  return `${start}/${end}`;
+}
+
+export function buildEchoTopsUrls(
+  z: number,
+  x: number,
+  y: number,
+  timeKey: string,
+  resPx = ECHO_TOP_TILE_RES,
+): string[] {
+  const geo = tileToGeoBounds(z, x, y);
+  const bbox = tileToMercatorBbox(z, x, y);
+  const bboxStr = bbox.map((v) => v.toFixed(2)).join(',');
+  const timeParam = timeKey !== 'live' ? buildIsoWindow(timeKey, 150 * 1000) : '';
+
+  const urls: string[] = [];
+  for (const d of NOAA_ECHO_TOP_DOMAINS) {
+    if (!intersects(geo, d.bounds)) continue;
+    const params = new URLSearchParams({
+      SERVICE: 'WMS',
+      VERSION: '1.3.0',
+      REQUEST: 'GetMap',
+      LAYERS: d.layer,
+      STYLES: '',
+      FORMAT: 'image/png',
+      TRANSPARENT: 'true',
+      WIDTH: String(resPx),
+      HEIGHT: String(resPx),
+      CRS: 'EPSG:3857',
+      BBOX: bboxStr,
+    });
+    if (timeParam) {
+      params.set('TIME', timeParam);
+    }
+    urls.push(`${d.baseUrl}?${params.toString()}`);
+  }
+  return urls;
+}
+
+// Bounded LRU cache (400 tiles * 16 KB = ~6.4 MB RAM ceiling)
+const MAX_ECHO_TOP_TILES = 400;
+const echoTopCache = new Map<string, CachedEchoTopTile>();
+const inflightEchoTops = new Set<string>();
+const echoTopListeners = new Set<() => void>();
+const MAX_CONCURRENT_ECHO_TOP_FETCHES = 8;
+
+function lruGet(key: string): CachedEchoTopTile | undefined {
+  const v = echoTopCache.get(key);
+  if (v !== undefined) {
+    echoTopCache.delete(key);
+    echoTopCache.set(key, v);
+  }
+  return v;
+}
+
+function lruSet(key: string, val: CachedEchoTopTile): void {
+  if (echoTopCache.has(key)) echoTopCache.delete(key);
+  echoTopCache.set(key, val);
+  if (echoTopCache.size > MAX_ECHO_TOP_TILES) {
+    const oldest = echoTopCache.keys().next().value;
+    if (oldest !== undefined) echoTopCache.delete(oldest);
+  }
+}
+
+function notifyEchoTopListeners(): void {
+  for (const fn of echoTopListeners) {
+    fn();
+  }
+}
+
+export function onEchoTopsCached(listener: () => void): () => void {
+  echoTopListeners.add(listener);
+  return () => echoTopListeners.delete(listener);
+}
+
+export function buildEchoTopCacheKey(timeKey: string, z: number, x: number, y: number): string {
+  return `neet/${timeKey}/${z}/${x}/${y}`;
+}
+
+export function getCachedEchoTopTile(
+  timeIso: string,
+  z: number,
+  x: number,
+  y: number,
+): CachedEchoTopTile | undefined {
+  const timeKey = resolveEchoTopsTimeKey(timeIso);
+  if (!timeKey) return undefined;
+  return lruGet(buildEchoTopCacheKey(timeKey, z, x, y));
+}
+
+/**
+ * Returns the 3x3 neighbor ring of decoded Echo Top heightfields for seamless padded
+ * GPU height textures (zero tile-boundary cracks across continental 3D storm decks).
+ */
+export function getNeighborEchoTopFields(
+  timeIso: string,
+  z: number,
+  x: number,
+  y: number,
+): Array<Uint8Array | undefined> {
+  const out: Array<Uint8Array | undefined> = new Array(9);
+  const timeKey = resolveEchoTopsTimeKey(timeIso);
+  if (!timeKey) return out;
+  const n = 2 ** z;
+  for (let dy = -1; dy <= 1; dy++) {
+    const ny = y + dy;
+    for (let dx = -1; dx <= 1; dx++) {
+      const nx = x + dx;
+      const idx = (dy + 1) * 3 + (dx + 1);
+      if (nx < 0 || nx >= n || ny < 0 || ny >= n) continue;
+      const entry = lruGet(buildEchoTopCacheKey(timeKey, z, nx, ny));
+      if (entry && !entry.empty && entry.heightField) {
+        out[idx] = entry.heightField;
+      }
+    }
+  }
+  return out;
+}
+
+async function decodeEchoTopsOnMainThread(
+  urls: string[],
+  size: number,
+): Promise<{ empty: boolean; cacheable: boolean; heightField?: Uint8Array }> {
+  const pixelCount = size * size;
+  const rawHeights = new Uint8Array(pixelCount);
+  let anyData = false;
+  let anyOk = false;
+  let anyFailed = false;
+
+  await Promise.all(
+    urls.map(async (url) => {
+      try {
+        const res = await fetch(url, { mode: 'cors' });
+        if (!res.ok) {
+          anyFailed = true;
+          return;
+        }
+        anyOk = true;
+        const blob = await res.blob();
+        if (blob.size < 80) return;
+        const bmp = await createImageBitmap(blob);
+        const canvas = document.createElement('canvas');
+        canvas.width = size;
+        canvas.height = size;
+        const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
+        ctx.imageSmoothingEnabled = false;
+        ctx.drawImage(bmp, 0, 0, size, size);
+        bmp.close();
+        const px = ctx.getImageData(0, 0, size, size).data;
+        for (let p = 0; p < pixelCount; p++) {
+          const o = p * 4;
+          const kft = decodeNoaaEchoTopKft(px[o], px[o + 1], px[o + 2], px[o + 3]);
+          if (kft <= 0) continue;
+          const b = encodeEchoTopKftByte(kft);
+          if (b > rawHeights[p]) {
+            rawHeights[p] = b;
+            anyData = true;
+          }
+        }
+      } catch {
+        anyFailed = true;
+      }
+    }),
+  );
+
+  if (!anyData) {
+    return { empty: true, cacheable: !(anyFailed && !anyOk) };
+  }
+  return {
+    empty: false,
+    cacheable: true,
+    heightField: smoothEchoTopField(rawHeights, size),
+  };
+}
+
+/**
+ * Lazily fetches & decodes a NOAA `neet_v18` Echo Tops tile completely off the main thread
+ * using Baric's shared 4-worker pool. Strictly gated by concurrency cap so rapid panning
+ * never floods NOAA OpenGeo. NEVER called when 2D flat mode is active.
+ */
+export function requestEchoTopTileAsync(
+  timeIso: string,
+  z: number,
+  x: number,
+  y: number,
+): void {
+  const timeKey = resolveEchoTopsTimeKey(timeIso);
+  if (!timeKey) return;
+  const clampedZ = Math.max(1, Math.min(7, z));
+  const scaleDiff = z - clampedZ;
+  const tx = scaleDiff > 0 ? x >> scaleDiff : x;
+  const ty = scaleDiff > 0 ? y >> scaleDiff : y;
+
+  const key = buildEchoTopCacheKey(timeKey, clampedZ, tx, ty);
+  if (echoTopCache.has(key) || inflightEchoTops.has(key)) return;
+  if (inflightEchoTops.size >= MAX_CONCURRENT_ECHO_TOP_FETCHES) return;
+
+  const urls = buildEchoTopsUrls(clampedZ, tx, ty, timeKey, ECHO_TOP_TILE_RES);
+  if (urls.length === 0) {
+    lruSet(key, { empty: true, resPx: ECHO_TOP_TILE_RES });
+    return;
+  }
+
+  inflightEchoTops.add(key);
+
+  const handleResult = (res: { empty: boolean; cacheable: boolean; heightField?: Uint8Array }) => {
+    if (!res.empty && res.heightField) {
+      lruSet(key, {
+        empty: false,
+        resPx: ECHO_TOP_TILE_RES,
+        heightField: res.heightField,
+      });
+      notifyEchoTopListeners();
+    } else if (res.cacheable) {
+      lruSet(key, { empty: true, resPx: ECHO_TOP_TILE_RES });
+      notifyEchoTopListeners();
+    }
+  };
+
+  runEchoTopsWorkerJob(urls, ECHO_TOP_TILE_RES)
+    .then((workerResp) => {
+      if (workerResp && workerResp.type === 'echo-tops-done') {
+        handleResult({
+          empty: workerResp.empty,
+          cacheable: workerResp.cacheable,
+          heightField: workerResp.heightField,
+        });
+      } else if (workerResp === null) {
+        return decodeEchoTopsOnMainThread(urls, ECHO_TOP_TILE_RES).then(handleResult);
+      }
+      return undefined;
+    })
+    .catch(() => {
+      // Transient fetch abort/failure; stays uncached so next settled render can retry
+    })
+    .finally(() => {
+      inflightEchoTops.delete(key);
+    });
+}
+
+/**
+ * Samples live measured NOAA Echo Top altitude at `(lat, lon)` from cached 128x128 heightfields
+ * (with bilinear interpolation across neighboring pixels for smooth cursor readouts).
+ */
+export function sampleEchoTopAt(
+  lat: number,
+  lon: number,
+  zoom: number,
+  timeIso: string,
+): { kft: number; km: number } | null {
+  const timeKey = resolveEchoTopsTimeKey(timeIso);
+  if (!timeKey || !isPointInNoaaEchoTops(lat, lon)) return null;
+
+  const idealZ = Math.min(7, Math.max(2, Math.floor(zoom) - 1));
+  const zCandidates = Array.from(
+    new Set([idealZ, Math.min(7, idealZ + 1), Math.max(2, idealZ - 1), 5, 4, 3]),
+  );
+
+  const latRad = (lat * Math.PI) / 180;
+  const mercYUnit =
+    (1 - Math.log(Math.tan(latRad) + 1 / Math.cos(latRad)) / Math.PI) / 2;
+  const mercXUnit = (lon + 180) / 360;
+
+  for (const z of zCandidates) {
+    const n = 2 ** z;
+    const xFloat = mercXUnit * n;
+    const yFloat = mercYUnit * n;
+    const x = Math.floor(xFloat);
+    const y = Math.floor(yFloat);
+    if (x < 0 || x >= n || y < 0 || y >= n) continue;
+
+    const entry = lruGet(buildEchoTopCacheKey(timeKey, z, x, y));
+    if (!entry) continue;
+    if (entry.empty || !entry.heightField) return null;
+
+    const res = entry.resPx;
+    const fx = Math.max(0, Math.min(res - 1.001, (xFloat - x) * res - 0.5));
+    const fy = Math.max(0, Math.min(res - 1.001, (yFloat - y) * res - 0.5));
+    const ix = Math.floor(fx);
+    const iy = Math.floor(fy);
+    const tx = fx - ix;
+    const ty = fy - iy;
+
+    const h = entry.heightField;
+    const v00 = h[iy * res + ix];
+    const v10 = h[iy * res + Math.min(res - 1, ix + 1)];
+    const v01 = h[Math.min(res - 1, iy + 1) * res + ix];
+    const v11 = h[Math.min(res - 1, iy + 1) * res + Math.min(res - 1, ix + 1)];
+
+    // If center nearest pixel is zero, avoid bleeding distant echo tops into clear air
+    const nearX = Math.min(res - 1, Math.max(0, Math.floor((xFloat - x) * res)));
+    const nearY = Math.min(res - 1, Math.max(0, Math.floor((yFloat - y) * res)));
+    const centerByte = h[nearY * res + nearX];
+    if (centerByte === 0) return null;
+
+    // Average only active corners to keep sharp edges crisp without under-reporting tops
+    let sum = 0;
+    let wSum = 0;
+    const w00 = (1 - tx) * (1 - ty);
+    const w10 = tx * (1 - ty);
+    const w01 = (1 - tx) * ty;
+    const w11 = tx * ty;
+    if (v00 > 0) { sum += v00 * w00; wSum += w00; }
+    if (v10 > 0) { sum += v10 * w10; wSum += w10; }
+    if (v01 > 0) { sum += v01 * w01; wSum += w01; }
+    if (v11 > 0) { sum += v11 * w11; wSum += w11; }
+
+    const interpByte = wSum > 0 ? sum / wSum : centerByte;
+    const kft = decodeEchoTopByteToKft(interpByte);
+    if (kft < 1.5) return null;
+    return {
+      kft: Math.round(kft * 10) / 10,
+      km: Math.round(kft * KFT_TO_KM * 10) / 10,
+    };
+  }
+  return null;
+}
+
+/**
+ * Clearly labeled empirical reflectivity -> storm-top estimate used ONLY when:
+ * - User explicitly enables "Estimated 3D Relief" outside NOAA US coverage, OR
+ * - Viewing HRRR future simulated radar frames in 3D mode (no real radar echo tops exist yet).
+ */
+export function estimateEchoTopKftFromDbz(dbz: number): number {
+  if (dbz < 8) return 0;
+  // Conservative stratiform-to-convective curve: 15 dBZ -> ~10 kft, 35 dBZ -> ~23 kft, 55 dBZ -> ~40 kft, 65+ dBZ -> ~50 kft
+  const norm = Math.max(0, Math.min(1, (dbz - 8) / 62));
+  return Math.round((6 + Math.pow(norm, 1.18) * 44) * 10) / 10;
+}
+
+export function clearEchoTopsCache(): void {
+  echoTopCache.clear();
+  notifyEchoTopListeners();
+}

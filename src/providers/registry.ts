@@ -37,7 +37,7 @@ export interface RadarProviderInfo {
 export const RADAR_PROVIDERS: RadarProviderInfo[] = [
   {
     id: 'noaa-opengeo-conus',
-    name: 'US MRMS QC Reflectivity & Precip Type (2-min)',
+    name: 'US MRMS QC Reflectivity, Precip Type & 3D Echo Tops (2-min)',
     agency: 'NOAA / NWS OpenGeo',
     region: 'CONUS · AK · HI · PR',
     bounds: { west: -179.0, south: 15.0, east: -62.0, north: 72.0 },

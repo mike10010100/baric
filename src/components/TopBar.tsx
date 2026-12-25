@@ -44,6 +44,10 @@ interface TopBarProps {
   onCycleTerrainExaggeration: () => void;
   buildings3D: boolean;
   onToggleBuildings3D: () => void;
+  stormRelief3D: boolean;
+  onToggleStormRelief3D: () => void;
+  estimatedRelief3D: boolean;
+  onToggleEstimatedRelief3D: () => void;
   proMode: boolean;
   onTogglePro: () => void;
   onShareView: () => Promise<boolean>;
@@ -104,6 +108,10 @@ export function TopBar(props: TopBarProps) {
     onCycleTerrainExaggeration,
     buildings3D,
     onToggleBuildings3D,
+    stormRelief3D,
+    onToggleStormRelief3D,
+    estimatedRelief3D,
+    onToggleEstimatedRelief3D,
     proMode,
     onTogglePro,
     onShareView,
@@ -738,6 +746,30 @@ export function TopBar(props: TopBarProps) {
               title="Show subtle translucent 3D building skylines at city zoom when 3D is active"
             >
               {buildings3D ? 'On (3D)' : 'Off'}
+            </button>
+          </div>
+          <div className="setting-label-row">
+            <span className="setting-label">3D Storm Heights</span>
+            <button
+              type="button"
+              className={`chip-toggle ${stormRelief3D ? 'is-on' : ''}`}
+              onClick={onToggleStormRelief3D}
+              aria-pressed={stormRelief3D}
+              title="Sculpt 3D radar storm decks across the US using live NOAA 1 km Enhanced Echo Tops (conus_neet_v18) when 3D is active"
+            >
+              {stormRelief3D ? 'Measured (US)' : 'Flat'}
+            </button>
+          </div>
+          <div className="setting-label-row">
+            <span className="setting-label">Estimated 3D Relief</span>
+            <button
+              type="button"
+              className={`chip-toggle ${estimatedRelief3D ? 'is-on' : ''}`}
+              onClick={onToggleEstimatedRelief3D}
+              aria-pressed={estimatedRelief3D}
+              title="Outside NOAA measured Echo Tops coverage (Canada, Europe, Japan, Global) & HRRR forecasts, estimate 3D storm relief from reflectivity"
+            >
+              {estimatedRelief3D ? 'Est. Outside US' : 'Off (Measured Only)'}
             </button>
           </div>
           <div className="setting-label-row">

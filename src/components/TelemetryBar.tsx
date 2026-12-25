@@ -109,6 +109,18 @@ export function TelemetryBar({ telemetry, units, proMode, winterPrecip }: Teleme
   }
 
   const ptype = telemetry.compositePrecipType ?? 'rain';
+  const echoTopReadout =
+    telemetry.echoTopKft != null && telemetry.echoTopKft >= 1.5
+      ? (() => {
+          const val =
+            units === 'imperial'
+              ? `${telemetry.echoTopKft.toFixed(1)} kft`
+              : `${(telemetry.echoTopKft * 0.3048).toFixed(1)} km`;
+          return telemetry.echoTopSource === 'estimated'
+            ? `Est. Top ~${val}`
+            : `Echo Top ${val}`;
+        })()
+      : null;
 
   return (
     <div className="telemetry-pill glass-pill" aria-live="off">
@@ -116,6 +128,18 @@ export function TelemetryBar({ telemetry, units, proMode, winterPrecip }: Teleme
         <span className={`tel-value ${winterPrecip ? `is-${ptype}` : ''}`}>
           ~{telemetry.compositeDbz} dBZ
           {winterPrecip ? ` · ${PRECIP_LABEL[ptype]}` : ''}
+        </span>
+      )}
+      {echoTopReadout && (
+        <span
+          className={`tel-echotop ${telemetry.echoTopSource === 'estimated' ? 'is-est' : ''}`}
+          title={
+            telemetry.echoTopSource === 'estimated'
+              ? 'Estimated storm-top height from reflectivity (outside measured NOAA Echo Tops coverage)'
+              : 'Measured NOAA MRMS 18 dBZ Enhanced Echo Top altitude (MSL)'
+          }
+        >
+          {echoTopReadout}
         </span>
       )}
       {windReadout && <span className="tel-wind">Wind {windReadout}</span>}

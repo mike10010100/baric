@@ -15,6 +15,12 @@ import {
 import type { Level2ScanRef } from '../nexrad/s3Client';
 import type { DualPaneSyncBus } from '../components/SplitRadarPane';
 import {
+  estimateEchoTopKftFromDbz,
+  isPointInNoaaEchoTops,
+  onEchoTopsCached,
+  sampleEchoTopAt,
+} from '../providers/echoTops';
+import {
   generateIsobarsFromGrid,
   type IsobarGeoJsonBundle,
 } from '../providers/isobars';
@@ -63,6 +69,7 @@ import type {
   WindGrid,
 } from '../types/radar';
 import { GpuRadarLayer } from './GpuRadarLayer';
+import { StormReliefLayer } from './StormReliefLayer';
 import { WindParticleLayer } from './WindParticleLayer';
 import { findRadarAnchorLayer, loadBasemapStyle } from './basemap';
 import { apply3DWorldState } from './terrain3d';
@@ -82,6 +89,8 @@ interface RadarMapProps {
   view3D: boolean;
   terrainExaggeration: number;
   buildings3D: boolean;
+  stormRelief3D: boolean;
+  estimatedRelief3D: boolean;
   compositeMode: CompositeMode;
   winterPrecip: boolean;
   palette: PaletteId;
@@ -289,6 +298,8 @@ export function RadarMap(props: RadarMapProps) {
     view3D,
     terrainExaggeration,
     buildings3D,
+    stormRelief3D,
+    estimatedRelief3D,
     compositeMode,
     winterPrecip,
     palette,
@@ -356,6 +367,7 @@ export function RadarMap(props: RadarMapProps) {
   const anchorLayerRef = useRef<string | undefined>(undefined);
   const polarLayerRef = useRef<PolarRadarLayer | null>(null);
   const volumetricLayerRef = useRef<VolumetricRadarLayer | null>(null);
+  const stormReliefLayerRef = useRef<StormReliefLayer | null>(null);
   const gpuLayerRef = useRef<GpuRadarLayer | null>(null);
   const windLayerRef = useRef<WindParticleLayer | null>(null);
   const windGridRef = useRef<WindGrid | null>(null);
@@ -447,6 +459,7 @@ export function RadarMap(props: RadarMapProps) {
 
     polarLayerRef.current = new PolarRadarLayer();
     volumetricLayerRef.current = new VolumetricRadarLayer();
+    stormReliefLayerRef.current = new StormReliefLayer();
     gpuLayerRef.current = new GpuRadarLayer();
     windLayerRef.current = new WindParticleLayer();
     mapRef.current = map;
@@ -707,11 +720,36 @@ export function RadarMap(props: RadarMapProps) {
         cur.isobarsEnabled && windGridRef.current
           ? samplePressureAt(windGridRef.current, lat, lon, forecastHour)
           : null;
+
+      let echoTopKft: number | null = null;
+      let echoTopSource: 'measured' | 'estimated' | null = null;
+      if (cur.view3D && cur.stormRelief3D && compSample) {
+        const isHrrr = activeFrame?.kind === 'hrrr';
+        const measured = !isHrrr
+          ? sampleEchoTopAt(lat, lon, map.getZoom(), activeFrame?.isoTime ?? '')
+          : null;
+        if (measured) {
+          echoTopKft = measured.kft;
+          echoTopSource = 'measured';
+        } else if (
+          cur.estimatedRelief3D &&
+          (isHrrr || !isPointInNoaaEchoTops(lat, lon))
+        ) {
+          const est = estimateEchoTopKftFromDbz(compSample.dbz);
+          if (est >= 2) {
+            echoTopKft = est;
+            echoTopSource = 'estimated';
+          }
+        }
+      }
+
       cur.onTelemetryChange({
         lat,
         lon,
         compositeDbz: compSample?.dbz ?? null,
         compositePrecipType: compSample?.precipType ?? null,
+        echoTopKft,
+        echoTopSource,
         windSpeedKmh: windSample?.speedKmh ?? null,
         windDirectionDeg: windSample?.directionFromDeg ?? null,
         windAltitude: cur.windEnabled ? cur.windAltitude : undefined,
@@ -791,6 +829,16 @@ export function RadarMap(props: RadarMapProps) {
         cur.selectedStation !== null &&
         (cur.selectedStation.stationType === 'TDWR' || cur.level2Volume !== null);
       const effectiveOpacity = singleSiteActive ? cur.radarOpacity * 0.22 : cur.radarOpacity;
+      const stormReliefActive =
+        cur.view3D &&
+        cur.stormRelief3D &&
+        !cur.volumetric3D &&
+        !singleSiteActive &&
+        cur.compositeMode !== 'us-ptype';
+      const groundOpacity =
+        stormReliefActive && map.getPitch() >= 8
+          ? effectiveOpacity * 0.68
+          : effectiveOpacity;
 
       const wantGpu =
         cur.compositeMode !== 'us-ptype' &&
@@ -803,7 +851,7 @@ export function RadarMap(props: RadarMapProps) {
         compositeMode: cur.compositeMode,
         winterPrecip: cur.winterPrecip,
         palette: cur.palette,
-        opacity: effectiveOpacity,
+        opacity: groundOpacity,
         smooth: cur.smoothRadar,
         minDbz: cur.minDbz,
         stormBloom: cur.stormBloom,
@@ -812,16 +860,34 @@ export function RadarMap(props: RadarMapProps) {
         isPlaying: compositePlaying && cur.liquidFlow,
       });
 
+      stormReliefLayerRef.current?.setConfig({
+        enabled: stormReliefActive,
+        estimatedOutsideConus: cur.estimatedRelief3D,
+        terrainExaggeration: cur.terrainExaggeration,
+        compositeMode: cur.compositeMode,
+        winterPrecip: cur.winterPrecip,
+        palette: cur.palette,
+        opacity: effectiveOpacity,
+        smooth: cur.smoothRadar,
+        minDbz: cur.minDbz,
+        stormBloom: cur.stormBloom,
+        theme: cur.theme,
+        frames: cur.frames,
+        isPlaying: compositePlaying && cur.liquidFlow,
+        liquidFlow: cur.liquidFlow,
+      });
+
       if (!compositePlaying || !cur.liquidFlow) {
         playheadRef.current = cur.activeFrameIndex;
         gpu.setPlayhead(cur.activeFrameIndex);
+        stormReliefLayerRef.current?.setPlayhead(cur.activeFrameIndex);
       }
 
       const covered = wantGpu && gpu.hasRenderableCoverage();
       gpuTakingOverRef.current = covered;
 
       const activeFrame = cur.frames[cur.activeFrameIndex];
-      const rasterOpacity = covered ? 0 : effectiveOpacity;
+      const rasterOpacity = covered ? 0 : groundOpacity;
       for (let i = 0; i < cur.frames.length; i++) {
         const id = `${COMP_PREFIX}${i}`;
         const isCurrent = i === cur.activeFrameIndex;
@@ -1068,6 +1134,10 @@ export function RadarMap(props: RadarMapProps) {
 
     const unsubField = onTileFieldCached(() => {
       scheduleGpuSync();
+      stormReliefLayerRef.current?.triggerRepaint();
+    });
+    const unsubEchoTops = onEchoTopsCached(() => {
+      stormReliefLayerRef.current?.triggerRepaint();
     });
 
     // Smooth hardware WebGL zoom during playback:
@@ -1082,6 +1152,7 @@ export function RadarMap(props: RadarMapProps) {
       }
       zoomInteractingRef.current = true;
       gpuLayerRef.current?.setInteracting(true);
+      stormReliefLayerRef.current?.setInteracting(true);
       applyZoomLayerVisibility(true);
       syncGpuVisibility();
     });
@@ -1106,6 +1177,7 @@ export function RadarMap(props: RadarMapProps) {
         zoomSettleTimer = null;
         zoomInteractingRef.current = false;
         gpuLayerRef.current?.setInteracting(false);
+        stormReliefLayerRef.current?.setInteracting(false);
         applyZoomLayerVisibility(false);
         reportReadiness();
         syncGpuVisibility();
@@ -1142,7 +1214,10 @@ export function RadarMap(props: RadarMapProps) {
       setIsPitched((prev) => (prev === pitchedNow ? prev : pitchedNow));
     };
     map.on('rotate', syncCompass);
-    map.on('pitch', syncCompass);
+    map.on('pitch', () => {
+      syncCompass();
+      scheduleGpuSync();
+    });
     syncCompass();
 
     map.on('moveend', (ev) => {
@@ -1170,6 +1245,7 @@ export function RadarMap(props: RadarMapProps) {
 
     return () => {
       unsubField();
+      unsubEchoTops();
       resizeObserver.disconnect();
       syncBus.syncFromSecondary = null;
       syncBus.setPrimaryMirrorCoord = null;
@@ -1219,6 +1295,7 @@ export function RadarMap(props: RadarMapProps) {
             anchor,
             gpuLayerRef.current!,
             polarLayerRef.current!,
+            stormReliefLayerRef.current!,
             volumetricLayerRef.current!,
             windLayerRef.current!,
             latestRef.current.theme,
@@ -1332,6 +1409,7 @@ export function RadarMap(props: RadarMapProps) {
       lastEmittedFrameRef.current = activeFrameIndex;
       playheadRef.current = activeFrameIndex;
       gpuLayerRef.current?.setPlayhead(activeFrameIndex);
+      stormReliefLayerRef.current?.setPlayhead(activeFrameIndex);
     }
     syncCompositeLayers(
       map,
@@ -1365,6 +1443,11 @@ export function RadarMap(props: RadarMapProps) {
     minDbz,
     stormBloom,
     theme,
+    view3D,
+    terrainExaggeration,
+    stormRelief3D,
+    estimatedRelief3D,
+    volumetric3D,
     proMode,
     selectedStation,
     level2Volume,
@@ -1421,6 +1504,7 @@ export function RadarMap(props: RadarMapProps) {
       if (playheadRef.current < initRange.start || playheadRef.current >= initRange.end) {
         playheadRef.current = initRange.start;
         if (useGpu) gpu.setPlayhead(initRange.start);
+        stormReliefLayerRef.current?.setPlayhead(initRange.start);
         if (lastEmittedFrameRef.current !== initRange.start) {
           lastEmittedFrameRef.current = initRange.start;
           latestRef.current.onPlaybackFrameChange(initRange.start);
@@ -1477,6 +1561,7 @@ export function RadarMap(props: RadarMapProps) {
           if (useGpu) {
             gpu.setPlayhead(playheadRef.current);
           }
+          stormReliefLayerRef.current?.setPlayhead(playheadRef.current);
 
           const floorIdx = Math.max(
             0,
@@ -1783,6 +1868,7 @@ function setupOverlayLayers(
   anchor: string | undefined,
   gpuLayer: GpuRadarLayer,
   polarLayer: PolarRadarLayer,
+  stormReliefLayer: StormReliefLayer,
   volumetricLayer: VolumetricRadarLayer,
   windLayer: WindParticleLayer,
   theme: ResolvedTheme,
@@ -1803,6 +1889,11 @@ function setupOverlayLayers(
   // GPU Wind Streamlines Layer (glides cleanly above radar and beneath city labels/roads)
   if (!map.getLayer(windLayer.id)) {
     map.addLayer(windLayer, anchor);
+  }
+
+  // CONUS 3D Sculpted Storm-Height Relief Layer (NOAA conus_neet_v18 Enhanced Echo Tops)
+  if (!map.getLayer(stormReliefLayer.id)) {
+    map.addLayer(stormReliefLayer);
   }
 
   // True WebGL2 TEXTURE_3D Volumetric NEXRAD Storm Raymarcher (soars above 3D terrain & buildings!)

@@ -370,6 +370,51 @@ class TileWorkerPool {
       } satisfies TileWorkerRequest);
     });
   }
+
+  runEchoTops(
+    urls: string[],
+    resPx: number,
+    signal?: AbortSignal,
+  ): Promise<TileWorkerResponse> {
+    if (signal?.aborted) {
+      return Promise.reject(new DOMException('Aborted', 'AbortError'));
+    }
+    const id = this.nextId++;
+    const workerIdx = this.rrIdx++ % this.workers.length;
+    const worker = this.workers[workerIdx];
+
+    return new Promise((resolve, reject) => {
+      const onAbort = () => {
+        const entry = this.pending.get(id);
+        if (entry) {
+          this.pending.delete(id);
+          worker.postMessage({ type: 'abort', id } satisfies TileWorkerRequest);
+          reject(new DOMException('Aborted', 'AbortError'));
+        }
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
+
+      this.pending.set(id, {
+        workerIdx,
+        job: {
+          resolve: (r) => {
+            signal?.removeEventListener('abort', onAbort);
+            resolve(r);
+          },
+          reject: (e) => {
+            signal?.removeEventListener('abort', onAbort);
+            reject(e);
+          },
+        },
+      });
+      worker.postMessage({
+        type: 'echo-tops',
+        id,
+        urls,
+        resPx,
+      } satisfies TileWorkerRequest);
+    });
+  }
 }
 
 let workerPool: TileWorkerPool | null = null;
@@ -994,6 +1039,16 @@ export function sampleCompositeAt(
     };
   }
   return null;
+}
+
+export function runEchoTopsWorkerJob(
+  urls: string[],
+  resPx: number,
+  signal?: AbortSignal,
+): Promise<TileWorkerResponse | null> {
+  const pool = getWorkerPool();
+  if (!pool) return Promise.resolve(null);
+  return pool.runEchoTops(urls, resPx, signal);
 }
 
 export function clearBaricTileCache(): void {
