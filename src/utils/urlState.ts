@@ -39,6 +39,8 @@ export interface ParsedUrlState {
   domeId?: string;
   moment?: SingleSiteProduct;
   tiltDeg?: number;
+  splitView?: boolean;
+  secondaryMoment?: SingleSiteProduct;
   tdwrProduct?: TdwrProduct;
   pin?: { lat: number; lon: number };
 }
@@ -61,6 +63,8 @@ export interface ShareableAppState {
   selectedStationType: 'WSR-88D' | 'TDWR' | null;
   selectedMoment: SingleSiteProduct;
   selectedElevationDeg: number;
+  splitView: boolean;
+  secondaryMoment: SingleSiteProduct;
   tdwrProduct: TdwrProduct;
   selectedPin: { lat: number; lon: number } | null;
 }
@@ -90,6 +94,7 @@ const VALID_WIND_ALTS = new Set<WindAltitude>(['10m', '850hPa', '250hPa']);
 const VALID_MOMENTS = new Set<SingleSiteProduct>([
   'REF',
   'VEL',
+  'SRV',
   'RHO',
   'ZDR',
   'SW',
@@ -289,6 +294,19 @@ export function parseUrlHash(hash: string): ParsedUrlState {
     }
   }
 
+  const splitVal = parseBoolParam(params.get('split'));
+  if (splitVal !== undefined) {
+    out.splitView = splitVal;
+    if (splitVal) out.proMode = true;
+    out.hasAnyParam = true;
+  }
+
+  const moment2Raw = params.get('m2')?.trim().toUpperCase();
+  if (moment2Raw && VALID_MOMENTS.has(moment2Raw as SingleSiteProduct)) {
+    out.secondaryMoment = moment2Raw as SingleSiteProduct;
+    out.hasAnyParam = true;
+  }
+
   const tdwrRaw = params.get('tm')?.trim().toLowerCase();
   if (tdwrRaw && VALID_TDWR.has(tdwrRaw as TdwrProduct)) {
     out.tdwrProduct = tdwrRaw as TdwrProduct;
@@ -354,6 +372,12 @@ export function serializeUrlHash(state: ShareableAppState): string {
       const tiltRounded = Math.round(state.selectedElevationDeg * 10) / 10;
       if (Math.abs(tiltRounded - 0.5) > 0.05) {
         parts.push(`t=${tiltRounded.toFixed(1)}`);
+      }
+      if (state.splitView) {
+        parts.push('split=1');
+        if (state.secondaryMoment !== 'VEL') {
+          parts.push(`m2=${state.secondaryMoment}`);
+        }
       }
     }
   }

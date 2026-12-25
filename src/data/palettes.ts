@@ -353,6 +353,23 @@ export function getMomentColorSpec(
           { label: '+80 kt', pct: 88 },
         ],
       };
+    case 'SRV':
+      return {
+        minVal: -55,
+        maxVal: 55,
+        unit: 'kt',
+        label: 'Storm-Rel Velocity',
+        shortLabel: 'SRV',
+        description: 'Storm motion subtracted — exposes rotation couplets',
+        stops: VELOCITY_STOPS,
+        ticks: [
+          { label: '-80 kt', pct: 12 },
+          { label: '-30', pct: 34 },
+          { label: '0', pct: 50 },
+          { label: '+30', pct: 66 },
+          { label: '+80 kt', pct: 88 },
+        ],
+      };
     case 'RHO':
       return {
         minVal: 0.2,

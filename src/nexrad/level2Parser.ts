@@ -375,8 +375,16 @@ export function getUniqueElevations(volume: Level2Volume): number[] {
 }
 
 /**
+ * Maps a user-facing product (including derived Storm-Relative Velocity `SRV`)
+ * to the underlying raw NEXRAD Level II binary moment stored in each tilt.
+ */
+export function resolveRawMoment(moment: SingleSiteProduct): SingleSiteProduct {
+  return moment === 'SRV' ? 'VEL' : moment;
+}
+
+/**
  * Resolves the best sweep in a volume for a requested elevation angle and radar moment.
- * Handles split-cuts cleanly (e.g., prefers the high-Nyquist Doppler cut for VEL/SW and the
+ * Handles split-cuts cleanly (e.g., prefers the high-Nyquist Doppler cut for VEL/SRV/SW and the
  * long-range Surveillance cut for REF/RHO/ZDR/PHI at the same elevation angle).
  */
 export function selectSweepForMoment(
@@ -384,14 +392,15 @@ export function selectSweepForMoment(
   targetElevDeg: number,
   moment: SingleSiteProduct,
 ): Level2Tilt | null {
-  const candidates = volume.tilts.filter((t) => Boolean(t.moments[moment]));
+  const rawMoment = resolveRawMoment(moment);
+  const candidates = volume.tilts.filter((t) => Boolean(t.moments[rawMoment]));
   if (candidates.length === 0) return volume.tilts[0] ?? null;
 
   // Find candidates near target elevation angle
   const near = candidates.filter((t) => Math.abs(t.elevationDeg - targetElevDeg) < 0.28);
   const pool = near.length > 0 ? near : candidates;
 
-  if (moment === 'VEL' || moment === 'SW') {
+  if (rawMoment === 'VEL' || rawMoment === 'SW') {
     // Prefer higher Nyquist velocity (Doppler cut), then closest elevation
     return [...pool].sort((a, b) => {
       const eDiff =
@@ -408,8 +417,8 @@ export function selectSweepForMoment(
       Math.abs(a.elevationDeg - targetElevDeg) -
       Math.abs(b.elevationDeg - targetElevDeg);
     if (Math.abs(eDiff) > 0.25) return eDiff;
-    const ga = a.moments[moment]?.gateCount ?? 0;
-    const gb = b.moments[moment]?.gateCount ?? 0;
+    const ga = a.moments[rawMoment]?.gateCount ?? 0;
+    const gb = b.moments[rawMoment]?.gateCount ?? 0;
     return gb - ga;
   })[0];
 }

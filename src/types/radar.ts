@@ -15,7 +15,20 @@ export type CompositeMode =
   | 'europe-beta'
   | 'japan-jma';
 
-export type SingleSiteProduct = 'REF' | 'VEL' | 'RHO' | 'ZDR' | 'SW' | 'PHI';
+export type SingleSiteProduct = 'REF' | 'VEL' | 'SRV' | 'RHO' | 'ZDR' | 'SW' | 'PHI';
+
+export interface StormMotionVector {
+  /** Meteorological FROM direction in degrees [0, 360) (e.g. 245 = moving from WSW toward ENE) */
+  fromDeg: number;
+  /** Storm translation speed in knots */
+  speedKt: number;
+  source: 'storm-cell' | 'wind' | 'default' | 'manual';
+}
+
+export interface CrossSectionBaseline {
+  start: MeasurePoint;
+  end: MeasurePoint;
+}
 
 export type TdwrProduct = 'bref1' | 'bvel';
 
@@ -141,6 +154,10 @@ export interface CursorTelemetry {
   unit?: string;
   moment?: SingleSiteProduct;
   elevationDeg?: number;
+  /** Secondary pane value & moment when Dual-Pane Split View is active */
+  secondaryMoment?: SingleSiteProduct;
+  secondaryValue?: number | null;
+  secondaryUnit?: string;
   compositeDbz?: number | null;
   compositePrecipType?: PrecipType | null;
   windSpeedKmh?: number | null;

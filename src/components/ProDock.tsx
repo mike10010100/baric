@@ -2,6 +2,7 @@ import { useEffect, useRef } from 'react';
 import {
   AlertTriangle,
   Cloud,
+  Columns2,
   Compass,
   Flame,
   Layers,
@@ -11,7 +12,9 @@ import {
   Play,
   Radio,
   Radar,
+  RotateCcw,
   Ruler,
+  Scissors,
   SlidersHorizontal,
   Sparkles,
   Target,
@@ -30,6 +33,7 @@ import type {
   RadarStation,
   SatelliteMode,
   SingleSiteProduct,
+  StormMotionVector,
   TdwrProduct,
   WindAltitude,
 } from '../types/radar';
@@ -78,6 +82,14 @@ interface ProDockProps {
   onSelectMoment: (m: SingleSiteProduct) => void;
   selectedElevationDeg: number;
   onSelectElevationDeg: (deg: number) => void;
+  splitView: boolean;
+  onToggleSplitView: () => void;
+  secondaryMoment: SingleSiteProduct;
+  stormMotion: StormMotionVector;
+  onChangeStormMotion: (patch: Partial<Pick<StormMotionVector, 'fromDeg' | 'speedKt'>>) => void;
+  onResetStormMotionAuto: () => void;
+  rhiMode: boolean;
+  onToggleRhi: () => void;
   tdwrProduct: TdwrProduct;
   onSelectTdwrProduct: (p: TdwrProduct) => void;
 }
@@ -93,8 +105,8 @@ const COMPOSITE_OPTIONS: Array<{ id: CompositeMode; label: string; sub: string }
 
 const QUICK_DOMES = ['KLOT', 'KTLX', 'KOKX', 'KBOX', 'KHGX', 'TORD'];
 
-const ALL_MOMENTS: SingleSiteProduct[] = ['REF', 'VEL', 'RHO', 'ZDR', 'SW', 'PHI'];
-const COMPACT_MOMENTS: SingleSiteProduct[] = ['REF', 'VEL', 'RHO'];
+const ALL_MOMENTS: SingleSiteProduct[] = ['REF', 'VEL', 'SRV', 'RHO', 'ZDR', 'SW', 'PHI'];
+const COMPACT_MOMENTS: SingleSiteProduct[] = ['REF', 'VEL', 'SRV', 'RHO'];
 
 export function ProDock(props: ProDockProps) {
   const {
@@ -141,6 +153,14 @@ export function ProDock(props: ProDockProps) {
     onSelectMoment,
     selectedElevationDeg,
     onSelectElevationDeg,
+    splitView,
+    onToggleSplitView,
+    secondaryMoment,
+    stormMotion,
+    onChangeStormMotion,
+    onResetStormMotionAuto,
+    rhiMode,
+    onToggleRhi,
     tdwrProduct,
     onSelectTdwrProduct,
   } = props;
@@ -158,9 +178,14 @@ export function ProDock(props: ProDockProps) {
   const volumeMoments = new Set<SingleSiteProduct>();
   if (level2Volume) {
     for (const t of level2Volume.tilts) {
-      for (const m of t.availableMoments) volumeMoments.add(m);
+      for (const m of t.availableMoments) {
+        volumeMoments.add(m);
+        if (m === 'VEL') volumeMoments.add('SRV');
+      }
     }
   }
+  const srvControlsVisible =
+    selectedMoment === 'SRV' || (splitView && secondaryMoment === 'SRV');
 
   if (!isOpen) {
     return (
@@ -230,6 +255,31 @@ export function ProDock(props: ProDockProps) {
                   VEL
                 </button>
               </div>
+            )}
+
+            {selectedStation.stationType === 'WSR-88D' && (
+              <>
+                <button
+                  type="button"
+                  className={`pro-pill-tool ${splitView ? 'is-active' : ''}`}
+                  onClick={onToggleSplitView}
+                  aria-pressed={splitView}
+                  aria-label="Toggle Dual-Pane Split View"
+                  title="Dual-Pane Split View (S)"
+                >
+                  <Columns2 size={13} aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  className={`pro-pill-tool ${rhiMode ? 'is-active' : ''}`}
+                  onClick={onToggleRhi}
+                  aria-pressed={rhiMode}
+                  aria-label="Toggle 3D Vertical Cross-Section"
+                  title="3D Vertical Cross-Section RHI (X)"
+                >
+                  <Scissors size={13} aria-hidden="true" />
+                </button>
+              </>
             )}
 
             <button
@@ -389,6 +439,31 @@ export function ProDock(props: ProDockProps) {
                   </div>
                 )}
 
+                {/* Pro Workstation Tools: Dual-Pane Split View & 3D Vertical Cross-Section (RHI) */}
+                <div className="workstation-actions">
+                  <button
+                    type="button"
+                    className={`workstation-btn ${splitView ? 'is-active' : ''}`}
+                    onClick={onToggleSplitView}
+                    aria-pressed={splitView}
+                    title="Compare two synchronized Level II moments side-by-side (S)"
+                  >
+                    <Columns2 size={13} aria-hidden="true" />
+                    <span>Split View</span>
+                  </button>
+                  <button
+                    type="button"
+                    className={`workstation-btn ${rhiMode ? 'is-active' : ''}`}
+                    onClick={onToggleRhi}
+                    aria-pressed={rhiMode}
+                    disabled={!level2Volume}
+                    title="Slice vertically through all elevation tilts (0.5°–19.5°) (X)"
+                  >
+                    <Scissors size={13} aria-hidden="true" />
+                    <span>3D Slice (RHI)</span>
+                  </button>
+                </div>
+
                 {/* Moment product tabs */}
                 <div className="pro-sublabel">Radar Moment (Browser-Decoded L2)</div>
                 <div className="moment-grid">
@@ -410,6 +485,84 @@ export function ProDock(props: ProDockProps) {
                     );
                   })}
                 </div>
+
+                {/* SRV Storm Motion Vector Controls (live GPU subtraction) */}
+                {srvControlsVisible && (
+                  <div className="srv-motion-box">
+                    <div className="srv-motion-head">
+                      <span className="pro-sublabel" style={{ marginTop: 0 }}>
+                        Storm Motion
+                      </span>
+                      <div className="srv-motion-meta">
+                        <span className="mono-val">
+                          {String(Math.round(stormMotion.fromDeg)).padStart(3, '0')}° @{' '}
+                          {Math.round(stormMotion.speedKt)} kt
+                        </span>
+                        {stormMotion.source === 'manual' ? (
+                          <button
+                            type="button"
+                            className="srv-reset-btn"
+                            onClick={onResetStormMotionAuto}
+                            title="Reset storm motion to auto-detected vector"
+                          >
+                            <RotateCcw size={10} aria-hidden="true" /> Auto
+                          </button>
+                        ) : (
+                          <span className="micro-badge">
+                            {stormMotion.source === 'storm-cell' ? 'Auto Cell' : 'Auto'}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    <div className="srv-slider-grid">
+                      <label className="srv-slider-row">
+                        <span>From</span>
+                        <input
+                          type="range"
+                          className="baric-range"
+                          min={0}
+                          max={355}
+                          step={5}
+                          value={Math.round(stormMotion.fromDeg / 5) * 5 % 360}
+                          style={
+                            {
+                              '--attr-min': 0,
+                              '--attr-max': 355,
+                              '--control-value':
+                                Math.round(stormMotion.fromDeg / 5) * 5 % 360,
+                            } as React.CSSProperties
+                          }
+                          aria-label="Storm motion direction from degrees"
+                          onChange={(e) =>
+                            onChangeStormMotion({ fromDeg: Number(e.target.value) })
+                          }
+                        />
+                      </label>
+                      <label className="srv-slider-row">
+                        <span>Speed</span>
+                        <input
+                          type="range"
+                          className="baric-range"
+                          min={0}
+                          max={80}
+                          step={2}
+                          value={Math.round(stormMotion.speedKt)}
+                          style={
+                            {
+                              '--attr-min': 0,
+                              '--attr-max': 80,
+                              '--control-value': Math.round(stormMotion.speedKt),
+                            } as React.CSSProperties
+                          }
+                          aria-label="Storm motion speed in knots"
+                          onChange={(e) =>
+                            onChangeStormMotion({ speedKt: Number(e.target.value) })
+                          }
+                        />
+                      </label>
+                    </div>
+                  </div>
+                )}
 
                 {/* Elevation Tilt Pills */}
                 {uniqueElevs.length > 0 && (
