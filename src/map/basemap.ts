@@ -133,19 +133,22 @@ async function fetchAndGradeStyle(theme: ResolvedTheme): Promise<StyleSpecificat
       }
     }
 
-    // Inject crisp vector coastline stroke right over water polygons so shorelines pop
+    // Inject crisp vector coastline stroke right over water polygons so shorelines pop.
+    // Restrict to zoom >= 4 so low-zoom globe horizon water polygons never overflow MapLibre's
+    // 16-bit 65,535-vertex segment buffer at steep 3D camera pitches.
     if (waterInsertIdx !== -1) {
       const coastlineLayer: LayerSpecification = {
         id: 'baric-coastline',
         type: 'line',
         source: waterSource,
         'source-layer': waterSourceLayer,
+        minzoom: 4,
         paint: {
           'line-color':
             theme === 'dark'
               ? 'rgba(130, 178, 232, 0.36)'
               : 'rgba(64, 112, 166, 0.34)',
-          'line-width': ['interpolate', ['linear'], ['zoom'], 2, 0.75, 6, 1.05, 11, 1.4],
+          'line-width': ['interpolate', ['linear'], ['zoom'], 4, 0.85, 6, 1.05, 11, 1.4],
         },
       };
       style.layers.splice(waterInsertIdx, 0, coastlineLayer);
