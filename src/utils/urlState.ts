@@ -22,6 +22,8 @@ export interface ParsedUrlState {
   view3D?: boolean;
   terrainExaggeration?: number;
   buildings3D?: boolean;
+  stormRelief3D?: boolean;
+  estimatedRelief3D?: boolean;
   proMode?: boolean;
   windEnabled?: boolean;
   windAltitude?: WindAltitude;
@@ -59,6 +61,8 @@ export interface ShareableAppState {
   view3D: boolean;
   terrainExaggeration: number;
   buildings3D: boolean;
+  stormRelief3D: boolean;
+  estimatedRelief3D: boolean;
   proMode: boolean;
   windEnabled: boolean;
   windAltitude: WindAltitude;
@@ -210,6 +214,18 @@ export function parseUrlHash(hash: string): ParsedUrlState {
   const bldgVal = parseBoolParam(params.get('bldg'));
   if (bldgVal !== undefined) {
     out.buildings3D = bldgVal;
+    out.hasAnyParam = true;
+  }
+
+  const reliefVal = parseBoolParam(params.get('relief'));
+  if (reliefVal !== undefined) {
+    out.stormRelief3D = reliefVal;
+    out.hasAnyParam = true;
+  }
+
+  const est3dVal = parseBoolParam(params.get('est3d'));
+  if (est3dVal !== undefined) {
+    out.estimatedRelief3D = est3dVal;
     out.hasAnyParam = true;
   }
 
@@ -456,6 +472,8 @@ export function serializeUrlHash(state: ShareableAppState): string {
     parts.push(`exag=${state.terrainExaggeration.toFixed(2)}`);
   }
   if (state.view3D && !state.buildings3D) parts.push('bldg=0');
+  if (state.view3D && !state.stormRelief3D) parts.push('relief=0');
+  if (state.view3D && state.estimatedRelief3D) parts.push('est3d=1');
 
   if (state.proMode) parts.push('pro=1');
   if (state.windEnabled) parts.push(`wind=${state.windAltitude}`);

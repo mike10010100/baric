@@ -11,6 +11,11 @@ import {
 } from '../data/palettes';
 import type { PaletteId } from '../types/radar';
 import {
+  decodeNoaaEchoTopKft,
+  encodeEchoTopKftByte,
+  smoothEchoTopField,
+} from './echoTopsDecoder';
+import {
   PAD_RATIO,
   advectPaddedNowcastField,
   buildPaddedField,
@@ -132,6 +137,12 @@ export type TileWorkerRequest =
       resPx: number;
     }
   | {
+      type: 'echo-tops';
+      id: number;
+      urls: string[];
+      resPx: number;
+    }
+  | {
       type: 'abort';
       id: number;
     };
@@ -157,6 +168,13 @@ export type TileWorkerResponse =
       flowRgba: Uint8Array;
       dim: number;
       hasMotion: boolean;
+    }
+  | {
+      type: 'echo-tops-done';
+      id: number;
+      empty: boolean;
+      cacheable: boolean;
+      heightField?: Uint8Array;
     }
   | {
       type: 'aborted';
@@ -266,6 +284,92 @@ self.onmessage = async (ev: MessageEvent<TileWorkerRequest>) => {
       hasMotion: flow.hasMotion,
     };
     (self as unknown as Worker).postMessage(res, [flowRgba.buffer]);
+    return;
+  }
+
+  if (msg.type === 'echo-tops') {
+    const controller = new AbortController();
+    inflightControllers.set(msg.id, controller);
+    try {
+      const size = msg.resPx;
+      const pixelCount = size * size;
+      const rawHeights = new Uint8Array(pixelCount);
+      let anyData = false;
+      let anyOk = false;
+      let anyFailed = false;
+
+      await Promise.all(
+        msg.urls.map(async (url) => {
+          try {
+            const resp = await fetch(url, { mode: 'cors', signal: controller.signal });
+            if (!resp.ok) {
+              anyFailed = true;
+              return;
+            }
+            anyOk = true;
+            const blob = await resp.blob();
+            if (blob.size < 80) return;
+            const bitmap = await createImageBitmap(blob);
+            const canvas = new OffscreenCanvas(size, size);
+            const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
+            // Nearest-neighbor only: never blend across discrete multi-band Echo Tops colors!
+            ctx.imageSmoothingEnabled = false;
+            ctx.drawImage(bitmap, 0, 0, size, size);
+            bitmap.close();
+            const px = ctx.getImageData(0, 0, size, size).data;
+            for (let p = 0; p < pixelCount; p++) {
+              const o = p * 4;
+              const kft = decodeNoaaEchoTopKft(px[o], px[o + 1], px[o + 2], px[o + 3]);
+              if (kft <= 0) continue;
+              const byteVal = encodeEchoTopKftByte(kft);
+              if (byteVal > rawHeights[p]) {
+                rawHeights[p] = byteVal;
+                anyData = true;
+              }
+            }
+          } catch {
+            anyFailed = true;
+          }
+        }),
+      );
+
+      if (controller.signal.aborted) {
+        (self as unknown as Worker).postMessage({
+          type: 'aborted',
+          id: msg.id,
+        } satisfies TileWorkerResponse);
+        return;
+      }
+
+      if (!anyData) {
+        (self as unknown as Worker).postMessage({
+          type: 'echo-tops-done',
+          id: msg.id,
+          empty: true,
+          cacheable: !(anyFailed && !anyOk),
+        } satisfies TileWorkerResponse);
+        return;
+      }
+
+      const smoothed = smoothEchoTopField(rawHeights, size);
+      const res: TileWorkerResponse = {
+        type: 'echo-tops-done',
+        id: msg.id,
+        empty: false,
+        cacheable: true,
+        heightField: smoothed,
+      };
+      (self as unknown as Worker).postMessage(res, [smoothed.buffer]);
+    } catch {
+      (self as unknown as Worker).postMessage({
+        type: 'echo-tops-done',
+        id: msg.id,
+        empty: true,
+        cacheable: false,
+      } satisfies TileWorkerResponse);
+    } finally {
+      inflightControllers.delete(msg.id);
+    }
     return;
   }
 
