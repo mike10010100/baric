@@ -461,6 +461,7 @@ export function App() {
   const [watchdogRefreshNonce, setWatchdogRefreshNonce] = useState(0);
   const [telemetryEnabled, setTelemetryEnabledState] = useState<boolean>(isTelemetryEnabled);
   const [telemetry, setTelemetry] = useState<CursorTelemetry | null>(null);
+  const [basemapLoading, setBasemapLoading] = useState(false);
   const [isStandalonePwa, setIsStandalonePwa] = useState<boolean>(isRunningStandalone);
   const [installPromptEvent, setInstallPromptEvent] =
     useState<BeforeInstallPromptEvent | null>(null);
@@ -1443,10 +1444,28 @@ export function App() {
     [triggerLevel2Load],
   );
 
+  const closeLocationInspector = useCallback(() => {
+    pointWeatherReqIdRef.current++;
+    setWeatherLoading(false);
+    setSelectedStormCell(null);
+    setPointWeather(null);
+    setSelectedPin(null);
+    setWeatherError(null);
+  }, []);
+
   const inspectPoint = useCallback(
     (lat: number, lon: number, labelOverride?: string) => {
       if (!Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 85 || Math.abs(lon) > 180) {
         return;
+      }
+      // Close Settings popover when inspecting a map location so panels never overlap
+      const settingsPop = document.getElementById('baric-settings-popover') as
+        | (HTMLElement & { hidePopover?: () => void })
+        | null;
+      try {
+        if (settingsPop?.matches(':popover-open')) settingsPop.hidePopover?.();
+      } catch {
+        // Ignore if Popover API is unavailable
       }
       const reqId = ++pointWeatherReqIdRef.current;
       urlDirtyRef.current = true;
@@ -1686,6 +1705,7 @@ export function App() {
         center: [result.lon, result.lat],
         zoom: 7.4,
         nonce: Date.now(),
+        bottomSheetPadding: true,
       });
       inspectPoint(
         result.lat,
@@ -1704,6 +1724,7 @@ export function App() {
         center: [userLocation.lon, userLocation.lat],
         zoom: 7.4,
         nonce: Date.now(),
+        bottomSheetPadding: true,
       });
       inspectPoint(userLocation.lat, userLocation.lon);
     }
@@ -1729,6 +1750,7 @@ export function App() {
           center: [loc.lon, loc.lat],
           zoom: 7.4,
           nonce: Date.now(),
+          bottomSheetPadding: true,
         });
         inspectPoint(loc.lat, loc.lon);
       },
@@ -1795,6 +1817,7 @@ export function App() {
         center: [loc.lon, loc.lat],
         zoom: 7.4,
         nonce: Date.now(),
+        bottomSheetPadding: true,
       });
       inspectPoint(loc.lat, loc.lon, loc.name);
     },
@@ -2096,8 +2119,18 @@ export function App() {
   ]);
 
   return (
-    <main className="baric-shell">
-      <div className={`map-stage ${splitViewActive ? 'is-split' : ''}`}>
+    <main
+      className={`baric-shell ${proMode && proPanelOpen ? 'has-pro-dock' : ''} ${
+        pointWeather || weatherLoading || weatherError || selectedStormCell
+          ? 'has-mobile-sheet'
+          : ''
+      }`}
+    >
+      <div
+        className={`map-stage ${splitViewActive ? 'is-split' : ''} ${
+          basemap !== 'vector' ? 'is-space-dark' : ''
+        }`}
+      >
         <RadarMap
           theme={resolvedTheme}
           basemap={basemap}
@@ -2191,6 +2224,7 @@ export function App() {
           onFrameReadinessChange={setReadyFrames}
           onPlaybackFrameChange={setActiveFrameIndex}
           onQualityChange={setRadarQuality}
+          onBasemapLoadingChange={setBasemapLoading}
           onCameraChange={handleCameraChange}
         />
 
@@ -2281,8 +2315,10 @@ export function App() {
         resolvedTheme={resolvedTheme}
         onChangeColorScheme={setColorSchemePref}
         basemap={basemap}
+        basemapLoading={basemapLoading}
         onChangeBasemap={setBasemap}
         onCycleBasemap={handleCycleBasemap}
+        onSettingsOpen={closeLocationInspector}
         units={units}
         onChangeUnits={setUnits}
         palette={palette}

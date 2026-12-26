@@ -86,6 +86,15 @@ export function LocationDrawer(props: LocationDrawerProps) {
       aria-label="Local weather details"
     >
       <div className="drawer-header">
+        <button
+          type="button"
+          className="drawer-grabber-btn"
+          onClick={() => setExpanded((v) => !v)}
+          aria-expanded={expanded}
+          aria-label={expanded ? 'Collapse weather sheet' : 'Expand weather sheet'}
+        >
+          <span className="drawer-grabber" aria-hidden="true" />
+        </button>
         <div className="drawer-title-group">
           <h2 className="drawer-title">
             {loading ? 'Loading local conditions…' : weather?.placeName ?? 'Location'}
@@ -136,16 +145,16 @@ export function LocationDrawer(props: LocationDrawerProps) {
             {expanded ? <ChevronDown size={16} aria-hidden="true" /> : <ChevronUp size={16} aria-hidden="true" />}
             <span className="show-mobile-lbl">{expanded ? 'Less' : 'More'}</span>
           </button>
-          <button
-            type="button"
-            className="drawer-action-btn drawer-close-btn"
-            onClick={onClose}
-            aria-label="Close weather details"
-            title="Close (Esc)"
-          >
-            <X size={17} aria-hidden="true" />
-          </button>
         </div>
+        <button
+          type="button"
+          className="drawer-action-btn drawer-close-btn"
+          onClick={onClose}
+          aria-label="Close weather details"
+          title="Close (Esc)"
+        >
+          <X size={17} aria-hidden="true" />
+        </button>
       </div>
 
       {loading && (

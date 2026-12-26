@@ -94,6 +94,8 @@ export interface CameraCommand {
   center: [number, number];
   zoom: number;
   nonce: number;
+  /** Offset center into visible upper window when mobile bottom sheet opens. */
+  bottomSheetPadding?: boolean;
 }
 
 interface RadarMapProps {
@@ -180,6 +182,7 @@ interface RadarMapProps {
   onFrameReadinessChange: (readyIndices: number[]) => void;
   onPlaybackFrameChange: (index: number) => void;
   onQualityChange: (quality: RadarQualityState) => void;
+  onBasemapLoadingChange?: (loading: boolean) => void;
   onCameraChange?: (view: {
     center: [number, number];
     zoom: number;
@@ -382,6 +385,8 @@ export function RadarMap(props: RadarMapProps) {
   const [isPitched, setIsPitched] = useState(false);
   const prevView3DRef = useRef(view3D);
   const pitchLockTimerRef = useRef<number | null>(null);
+  const prevBasemapRef = useRef<BasemapStyle>(basemap);
+  const basemapLoadTimerRef = useRef<number | null>(null);
   const styleReadyRef = useRef(false);
   const anchorLayerRef = useRef<string | undefined>(undefined);
   const polarLayerRef = useRef<PolarRadarLayer | null>(null);
@@ -1412,6 +1417,19 @@ export function RadarMap(props: RadarMapProps) {
     lastOpacityRef.current.clear();
 
     const effectiveMapTheme: ResolvedTheme = basemap === 'vector' ? theme : 'dark';
+    const isBasemapSwitch = prevBasemapRef.current !== basemap;
+    prevBasemapRef.current = basemap;
+    let idleClearListener: (() => void) | null = null;
+    if (isBasemapSwitch) {
+      latestRef.current.onBasemapLoadingChange?.(true);
+      if (basemapLoadTimerRef.current !== null) {
+        window.clearTimeout(basemapLoadTimerRef.current);
+      }
+      basemapLoadTimerRef.current = window.setTimeout(() => {
+        basemapLoadTimerRef.current = null;
+        latestRef.current.onBasemapLoadingChange?.(false);
+      }, 3500);
+    }
 
     loadBasemapStyle(theme, basemap)
       .then((style) => {
@@ -1424,6 +1442,17 @@ export function RadarMap(props: RadarMapProps) {
           if (mounted || cancelled || !mapRef.current) return;
           mounted = true;
           styleReadyRef.current = true;
+          if (isBasemapSwitch) {
+            const clearLoading = () => {
+              if (basemapLoadTimerRef.current !== null) {
+                window.clearTimeout(basemapLoadTimerRef.current);
+                basemapLoadTimerRef.current = null;
+              }
+              latestRef.current.onBasemapLoadingChange?.(false);
+            };
+            idleClearListener = clearLoading;
+            map.once('idle', clearLoading);
+          }
           setupOverlayLayers(
             map,
             anchor,
@@ -1477,12 +1506,18 @@ export function RadarMap(props: RadarMapProps) {
       })
       .catch((err) => {
         console.error('Failed loading OpenFreeMap style:', err);
+        if (isBasemapSwitch) {
+          latestRef.current.onBasemapLoadingChange?.(false);
+        }
       });
 
     return () => {
       cancelled = true;
       if (activeStyleListener && mapRef.current) {
         mapRef.current.off('style.load', activeStyleListener);
+      }
+      if (idleClearListener && mapRef.current) {
+        mapRef.current.off('idle', idleClearListener);
       }
     };
   }, [theme, basemap]);
@@ -1962,9 +1997,15 @@ export function RadarMap(props: RadarMapProps) {
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !cameraCommand) return;
+    const isMobile = typeof window !== 'undefined' && window.innerWidth <= 820;
+    const padBottom =
+      isMobile && cameraCommand.bottomSheetPadding
+        ? Math.min(340, Math.round(window.innerHeight * 0.42))
+        : 0;
     map.flyTo({
       center: cameraCommand.center,
       zoom: cameraCommand.zoom,
+      padding: padBottom > 0 ? { top: 112, bottom: padBottom, left: 0, right: 0 } : { top: 0, bottom: 0, left: 0, right: 0 },
       duration: 950,
       essential: true,
     });

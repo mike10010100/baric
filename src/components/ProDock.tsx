@@ -1,7 +1,8 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Box,
+  ChevronDown,
   Cloud,
   Columns2,
   Compass,
@@ -184,6 +185,12 @@ export function ProDock(props: ProDockProps) {
   } = props;
 
   const dbzSliderRef = useRef<HTMLInputElement | null>(null);
+  const collapsedRailRef = useRef<HTMLDivElement | null>(null);
+  const [proRailOverflow, setProRailOverflow] = useState<{ left: boolean; right: boolean }>({
+    left: false,
+    right: false,
+  });
+
   useEffect(() => {
     const el = dbzSliderRef.current;
     if (!el) return;
@@ -191,6 +198,29 @@ export function ProDock(props: ProDockProps) {
     el.style.setProperty('--attr-max', '50');
     el.style.setProperty('--control-value', String(minDbz));
   }, [minDbz, isOpen]);
+
+  useEffect(() => {
+    if (isOpen) return;
+    const el = collapsedRailRef.current;
+    if (!el) return;
+    const update = () => {
+      const left = el.scrollLeft > 4;
+      const right = el.scrollLeft + el.clientWidth < el.scrollWidth - 4;
+      setProRailOverflow((prev) =>
+        prev.left === left && prev.right === right ? prev : { left, right },
+      );
+    };
+    update();
+    el.addEventListener('scroll', update, { passive: true });
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    window.addEventListener('resize', update);
+    return () => {
+      el.removeEventListener('scroll', update);
+      ro.disconnect();
+      window.removeEventListener('resize', update);
+    };
+  }, [isOpen, selectedStation, selectedMoment, volumetric3D, splitView, rhiMode]);
 
   const uniqueElevs = level2Volume ? getUniqueElevations(level2Volume).slice(0, 8) : [];
   const volumeMoments = new Set<SingleSiteProduct>();
@@ -214,127 +244,134 @@ export function ProDock(props: ProDockProps) {
       >
         {selectedStation ? (
           <>
-            <button
-              type="button"
-              className="pro-pill-station"
-              onClick={onToggleOpen}
-              title="Open Pro controls panel (tilts, scans, overlays)"
-              aria-label={`Open Pro controls for ${selectedStation.id}`}
+            <div
+              ref={collapsedRailRef}
+              className={`pro-collapsed-rail ${proRailOverflow.left ? 'has-more-left' : ''} ${proRailOverflow.right ? 'has-more-right' : ''}`}
             >
-              {level2Status ? (
-                <Loader2 size={13} className="spin accent" aria-hidden="true" />
+              <button
+                type="button"
+                className="pro-pill-station"
+                onClick={onToggleOpen}
+                title="Open Pro controls panel (tilts, scans, overlays)"
+                aria-label={`Open Pro controls for ${selectedStation.id}`}
+              >
+                {level2Status ? (
+                  <Loader2 size={13} className="spin accent" aria-hidden="true" />
+                ) : (
+                  <Radio size={13} className="accent" aria-hidden="true" />
+                )}
+                <strong>{selectedStation.id}</strong>
+                {selectedStation.stationType === 'WSR-88D' && !level2Status && (
+                  <span className="pro-pill-tilt">{selectedElevationDeg.toFixed(1)}°</span>
+                )}
+                <ChevronDown size={12} className="pro-pill-chevron" aria-hidden="true" />
+              </button>
+
+              <span className="pro-pill-divider" aria-hidden="true" />
+
+              {selectedStation.stationType === 'WSR-88D' ? (
+                <div className="pro-pill-moments" role="group" aria-label="Quick radar moment">
+                  {COMPACT_MOMENTS.map((m) => {
+                    const spec = getMomentColorSpec(m, palette);
+                    const available = !level2Volume || volumeMoments.has(m);
+                    return (
+                      <button
+                        key={m}
+                        type="button"
+                        disabled={!available}
+                        className={`pro-pill-moment ${selectedMoment === m ? 'is-active' : ''}`}
+                        onClick={() => onSelectMoment(m)}
+                        aria-pressed={selectedMoment === m}
+                        title={spec.description}
+                      >
+                        {spec.shortLabel}
+                      </button>
+                    );
+                  })}
+                </div>
               ) : (
-                <Radio size={13} className="accent" aria-hidden="true" />
+                <div className="pro-pill-moments" role="group" aria-label="Quick TDWR product">
+                  <button
+                    type="button"
+                    className={`pro-pill-moment ${tdwrProduct === 'bref1' ? 'is-active' : ''}`}
+                    onClick={() => onSelectTdwrProduct('bref1')}
+                    aria-pressed={tdwrProduct === 'bref1'}
+                  >
+                    REF
+                  </button>
+                  <button
+                    type="button"
+                    className={`pro-pill-moment ${tdwrProduct === 'bvel' ? 'is-active' : ''}`}
+                    onClick={() => onSelectTdwrProduct('bvel')}
+                    aria-pressed={tdwrProduct === 'bvel'}
+                  >
+                    VEL
+                  </button>
+                </div>
               )}
-              <strong>{selectedStation.id}</strong>
-              {selectedStation.stationType === 'WSR-88D' && !level2Status && (
-                <span className="pro-pill-tilt">{selectedElevationDeg.toFixed(1)}°</span>
+
+              {selectedStation.stationType === 'WSR-88D' && (
+                <>
+                  <button
+                    type="button"
+                    className={`pro-pill-tool ${volumetric3D ? 'is-active' : ''}`}
+                    onClick={onToggleVolumetric3D}
+                    disabled={!level2Volume}
+                    aria-pressed={volumetric3D}
+                    aria-label="Toggle Volumetric 3D Storm Clouds"
+                    title="Volumetric 3D Storm Raymarcher (V)"
+                  >
+                    <Box size={13} aria-hidden="true" />
+                    <span className="show-mobile-lbl">Vol 3D</span>
+                  </button>
+                  <button
+                    type="button"
+                    className={`pro-pill-tool ${splitView ? 'is-active' : ''}`}
+                    onClick={onToggleSplitView}
+                    aria-pressed={splitView}
+                    aria-label="Toggle Dual-Pane Split View"
+                    title="Dual-Pane Split View (S)"
+                  >
+                    <Columns2 size={13} aria-hidden="true" />
+                    <span className="show-mobile-lbl">Split</span>
+                  </button>
+                  <button
+                    type="button"
+                    className={`pro-pill-tool ${rhiMode ? 'is-active' : ''}`}
+                    onClick={onToggleRhi}
+                    aria-pressed={rhiMode}
+                    aria-label="Toggle 3D Vertical Cross-Section"
+                    title="3D Vertical Cross-Section RHI (X)"
+                  >
+                    <Scissors size={13} aria-hidden="true" />
+                    <span className="show-mobile-lbl">Slice</span>
+                  </button>
+                </>
               )}
-            </button>
+            </div>
 
-            <span className="pro-pill-divider" aria-hidden="true" />
+            <div className="pro-collapsed-pinned">
+              <button
+                type="button"
+                className="pro-pill-expand"
+                onClick={onToggleOpen}
+                aria-label="Open full Pro controls panel"
+                title="Open Pro controls (tilts, scans, overlays)"
+              >
+                <SlidersHorizontal size={13} aria-hidden="true" />
+                <span className="pro-pill-expand-lbl">Controls</span>
+              </button>
 
-            {selectedStation.stationType === 'WSR-88D' ? (
-              <div className="pro-pill-moments" role="group" aria-label="Quick radar moment">
-                {COMPACT_MOMENTS.map((m) => {
-                  const spec = getMomentColorSpec(m, palette);
-                  const available = !level2Volume || volumeMoments.has(m);
-                  return (
-                    <button
-                      key={m}
-                      type="button"
-                      disabled={!available}
-                      className={`pro-pill-moment ${selectedMoment === m ? 'is-active' : ''}`}
-                      onClick={() => onSelectMoment(m)}
-                      aria-pressed={selectedMoment === m}
-                      title={spec.description}
-                    >
-                      {spec.shortLabel}
-                    </button>
-                  );
-                })}
-              </div>
-            ) : (
-              <div className="pro-pill-moments" role="group" aria-label="Quick TDWR product">
-                <button
-                  type="button"
-                  className={`pro-pill-moment ${tdwrProduct === 'bref1' ? 'is-active' : ''}`}
-                  onClick={() => onSelectTdwrProduct('bref1')}
-                  aria-pressed={tdwrProduct === 'bref1'}
-                >
-                  REF
-                </button>
-                <button
-                  type="button"
-                  className={`pro-pill-moment ${tdwrProduct === 'bvel' ? 'is-active' : ''}`}
-                  onClick={() => onSelectTdwrProduct('bvel')}
-                  aria-pressed={tdwrProduct === 'bvel'}
-                >
-                  VEL
-                </button>
-              </div>
-            )}
-
-            {selectedStation.stationType === 'WSR-88D' && (
-              <>
-                <button
-                  type="button"
-                  className={`pro-pill-tool ${volumetric3D ? 'is-active' : ''}`}
-                  onClick={onToggleVolumetric3D}
-                  disabled={!level2Volume}
-                  aria-pressed={volumetric3D}
-                  aria-label="Toggle Volumetric 3D Storm Clouds"
-                  title="Volumetric 3D Storm Raymarcher (V)"
-                >
-                  <Box size={13} aria-hidden="true" />
-                  <span className="show-mobile-lbl">Vol 3D</span>
-                </button>
-                <button
-                  type="button"
-                  className={`pro-pill-tool ${splitView ? 'is-active' : ''}`}
-                  onClick={onToggleSplitView}
-                  aria-pressed={splitView}
-                  aria-label="Toggle Dual-Pane Split View"
-                  title="Dual-Pane Split View (S)"
-                >
-                  <Columns2 size={13} aria-hidden="true" />
-                  <span className="show-mobile-lbl">Split</span>
-                </button>
-                <button
-                  type="button"
-                  className={`pro-pill-tool ${rhiMode ? 'is-active' : ''}`}
-                  onClick={onToggleRhi}
-                  aria-pressed={rhiMode}
-                  aria-label="Toggle 3D Vertical Cross-Section"
-                  title="3D Vertical Cross-Section RHI (X)"
-                >
-                  <Scissors size={13} aria-hidden="true" />
-                  <span className="show-mobile-lbl">Slice</span>
-                </button>
-              </>
-            )}
-
-            <button
-              type="button"
-              className="pro-pill-expand"
-              onClick={onToggleOpen}
-              aria-label="Open full Pro controls panel"
-              title="Open Pro controls (tilts, scans, overlays)"
-            >
-              <SlidersHorizontal size={13} aria-hidden="true" />
-              <span className="pro-pill-expand-lbl">Controls</span>
-            </button>
-
-            <button
-              type="button"
-              className="pro-pill-close"
-              onClick={() => onSelectStation(null)}
-              aria-label={`Exit ${selectedStation.id} single-site view`}
-              title="Exit single-site dome"
-            >
-              <X size={13} aria-hidden="true" />
-              <span className="show-mobile-lbl">Exit</span>
-            </button>
+              <button
+                type="button"
+                className="pro-pill-close"
+                onClick={() => onSelectStation(null)}
+                aria-label={`Exit ${selectedStation.id} single-site view`}
+                title="Exit single-site dome"
+              >
+                <X size={13} aria-hidden="true" />
+              </button>
+            </div>
           </>
         ) : (
           <>

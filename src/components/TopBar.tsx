@@ -11,6 +11,7 @@ import {
   Download,
   Globe2,
   Link2,
+  Loader2,
   Map as MapIcon,
   MapPin,
   Radio,
@@ -92,8 +93,10 @@ interface TopBarProps {
   resolvedTheme: ResolvedTheme;
   onChangeColorScheme: (pref: ColorSchemePreference) => void;
   basemap: BasemapStyle;
+  basemapLoading?: boolean;
   onChangeBasemap: (style: BasemapStyle) => void;
   onCycleBasemap: () => void;
+  onSettingsOpen?: () => void;
   units: UnitsSystem;
   onChangeUnits: (u: UnitsSystem) => void;
   palette: PaletteId;
@@ -168,8 +171,10 @@ export function TopBar(props: TopBarProps) {
     resolvedTheme,
     onChangeColorScheme,
     basemap,
+    basemapLoading = false,
     onChangeBasemap,
     onCycleBasemap,
+    onSettingsOpen,
     units,
     onChangeUnits,
     palette,
@@ -215,6 +220,7 @@ export function TopBar(props: TopBarProps) {
   const regionBtnRef = useRef<HTMLButtonElement | null>(null);
   const regionMenuRef = useRef<HTMLDivElement | null>(null);
   const actionsRailRef = useRef<HTMLDivElement | null>(null);
+  const settingsPopoverRef = useRef<HTMLDivElement | null>(null);
   const opacityRef = useRef<HTMLInputElement | null>(null);
   const shareTimerRef = useRef<number | null>(null);
   const lastShareMsgRef = useRef('');
@@ -250,6 +256,34 @@ export function TopBar(props: TopBarProps) {
       window.removeEventListener('resize', update);
     };
   }, [satelliteMode, windEnabled, alertsCount, personalAlertsCount, proMode, view3D, basemap, activeRegionId]);
+
+  // Dismiss LocationDrawer / StormCellCard and fetch feed health whenever Settings popover opens
+  useEffect(() => {
+    const pop = settingsPopoverRef.current;
+    if (!pop) return;
+    const onToggle = (ev: Event) => {
+      const state = (ev as ToggleEvent).newState;
+      document.documentElement.classList.toggle('baric-settings-open', state === 'open');
+      if (state === 'open') {
+        setSearchOpen(false);
+        setRegionOpen(false);
+        onSettingsOpen?.();
+        healthAbortRef.current?.abort();
+        const ctrl = new AbortController();
+        healthAbortRef.current = ctrl;
+        void fetchBaricSystemHealth(ctrl.signal)
+          .then((h) => {
+            if (!ctrl.signal.aborted && h) setSystemHealth(h);
+          })
+          .catch(() => {});
+      }
+    };
+    pop.addEventListener('toggle', onToggle);
+    return () => {
+      pop.removeEventListener('toggle', onToggle);
+      document.documentElement.classList.remove('baric-settings-open');
+    };
+  }, [onSettingsOpen]);
 
   // Close fixed region dropdown if viewport resizes or horizontal rail scrolls
   useEffect(() => {
@@ -683,47 +717,18 @@ export function TopBar(props: TopBarProps) {
             <span className="action-label">Isobars</span>
           </button>
 
-          {/* Live Multi-Agency Weather Alerts toggle + Personal Dark Sky My Alerts Bell */}
-          <div
-            className={`alerts-btn-group action-item-alerts ${alertsEnabled ? 'is-on' : ''} ${
-              personalAlertsCount > 0 ? 'has-personal' : ''
-            }`}
+          {/* Live Multi-Agency Weather Alerts toggle */}
+          <button
+            type="button"
+            className={`action-btn alerts-btn action-item-alerts ${alertsEnabled ? 'is-on' : ''}`}
+            onClick={onToggleAlerts}
+            title="Toggle live Weather Alerts (US NWS · Canada ECCC · MET Norway)"
+            aria-pressed={alertsEnabled}
           >
-            <button
-              type="button"
-              className={`action-btn alerts-btn ${alertsEnabled ? 'is-on' : ''}`}
-              onClick={onToggleAlerts}
-              title="Toggle live Weather Alerts (US NWS · Canada ECCC · MET Norway)"
-              aria-pressed={alertsEnabled}
-            >
-              <AlertTriangle size={15} aria-hidden="true" />
-              <span className="action-label">Alerts</span>
-              {alertsCount > 0 && <span className="count-chip">{alertsCount}</span>}
-            </button>
-            <button
-              type="button"
-              className={`my-alerts-chip ${alertCenterOpen ? 'is-open' : ''} ${
-                personalAlertsCount > 0 ? 'has-active' : ''
-              }`}
-              onClick={onToggleAlertCenter}
-              aria-pressed={alertCenterOpen}
-              aria-label={
-                personalAlertsCount > 0
-                  ? `Open My Weather Alerts, ${personalAlertsCount} active`
-                  : 'Open My Weather Alerts and rules'
-              }
-              title="My Weather Alerts — Dark Sky rain onset, lightning & warning rules (A)"
-            >
-              {personalAlertsCount > 0 ? (
-                <BellRing size={13} aria-hidden="true" />
-              ) : (
-                <Bell size={13} aria-hidden="true" />
-              )}
-              {personalAlertsCount > 0 && (
-                <span className="my-alerts-dot">{personalAlertsCount}</span>
-              )}
-            </button>
-          </div>
+            <AlertTriangle size={15} aria-hidden="true" />
+            <span className="action-label">Alerts</span>
+            {alertsCount > 0 && <span className="count-chip">{alertsCount}</span>}
+          </button>
 
           {/* 3D Terrain & Camera Pitch Toggle */}
           <button
@@ -743,9 +748,14 @@ export function TopBar(props: TopBarProps) {
             className={`action-btn basemap-btn action-item-basemap ${basemap !== 'vector' ? 'is-on' : ''}`}
             onClick={onCycleBasemap}
             aria-pressed={basemap !== 'vector'}
+            aria-busy={basemapLoading || undefined}
             title={`Map Basemap: ${BASEMAP_SPECS[basemap].label} — click to cycle Vector · Satellite · Night · Live Earth (B)`}
           >
-            <MapIcon size={15} aria-hidden="true" />
+            {basemapLoading ? (
+              <Loader2 size={15} className="spin" aria-hidden="true" />
+            ) : (
+              <MapIcon size={15} aria-hidden="true" />
+            )}
             <span className="action-label">
               {basemap === 'vector' ? 'Map' : BASEMAP_SPECS[basemap].shortLabel}
             </span>
@@ -788,6 +798,34 @@ export function TopBar(props: TopBarProps) {
               {shareState === 'copied' ? 'Copied' : shareState === 'failed' ? 'Retry' : 'Share'}
             </span>
           </button>
+        </div>
+
+        {/* Always-visible pinned utility actions on mobile (display: contents on desktop) */}
+        <div className="actions-pinned">
+          {/* Personal Dark Sky My Alerts Bell */}
+          <button
+            type="button"
+            className={`icon-btn my-alerts-btn ${alertCenterOpen ? 'is-open' : ''} ${
+              personalAlertsCount > 0 ? 'has-active' : ''
+            }`}
+            onClick={onToggleAlertCenter}
+            aria-pressed={alertCenterOpen}
+            aria-label={
+              personalAlertsCount > 0
+                ? `Open My Weather Alerts, ${personalAlertsCount} active`
+                : 'Open My Weather Alerts and rules'
+            }
+            title="My Weather Alerts — Dark Sky rain onset, lightning & warning rules (A)"
+          >
+            {personalAlertsCount > 0 ? (
+              <BellRing size={15} aria-hidden="true" />
+            ) : (
+              <Bell size={15} aria-hidden="true" />
+            )}
+            {personalAlertsCount > 0 && (
+              <span className="my-alerts-dot">{personalAlertsCount}</span>
+            )}
+          </button>
 
           {/* Settings Popover (Native HTML Popover API per modern-web-guidance) */}
           <button
@@ -796,19 +834,8 @@ export function TopBar(props: TopBarProps) {
             popoverTarget="baric-settings-popover"
             aria-label="Appearance and radar settings"
             title="Appearance, units & data sources"
-            onClick={() => {
-              healthAbortRef.current?.abort();
-              const ctrl = new AbortController();
-              healthAbortRef.current = ctrl;
-              void fetchBaricSystemHealth(ctrl.signal)
-                .then((h) => {
-                  if (!ctrl.signal.aborted && h) setSystemHealth(h);
-                })
-                .catch(() => {});
-            }}
           >
             <Settings2 size={16} aria-hidden="true" />
-            <span className="show-mobile-lbl">Settings</span>
           </button>
         </div>
       </div>
@@ -855,6 +882,7 @@ export function TopBar(props: TopBarProps) {
 
       {/* Native top-layer Settings Popover */}
       <div
+        ref={settingsPopoverRef}
         id="baric-settings-popover"
         popover="auto"
         className="settings-popover glass-surface"
@@ -1141,7 +1169,8 @@ export function TopBar(props: TopBarProps) {
               title="Measure distance, bearing & storm arrival ETA between two map points (M)"
             >
               <Ruler size={12} aria-hidden="true" style={{ marginRight: 4, verticalAlign: -1 }} />
-              {measureMode ? 'Measuring' : 'Measure (M)'}
+              {measureMode ? 'Measuring' : 'Measure'}
+              {!measureMode && <span className="kbd-hint"> (M)</span>}
             </button>
           </div>
           <div className="setting-label-row">
@@ -1154,7 +1183,8 @@ export function TopBar(props: TopBarProps) {
               title="Live NEXRAD storm motion cones (+15m–45m), hail size, Mesocyclone & TVS markers (T)"
             >
               <Compass size={12} aria-hidden="true" style={{ marginRight: 4, verticalAlign: -1 }} />
-              {stormTracksEnabled ? 'Active (T)' : 'Off (T)'}
+              {stormTracksEnabled ? 'Active' : 'Off'}
+              <span className="kbd-hint"> (T)</span>
             </button>
           </div>
           <div className="setting-label-row">
@@ -1167,7 +1197,8 @@ export function TopBar(props: TopBarProps) {
               title="Live GOES-19 / GOES-18 GLM 5-min Flash Extent Density lightning overlay (L)"
             >
               <Zap size={12} aria-hidden="true" style={{ marginRight: 4, verticalAlign: -1 }} />
-              {lightningEnabled ? 'Live (L)' : 'Off (L)'}
+              {lightningEnabled ? 'Live' : 'Off'}
+              <span className="kbd-hint"> (L)</span>
             </button>
           </div>
         </div>
