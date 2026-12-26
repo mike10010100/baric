@@ -5,6 +5,8 @@ import {
   BellRing,
   Box,
   Check,
+  ChevronLeft,
+  ChevronRight,
   Cloud,
   Compass,
   Crosshair,
@@ -595,10 +597,28 @@ export function TopBar(props: TopBarProps) {
         role="region"
         aria-label="Map layers and controls"
       >
-        <div
-          ref={actionsRailRef}
-          className={`actions-rail ${railOverflow.left ? 'has-more-left' : ''} ${railOverflow.right ? 'has-more-right' : ''}`}
-        >
+        <div className="actions-rail-wrap">
+          {railOverflow.left && (
+            <button
+              type="button"
+              className="rail-scroll-cue is-left"
+              onClick={() => {
+                const el = actionsRailRef.current;
+                if (!el) return;
+                const step = Math.max(150, Math.round(el.clientWidth * 0.8));
+                const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+                el.scrollTo({ left: Math.max(0, el.scrollLeft - step), behavior: reduced ? 'auto' : 'smooth' });
+              }}
+              aria-label="Scroll layer buttons left"
+              title="Scroll left"
+            >
+              <ChevronLeft size={16} aria-hidden="true" />
+            </button>
+          )}
+          <div
+            ref={actionsRailRef}
+            className={`actions-rail ${railOverflow.left ? 'has-more-left' : ''} ${railOverflow.right ? 'has-more-right' : ''}`}
+          >
           {/* Region switcher */}
           <div className="dropdown-wrap action-item-region">
             <button
@@ -798,6 +818,24 @@ export function TopBar(props: TopBarProps) {
               {shareState === 'copied' ? 'Copied' : shareState === 'failed' ? 'Retry' : 'Share'}
             </span>
           </button>
+          </div>
+          {railOverflow.right && (
+            <button
+              type="button"
+              className="rail-scroll-cue is-right"
+              onClick={() => {
+                const el = actionsRailRef.current;
+                if (!el) return;
+                const step = Math.max(150, Math.round(el.clientWidth * 0.8));
+                const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+                el.scrollTo({ left: el.scrollLeft + step, behavior: reduced ? 'auto' : 'smooth' });
+              }}
+              aria-label="More map layers — scroll right"
+              title="More layers"
+            >
+              <ChevronRight size={16} aria-hidden="true" />
+            </button>
+          )}
         </div>
 
         {/* Always-visible pinned utility actions on mobile (display: contents on desktop) */}
