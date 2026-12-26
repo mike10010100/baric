@@ -696,12 +696,6 @@ select:focus-visible {
     display: inline-block;
   }
 
-  .region-label {
-    max-width: 72px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
   .search-wrap {
     min-width: 130px;
     max-width: 170px;
@@ -1350,16 +1344,6 @@ select:focus-visible {
   border: 1px solid var(--border);
   box-shadow: var(--shadow);
   z-index: 40;
-}
-
-.region-menu {
-  position: fixed;
-  pointer-events: auto;
-  top: calc(70px + env(safe-area-inset-top, 0px));
-  left: auto;
-  right: 14px;
-  min-width: 220px;
-  z-index: 45;
 }
 
 .menu-heading {
@@ -3682,6 +3666,79 @@ input[type="range"].baric-range:focus-visible {
 
 .saved-remove-btn:hover {
   opacity: 1;
+}
+
+.menu-section-divider {
+  height: 1px;
+  margin: 6px 8px 4px;
+  background: var(--border);
+}
+
+.quick-jump-heading {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.quick-jump-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 2px 8px 6px;
+}
+
+.quick-jump-grid.is-settings {
+  padding: 0;
+}
+
+.quick-jump-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-block-size: 30px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-sub);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.2;
+  cursor: pointer;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .quick-jump-chip {
+    transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+  }
+}
+
+@media (hover: hover) {
+  .quick-jump-chip:hover {
+    background: var(--surface-hover);
+    border-color: var(--accent);
+  }
+}
+
+.quick-jump-chip.is-active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.quick-jump-badge {
+  font-size: 10px;
+  font-weight: 600;
+  opacity: 0.78;
+}
+
+@media (pointer: coarse) {
+  .quick-jump-chip {
+    min-block-size: 36px;
+    padding: 6px 12px;
+    font-size: 12.5px;
+  }
 }
 
 /* Optical-Flow + 15-Min Precip Arrival Countdown Card */
@@ -6758,8 +6815,7 @@ input[type="range"].baric-range:focus-visible {
   .action-item-alerts { order: 5; }
   .action-item-pro { order: 6; }
   .action-item-isobars { order: 7; }
-  .action-item-region { order: 8; }
-  .action-item-share { order: 9; }
+  .action-item-share { order: 8; }
 
   .actions-rail .action-btn,
   .actions-rail .pro-toggle-btn,
@@ -6852,15 +6908,6 @@ input[type="range"].baric-range:focus-visible {
     min-width: 0;
     max-width: none;
     z-index: 45;
-  }
-
-  .region-menu {
-    position: fixed;
-    top: calc(130px + env(safe-area-inset-top, 0px)) !important;
-    left: calc(10px + env(safe-area-inset-left, 0px)) !important;
-    right: calc(10px + env(safe-area-inset-right, 0px)) !important;
-    min-width: 0;
-    width: auto;
   }
 
   .pro-dock {

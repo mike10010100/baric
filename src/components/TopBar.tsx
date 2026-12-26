@@ -217,8 +217,6 @@ export function TopBar(props: TopBarProps) {
   const [results, setResults] = useState<SearchResult[]>([]);
   const [searchOpen, setSearchOpen] = useState(false);
   const [activeResultIdx, setActiveResultIdx] = useState(-1);
-  const [regionOpen, setRegionOpen] = useState(false);
-  const [regionAnchor, setRegionAnchor] = useState<{ top: number; left: number } | null>(null);
   const [railOverflow, setRailOverflow] = useState<{ left: boolean; right: boolean }>({
     left: false,
     right: false,
@@ -227,8 +225,6 @@ export function TopBar(props: TopBarProps) {
   const [shareMessage, setShareMessage] = useState('');
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const searchWrapRef = useRef<HTMLDivElement | null>(null);
-  const regionBtnRef = useRef<HTMLButtonElement | null>(null);
-  const regionMenuRef = useRef<HTMLDivElement | null>(null);
   const actionsRailRef = useRef<HTMLDivElement | null>(null);
   const settingsPopoverRef = useRef<HTMLDivElement | null>(null);
   const opacityRef = useRef<HTMLInputElement | null>(null);
@@ -265,7 +261,7 @@ export function TopBar(props: TopBarProps) {
       ro.disconnect();
       window.removeEventListener('resize', update);
     };
-  }, [satelliteMode, windEnabled, alertsCount, personalAlertsCount, proMode, view3D, basemap, activeRegionId]);
+  }, [satelliteMode, windEnabled, alertsCount, personalAlertsCount, proMode, view3D, basemap]);
 
   // Dismiss LocationDrawer / StormCellCard and fetch feed health whenever Settings popover opens
   useEffect(() => {
@@ -276,7 +272,6 @@ export function TopBar(props: TopBarProps) {
       document.documentElement.classList.toggle('baric-settings-open', state === 'open');
       if (state === 'open') {
         setSearchOpen(false);
-        setRegionOpen(false);
         onSettingsOpen?.();
         healthAbortRef.current?.abort();
         const ctrl = new AbortController();
@@ -294,19 +289,6 @@ export function TopBar(props: TopBarProps) {
       document.documentElement.classList.remove('baric-settings-open');
     };
   }, [onSettingsOpen]);
-
-  // Close fixed region dropdown if viewport resizes or horizontal rail scrolls
-  useEffect(() => {
-    if (!regionOpen) return;
-    const close = () => setRegionOpen(false);
-    const rail = actionsRailRef.current;
-    window.addEventListener('resize', close);
-    rail?.addEventListener('scroll', close, { passive: true });
-    return () => {
-      window.removeEventListener('resize', close);
-      rail?.removeEventListener('scroll', close);
-    };
-  }, [regionOpen]);
 
   // Copy-button feedback following modern-web-guidance/copy-button:
   // never disables the button, uses sibling role="status" bubble shown via opacity,
@@ -385,7 +367,6 @@ export function TopBar(props: TopBarProps) {
         searchInputRef.current?.focus();
       } else if (e.key === 'Escape') {
         setSearchOpen(false);
-        setRegionOpen(false);
         searchInputRef.current?.blur();
       }
     };
@@ -393,19 +374,12 @@ export function TopBar(props: TopBarProps) {
     return () => window.removeEventListener('keydown', onKey);
   }, []);
 
-  // Dismiss dropdowns on outside click
+  // Dismiss search dropdown on outside click
   useEffect(() => {
     const onPointerDown = (e: PointerEvent) => {
       const target = e.target as Node;
       if (searchWrapRef.current && !searchWrapRef.current.contains(target)) {
         setSearchOpen(false);
-      }
-      if (
-        regionBtnRef.current &&
-        !regionBtnRef.current.contains(target) &&
-        (!regionMenuRef.current || !regionMenuRef.current.contains(target))
-      ) {
-        setRegionOpen(false);
       }
     };
     window.addEventListener('pointerdown', onPointerDown);
@@ -440,19 +414,18 @@ export function TopBar(props: TopBarProps) {
     };
   }, [query, stations]);
 
-  const activeRegion =
-    REGION_PRESETS.find((r) => r.id === activeRegionId) ?? REGION_PRESETS[0];
-
-  const showingSaved = searchOpen && !query.trim() && savedLocations.length > 0;
+  const showingEmptyMenu = searchOpen && !query.trim();
+  const showingSavedList = showingEmptyMenu && savedLocations.length > 0;
   const showingResults = searchOpen && query.trim().length > 0 && results.length > 0;
-  const searchListVisible = showingResults || showingSaved;
+  const searchDropdownVisible = showingResults || showingEmptyMenu;
+  const hasSearchListbox = showingResults || showingSavedList;
   const searchListCount = showingResults
     ? results.length
-    : showingSaved
+    : showingSavedList
       ? savedLocations.length
       : 0;
   const activeOptionId =
-    searchListVisible && activeResultIdx >= 0 && activeResultIdx < searchListCount
+    hasSearchListbox && activeResultIdx >= 0 && activeResultIdx < searchListCount
       ? `baric-search-opt-${activeResultIdx}`
       : undefined;
 
@@ -471,11 +444,20 @@ export function TopBar(props: TopBarProps) {
     searchInputRef.current?.blur();
   };
 
+  const commitQuickJumpRegion = (region: RegionPreset) => {
+    onSelectRegion(region);
+    setSearchOpen(false);
+    setActiveResultIdx(-1);
+    searchInputRef.current?.blur();
+  };
+
   const handleSearchKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.key === 'ArrowDown') {
-      if (!searchOpen && (results.length > 0 || (!query.trim() && savedLocations.length > 0))) {
+      if (!searchOpen) {
         setSearchOpen(true);
-        setActiveResultIdx(0);
+        if (results.length > 0 || (!query.trim() && savedLocations.length > 0)) {
+          setActiveResultIdx(0);
+        }
         e.preventDefault();
         e.stopPropagation();
         return;
@@ -491,10 +473,10 @@ export function TopBar(props: TopBarProps) {
         e.stopPropagation();
         setActiveResultIdx((prev) => (prev <= 0 ? searchListCount - 1 : prev - 1));
       }
-    } else if (e.key === 'Home' && searchListVisible && searchListCount > 0) {
+    } else if (e.key === 'Home' && hasSearchListbox && searchListCount > 0) {
       e.preventDefault();
       setActiveResultIdx(0);
-    } else if (e.key === 'End' && searchListVisible && searchListCount > 0) {
+    } else if (e.key === 'End' && hasSearchListbox && searchListCount > 0) {
       e.preventDefault();
       setActiveResultIdx(searchListCount - 1);
     } else if (e.key === 'Enter') {
@@ -502,7 +484,7 @@ export function TopBar(props: TopBarProps) {
         e.preventDefault();
         const target = results[activeResultIdx >= 0 ? activeResultIdx : 0];
         if (target) commitSearchResult(target);
-      } else if (showingSaved && activeResultIdx >= 0 && savedLocations[activeResultIdx]) {
+      } else if (showingSavedList && activeResultIdx >= 0 && savedLocations[activeResultIdx]) {
         e.preventDefault();
         commitSavedLocation(savedLocations[activeResultIdx]);
       }
@@ -511,58 +493,6 @@ export function TopBar(props: TopBarProps) {
       setSearchOpen(false);
       setActiveResultIdx(-1);
       searchInputRef.current?.blur();
-    }
-  };
-
-  const openRegionMenu = (focusItem: boolean) => {
-    if (regionBtnRef.current) {
-      const rect = regionBtnRef.current.getBoundingClientRect();
-      const menuW = 220;
-      const left = Math.max(10, Math.min(rect.left, window.innerWidth - menuW - 10));
-      setRegionAnchor({ top: rect.bottom + 10, left });
-    }
-    setRegionOpen(true);
-    if (focusItem) {
-      requestAnimationFrame(() => {
-        const menu = regionMenuRef.current;
-        if (!menu) return;
-        const active =
-          menu.querySelector<HTMLButtonElement>('[role="menuitem"].is-active') ??
-          menu.querySelector<HTMLButtonElement>('[role="menuitem"]');
-        active?.focus();
-      });
-    }
-  };
-
-  const handleRegionMenuKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
-    const menu = regionMenuRef.current;
-    if (!menu) return;
-    const items = Array.from(menu.querySelectorAll<HTMLButtonElement>('[role="menuitem"]'));
-    if (items.length === 0) return;
-    const idx = items.findIndex((el) => el === document.activeElement);
-    if (e.key === 'ArrowDown') {
-      e.preventDefault();
-      e.stopPropagation();
-      items[(idx + 1) % items.length]?.focus();
-    } else if (e.key === 'ArrowUp') {
-      e.preventDefault();
-      e.stopPropagation();
-      items[idx <= 0 ? items.length - 1 : idx - 1]?.focus();
-    } else if (e.key === 'Home') {
-      e.preventDefault();
-      e.stopPropagation();
-      items[0]?.focus();
-    } else if (e.key === 'End') {
-      e.preventDefault();
-      e.stopPropagation();
-      items[items.length - 1]?.focus();
-    } else if (e.key === 'Escape') {
-      e.preventDefault();
-      e.stopPropagation();
-      setRegionOpen(false);
-      regionBtnRef.current?.focus();
-    } else if (e.key === 'Tab') {
-      setRegionOpen(false);
     }
   };
 
@@ -641,16 +571,12 @@ export function TopBar(props: TopBarProps) {
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={handleSearchKeyDown}
-            onFocus={() => {
-              if (results.length > 0 || (!query.trim() && savedLocations.length > 0)) {
-                setSearchOpen(true);
-              }
-            }}
+            onFocus={() => setSearchOpen(true)}
             placeholder="City, ZIP, radar…"
             aria-label="Search city, ZIP code, or radar station"
             aria-autocomplete="list"
-            aria-expanded={searchListVisible}
-            aria-controls={searchListVisible ? 'baric-search-listbox' : undefined}
+            aria-expanded={searchDropdownVisible}
+            aria-controls={hasSearchListbox ? 'baric-search-listbox' : undefined}
             aria-activedescendant={activeOptionId}
             autoComplete="off"
           />
@@ -674,49 +600,73 @@ export function TopBar(props: TopBarProps) {
             </kbd>
           )}
 
-          {showingSaved && (
-            <div className="floating-menu search-results saved-places-menu" role="region" aria-label="Saved places">
-              <div className="menu-heading">Saved Places</div>
-              <ul id="baric-search-listbox" role="listbox" aria-label="Saved places" className="saved-places-list">
-                {savedLocations.map((loc, idx) => (
-                  <li
-                    key={loc.id}
-                    id={`baric-search-opt-${idx}`}
-                    role="option"
-                    aria-selected={idx === activeResultIdx}
-                    className="saved-place-row"
+          {showingEmptyMenu && (
+            <div className="floating-menu search-results saved-places-menu" role="region" aria-label="Saved places and quick region jump">
+              {showingSavedList && (
+                <>
+                  <div className="menu-heading">Saved Places</div>
+                  <ul id="baric-search-listbox" role="listbox" aria-label="Saved places" className="saved-places-list">
+                    {savedLocations.map((loc, idx) => (
+                      <li
+                        key={loc.id}
+                        id={`baric-search-opt-${idx}`}
+                        role="option"
+                        aria-selected={idx === activeResultIdx}
+                        className="saved-place-row"
+                      >
+                        <button
+                          type="button"
+                          tabIndex={-1}
+                          className={`menu-row saved-place-btn ${idx === activeResultIdx ? 'is-highlighted' : ''}`}
+                          onMouseEnter={() => setActiveResultIdx(idx)}
+                          onClick={() => commitSavedLocation(loc)}
+                        >
+                          <Star size={14} className="row-icon saved-star" fill="currentColor" aria-hidden="true" />
+                          <span className="row-text">
+                            <span className="row-title">{loc.name}</span>
+                            <span className="row-sub">
+                              {Math.abs(loc.lat).toFixed(2)}°{loc.lat >= 0 ? 'N' : 'S'},{' '}
+                              {Math.abs(loc.lon).toFixed(2)}°{loc.lon >= 0 ? 'E' : 'W'}
+                            </span>
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          className="icon-mini-btn saved-remove-btn"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onRemoveSavedLocation(loc.id);
+                          }}
+                          aria-label={`Remove ${loc.name} from saved places`}
+                          title="Remove saved place"
+                        >
+                          <X size={13} aria-hidden="true" />
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                  <div className="menu-section-divider" aria-hidden="true" />
+                </>
+              )}
+              <div className="menu-heading quick-jump-heading">
+                <Globe2 size={12} aria-hidden="true" />
+                <span>Jump to Region</span>
+              </div>
+              <div className="menu-sub-hint">Radar feeds auto-switch as you pan</div>
+              <div className="quick-jump-grid" role="group" aria-label="Jump to region">
+                {REGION_PRESETS.map((r) => (
+                  <button
+                    key={r.id}
+                    type="button"
+                    className={`quick-jump-chip ${r.id === activeRegionId ? 'is-active' : ''}`}
+                    aria-current={r.id === activeRegionId ? 'location' : undefined}
+                    onClick={() => commitQuickJumpRegion(r)}
                   >
-                    <button
-                      type="button"
-                      tabIndex={-1}
-                      className={`menu-row saved-place-btn ${idx === activeResultIdx ? 'is-highlighted' : ''}`}
-                      onMouseEnter={() => setActiveResultIdx(idx)}
-                      onClick={() => commitSavedLocation(loc)}
-                    >
-                      <Star size={14} className="row-icon saved-star" fill="currentColor" aria-hidden="true" />
-                      <span className="row-text">
-                        <span className="row-title">{loc.name}</span>
-                        <span className="row-sub">
-                          {Math.abs(loc.lat).toFixed(2)}°{loc.lat >= 0 ? 'N' : 'S'},{' '}
-                          {Math.abs(loc.lon).toFixed(2)}°{loc.lon >= 0 ? 'E' : 'W'}
-                        </span>
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      className="icon-mini-btn saved-remove-btn"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onRemoveSavedLocation(loc.id);
-                      }}
-                      aria-label={`Remove ${loc.name} from saved places`}
-                      title="Remove saved place"
-                    >
-                      <X size={13} aria-hidden="true" />
-                    </button>
-                  </li>
+                    <span>{r.shortLabel}</span>
+                    {r.badge && <span className="quick-jump-badge">{r.badge}</span>}
+                  </button>
                 ))}
-              </ul>
+              </div>
             </div>
           )}
 
@@ -804,72 +754,6 @@ export function TopBar(props: TopBarProps) {
             ref={actionsRailRef}
             className={`actions-rail ${railOverflow.left ? 'has-more-left' : ''} ${railOverflow.right ? 'has-more-right' : ''}`}
           >
-          {/* Region switcher (menu mounted adjacent in DOM for 1-Tab / ArrowDown keyboard flow) */}
-          <div className="dropdown-wrap action-item-region">
-            <button
-              ref={regionBtnRef}
-              type="button"
-              className="action-btn region-btn"
-              onClick={() => {
-                if (regionOpen) {
-                  setRegionOpen(false);
-                } else {
-                  openRegionMenu(false);
-                }
-              }}
-              onKeyDown={(e) => {
-                if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  openRegionMenu(true);
-                }
-              }}
-              aria-expanded={regionOpen}
-              aria-haspopup="menu"
-              aria-controls={regionOpen ? 'baric-region-menu' : undefined}
-              aria-label={`Jump to region (currently ${activeRegion.shortLabel})`}
-              title={`Viewport: ${activeRegion.label} — radar sources auto-interleave as you pan`}
-            >
-              <Globe2 size={15} aria-hidden="true" />
-              <span className="region-label">{activeRegion.shortLabel}</span>
-            </button>
-            {regionOpen && (
-              <div
-                ref={regionMenuRef}
-                id="baric-region-menu"
-                className="floating-menu region-menu"
-                role="menu"
-                aria-label="Jump to Region"
-                onKeyDown={handleRegionMenuKeyDown}
-                style={
-                  regionAnchor
-                    ? { top: `${regionAnchor.top}px`, left: `${regionAnchor.left}px`, right: 'auto' }
-                    : undefined
-                }
-              >
-                <div className="menu-heading">Jump to Region</div>
-                <div className="menu-sub-hint">Radar sources auto-interleave as you pan</div>
-                {REGION_PRESETS.map((r) => (
-                  <button
-                    key={r.id}
-                    type="button"
-                    role="menuitem"
-                    className={`menu-row ${r.id === activeRegionId ? 'is-active' : ''}`}
-                    onClick={() => {
-                      onSelectRegion(r);
-                      setRegionOpen(false);
-                      regionBtnRef.current?.focus();
-                    }}
-                  >
-                    <span className="row-title">{r.label}</span>
-                    {r.badge && <span className="micro-badge">{r.badge}</span>}
-                    {r.id === activeRegionId && <Check size={14} className="accent" aria-hidden="true" />}
-                  </button>
-                ))}
-              </div>
-            )}
-          </div>
-
           {/* Global Cloud Coverage & Satellite Overlay toggle + Band quick-cycle */}
           <div className={`sat-btn-group action-item-clouds ${satelliteMode !== 'off' ? 'is-on' : ''}`}>
             <button
@@ -970,7 +854,7 @@ export function TopBar(props: TopBarProps) {
             type="button"
             className={`action-btn alerts-btn action-item-alerts ${alertsEnabled ? 'is-on' : ''}`}
             onClick={onToggleAlerts}
-            title="Toggle live Weather Alerts (US NWS · Canada ECCC · MET Norway)"
+            title="Toggle live Weather Alerts (US NWS · Canada ECCC · MET Norway · SMHI)"
             aria-pressed={alertsEnabled}
           >
             <AlertTriangle size={15} aria-hidden="true" />
@@ -1298,6 +1182,33 @@ export function TopBar(props: TopBarProps) {
                     </button>
                   );
                 })}
+              </div>
+            </div>
+
+            <div className="setting-group">
+              <div className="setting-label-row">
+                <span className="setting-label">Jump to Region</span>
+                <span className="mono-val">Auto-Interleaved</span>
+              </div>
+              <div className="quick-jump-grid is-settings" role="group" aria-label="Jump to region">
+                {REGION_PRESETS.map((r) => (
+                  <button
+                    key={r.id}
+                    type="button"
+                    className={`quick-jump-chip ${r.id === activeRegionId ? 'is-active' : ''}`}
+                    aria-current={r.id === activeRegionId ? 'location' : undefined}
+                    onClick={() => {
+                      onSelectRegion(r);
+                      (
+                        settingsPopoverRef.current as
+                          | (HTMLDivElement & { hidePopover?: () => void })
+                          | null
+                      )?.hidePopover?.();
+                    }}
+                  >
+                    <span>{r.shortLabel}</span>
+                  </button>
+                ))}
               </div>
             </div>
 
