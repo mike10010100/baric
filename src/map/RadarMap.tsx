@@ -888,25 +888,31 @@ interface AirQualityControllerDeps {
   ensureAqLayer: () => void;
   aqGridRef: { current: AirQualityGrid | null };
   smokeGeoRef: { current: GeoJSON.FeatureCollection | null };
+  airNowGeoRef: { current: GeoJSON.FeatureCollection | null };
   aqAbortRef: { current: AbortController | null };
   getLatest: () => RadarMapProps;
 }
 
 function applyAqOverlayVisuals(
-  deps: Pick<AirQualityControllerDeps, 'map' | 'aqLayerRef'>,
-  grid: AirQualityGrid | null,
-  smoke: GeoJSON.FeatureCollection | null,
+  deps: Pick<
+    AirQualityControllerDeps,
+    'map' | 'aqLayerRef' | 'aqGridRef' | 'smokeGeoRef' | 'airNowGeoRef'
+  >,
   mode: AirQualityMode,
   theme: ResolvedTheme,
   hourFloat: number,
 ): void {
+  const grid = deps.aqGridRef.current;
+  const smoke = deps.smokeGeoRef.current;
+  const airNow = deps.airNowGeoRef.current;
   deps.aqLayerRef.current?.setConfig({ mode, theme, grid, hourFloat });
   if (mode === 'off') {
-    if (!grid && !smoke) return;
+    if (!grid && !smoke && !airNow) return;
     void import('./airQualityOverlays').then(
-      ({ applyAirQualityLabelsToMap, applySmokePlumesToMap }) => {
+      ({ applyAirNowMonitorsToMap, applyAirQualityLabelsToMap, applySmokePlumesToMap }) => {
         applyAirQualityLabelsToMap(deps.map, null, false, theme);
         applySmokePlumesToMap(deps.map, null, false, theme);
+        applyAirNowMonitorsToMap(deps.map, null, false, theme);
       },
     );
     return;
@@ -915,11 +921,12 @@ function applyAqOverlayVisuals(
     .then(
       ([
         { buildAirQualityLabelsGeoJson },
-        { applyAirQualityLabelsToMap, applySmokePlumesToMap },
+        { applyAirNowMonitorsToMap, applyAirQualityLabelsToMap, applySmokePlumesToMap },
       ]) => {
         const labels = grid ? buildAirQualityLabelsGeoJson(grid, mode, hourFloat) : null;
         applyAirQualityLabelsToMap(deps.map, labels, Boolean(grid?.hasData), theme);
         applySmokePlumesToMap(deps.map, smoke, mode === 'aqi' && Boolean(smoke), theme);
+        applyAirNowMonitorsToMap(deps.map, airNow, mode === 'aqi' && Boolean(airNow), theme);
       },
     )
     .catch(() => {});
@@ -931,33 +938,36 @@ async function fetchAqForViewport(
   mode: Exclude<AirQualityMode, 'off'>,
   signal: AbortSignal,
 ): Promise<void> {
-  const { airQualityGridCoversViewport, fetchAirQualityGrid, fetchNoaaSmokePlumes } =
-    await import('../providers/airQuality');
+  const {
+    airQualityGridCoversViewport,
+    buildAirNowMonitorsGeoJson,
+    fetchAirNowMonitors,
+    fetchAirQualityGrid,
+    fetchNoaaSmokePlumes,
+  } = await import('../providers/airQuality');
   const needsGrid = !airQualityGridCoversViewport(deps.aqGridRef.current, vp);
   const needsSmoke = mode === 'aqi' && !deps.smokeGeoRef.current;
-  if (!needsGrid && !needsSmoke) return;
+  const needsAirNow = mode === 'aqi' && !deps.airNowGeoRef.current;
+  if (!needsGrid && !needsSmoke && !needsAirNow) return;
 
-  const [nextGrid, nextSmoke] = await Promise.all([
+  const [nextGrid, nextSmoke, nextMonitors] = await Promise.all([
     needsGrid ? fetchAirQualityGrid(vp, signal) : Promise.resolve(deps.aqGridRef.current),
     needsSmoke ? fetchNoaaSmokePlumes(signal) : Promise.resolve(deps.smokeGeoRef.current),
+    needsAirNow ? fetchAirNowMonitors(signal) : Promise.resolve(null),
   ]);
   if (signal.aborted) return;
   if (nextGrid) deps.aqGridRef.current = nextGrid;
   if (nextSmoke) deps.smokeGeoRef.current = nextSmoke;
+  if (nextMonitors && nextMonitors.length > 0) {
+    deps.airNowGeoRef.current = buildAirNowMonitorsGeoJson(nextMonitors);
+  }
 
   const latest = deps.getLatest();
   const latestMode: AirQualityMode = latest.airQualityMode ?? 'off';
   const latestAf = latest.frames[latest.activeFrameIndex];
   const hr = Math.max(0, (latestAf?.forecastMinutes ?? 0) / 60);
   const latestTheme: ResolvedTheme = latest.basemap === 'vector' ? latest.theme : 'dark';
-  applyAqOverlayVisuals(
-    deps,
-    deps.aqGridRef.current,
-    deps.smokeGeoRef.current,
-    latestMode,
-    latestTheme,
-    hr,
-  );
+  applyAqOverlayVisuals(deps, latestMode, latestTheme, hr);
   deps.map.triggerRepaint();
 }
 
@@ -971,27 +981,13 @@ function createAirQualityRefreshController(deps: AirQualityControllerDeps) {
     if (mode === 'off') {
       deps.aqAbortRef.current?.abort();
       deps.aqAbortRef.current = null;
-      applyAqOverlayVisuals(
-        deps,
-        deps.aqGridRef.current,
-        deps.smokeGeoRef.current,
-        'off',
-        mapTheme,
-        hourFloat,
-      );
+      applyAqOverlayVisuals(deps, 'off', mapTheme, hourFloat);
       return;
     }
 
     if (!deps.aqLayerRef.current) deps.ensureAqLayer();
-    if (deps.aqGridRef.current?.hasData) {
-      applyAqOverlayVisuals(
-        deps,
-        deps.aqGridRef.current,
-        deps.smokeGeoRef.current,
-        mode,
-        mapTheme,
-        hourFloat,
-      );
+    if (deps.aqGridRef.current?.hasData || deps.airNowGeoRef.current || deps.smokeGeoRef.current) {
+      applyAqOverlayVisuals(deps, mode, mapTheme, hourFloat);
     }
 
     const b = deps.map.getBounds();
@@ -1589,6 +1585,7 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
   const aqLayerRef = useRef<AirQualityLayer | null>(null);
   const aqGridRef = useRef<AirQualityGrid | null>(null);
   const smokeGeoRef = useRef<GeoJSON.FeatureCollection | null>(null);
+  const airNowGeoRef = useRef<GeoJSON.FeatureCollection | null>(null);
   const aqAbortRef = useRef<AbortController | null>(null);
   const accumLayerRef = useRef<PrecipAccumLayer | null>(null);
   const accumGridRef = useRef<PrecipAccumGrid | null>(null);
@@ -1891,6 +1888,7 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
       ensureAqLayer,
       aqGridRef,
       smokeGeoRef,
+      airNowGeoRef,
       aqAbortRef,
       getLatest: () => latestRef.current,
     });
