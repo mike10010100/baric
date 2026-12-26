@@ -14,8 +14,10 @@ import {
   buildProjectionVertexSource,
   buildUnitGridMesh,
   getProjectionUniformLocations,
-  linkProgramStrict,
+  resetCustomLayerGlState,
+  safeLinkProgram,
   uploadProjectionUniforms,
+  withSavedSetupGlState,
   type ProjectionUniformLocations,
 } from './projectionUniforms';
 import {
@@ -167,6 +169,7 @@ void main() {
 
 interface SatProgramBundle {
   program: WebGLProgram;
+  vao: WebGLVertexArrayObject | null;
   aUv: number;
   projLocs: ProjectionUniformLocations;
   uTileRect: WebGLUniformLocation | null;
@@ -188,11 +191,26 @@ function buildSatProgramBundle(
   gl: WebGL2RenderingContext,
   vertexSource: string,
   label: string,
-): SatProgramBundle {
-  const program = linkProgramStrict(gl, vertexSource, FRAGMENT_SHADER_300, label);
+  meshBuf: WebGLBuffer,
+): SatProgramBundle | null {
+  const program = safeLinkProgram(gl, vertexSource, FRAGMENT_SHADER_300, label);
+  if (!program) return null;
+  const aUv = gl.getAttribLocation(program, 'a_uv');
+  const vao = gl.createVertexArray();
+  if (vao) {
+    gl.bindVertexArray(vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, meshBuf);
+    if (aUv >= 0) {
+      gl.enableVertexAttribArray(aUv);
+      gl.vertexAttribPointer(aUv, 2, gl.FLOAT, false, 0, 0);
+    }
+    gl.bindVertexArray(null);
+    gl.bindBuffer(gl.ARRAY_BUFFER, null);
+  }
   return {
     program,
-    aUv: gl.getAttribLocation(program, 'a_uv'),
+    vao,
+    aUv,
     projLocs: getProjectionUniformLocations(gl, program),
     uTileRect: gl.getUniformLocation(program, 'u_tileRect'),
     uTerrainRect: gl.getUniformLocation(program, 'u_terrainRect'),
@@ -255,6 +273,7 @@ export class GpuSatelliteLayer implements maplibregl.CustomLayerInterface {
   terrainTileRevision = 0;
 
   private map: maplibregl.Map | null = null;
+  private gl: WebGL2RenderingContext | null = null;
   private programs = new Map<string, SatProgramBundle>();
   private terrainProgram: SatProgramBundle | null = null;
   private unitGridBuf: WebGLBuffer | null = null;
@@ -302,7 +321,7 @@ export class GpuSatelliteLayer implements maplibregl.CustomLayerInterface {
   }
 
   setPlayhead(playhead: number): void {
-    if (Math.abs(playhead - this.playhead) < 0.0005) return;
+    if (!Number.isFinite(playhead) || Math.abs(playhead - this.playhead) < 0.0005) return;
     this.playhead = playhead;
     if (this.config.mode !== 'off') {
       const hasTerrain = Boolean(this.map?.getTerrain());
@@ -362,7 +381,13 @@ export class GpuSatelliteLayer implements maplibregl.CustomLayerInterface {
     if (!packed.hasData) return;
 
     if (!this.windTex) {
-      this.windTex = gl.createTexture();
+      const tex = gl.createTexture();
+      if (!tex) {
+        this.hasUploadedWind = false;
+        this.uploadedWindSig = '';
+        return;
+      }
+      this.windTex = tex;
     }
     gl.activeTexture(gl.TEXTURE2);
     gl.bindTexture(gl.TEXTURE_2D, this.windTex);
@@ -378,49 +403,101 @@ export class GpuSatelliteLayer implements maplibregl.CustomLayerInterface {
       gl.UNSIGNED_BYTE,
       packed.rgba,
     );
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
   }
 
-  onAdd(map: maplibregl.Map, gl: WebGL2RenderingContext): void {
-    this.map = map;
+  private disposeGlResources(gl: WebGL2RenderingContext): void {
+    if (!gl.isContextLost()) {
+      for (const bundle of this.programs.values()) {
+        if (bundle.vao) gl.deleteVertexArray(bundle.vao);
+        gl.deleteProgram(bundle.program);
+      }
+      if (this.terrainProgram) {
+        if (this.terrainProgram.vao) gl.deleteVertexArray(this.terrainProgram.vao);
+        gl.deleteProgram(this.terrainProgram.program);
+      }
+      if (this.unitGridBuf) gl.deleteBuffer(this.unitGridBuf);
+      if (this.terrainQuadBuf) gl.deleteBuffer(this.terrainQuadBuf);
+      if (this.emptyTex) gl.deleteTexture(this.emptyTex);
+      if (this.windTex) gl.deleteTexture(this.windTex);
+      for (const entry of this.textures.values()) gl.deleteTexture(entry.tex);
+    }
     this.programs.clear();
     this.terrainProgram = null;
+    this.textures.clear();
+    this.unitGridBuf = null;
+    this.terrainQuadBuf = null;
+    this.emptyTex = null;
     this.windTex = null;
     this.uploadedWindSig = '';
     this.hasUploadedWind = false;
+  }
 
-    const gridMesh = buildUnitGridMesh(TILE_GRID_DIVS, TILE_GRID_DIVS);
-    this.unitGridVertCount = gridMesh.length / 2;
-    this.unitGridBuf = gl.createBuffer();
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.unitGridBuf);
-    gl.bufferData(gl.ARRAY_BUFFER, gridMesh, gl.STATIC_DRAW);
+  onAdd(map: maplibregl.Map, gl: WebGL2RenderingContext): void {
+    if (this.gl === gl) {
+      this.disposeGlResources(gl);
+    } else {
+      this.programs.clear();
+      this.terrainProgram = null;
+      this.textures.clear();
+      this.unitGridBuf = null;
+      this.terrainQuadBuf = null;
+      this.emptyTex = null;
+      this.windTex = null;
+      this.uploadedWindSig = '';
+      this.hasUploadedWind = false;
+    }
+    this.map = map;
+    this.gl = gl;
+    this.lastViewportSig = '';
 
-    const quadMesh = buildUnitGridMesh(1, 1);
-    this.terrainQuadBuf = gl.createBuffer();
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.terrainQuadBuf);
-    gl.bufferData(gl.ARRAY_BUFFER, quadMesh, gl.STATIC_DRAW);
+    if (!gl.isContextLost()) {
+      withSavedSetupGlState(gl, () => {
+        const gridMesh = buildUnitGridMesh(TILE_GRID_DIVS, TILE_GRID_DIVS);
+        this.unitGridVertCount = gridMesh.length / 2;
+        const unitGridBuf = gl.createBuffer();
+        const terrainQuadBuf = gl.createBuffer();
+        const emptyTex = gl.createTexture();
+        if (!unitGridBuf || !terrainQuadBuf || !emptyTex) {
+          if (unitGridBuf) gl.deleteBuffer(unitGridBuf);
+          if (terrainQuadBuf) gl.deleteBuffer(terrainQuadBuf);
+          if (emptyTex) gl.deleteTexture(emptyTex);
+          return;
+        }
+        this.unitGridBuf = unitGridBuf;
+        gl.bindBuffer(gl.ARRAY_BUFFER, unitGridBuf);
+        gl.bufferData(gl.ARRAY_BUFFER, gridMesh, gl.STATIC_DRAW);
 
-    this.emptyTex = gl.createTexture();
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, this.emptyTex);
-    gl.texImage2D(
-      gl.TEXTURE_2D,
-      0,
-      gl.RGBA,
-      1,
-      1,
-      0,
-      gl.RGBA,
-      gl.UNSIGNED_BYTE,
-      new Uint8Array([0, 0, 0, 0]),
-    );
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        const quadMesh = buildUnitGridMesh(1, 1);
+        this.terrainQuadBuf = terrainQuadBuf;
+        gl.bindBuffer(gl.ARRAY_BUFFER, terrainQuadBuf);
+        gl.bufferData(gl.ARRAY_BUFFER, quadMesh, gl.STATIC_DRAW);
+
+        this.emptyTex = emptyTex;
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, emptyTex);
+        gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+        gl.texImage2D(
+          gl.TEXTURE_2D,
+          0,
+          gl.RGBA,
+          1,
+          1,
+          0,
+          gl.RGBA,
+          gl.UNSIGNED_BYTE,
+          new Uint8Array([0, 0, 0, 0]),
+        );
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      });
+    }
 
     this.unsubCatalog?.();
     this.unsubCatalog = onSatelliteCatalogUpdate(() => {
@@ -434,45 +511,43 @@ export class GpuSatelliteLayer implements maplibregl.CustomLayerInterface {
   onRemove(_map: maplibregl.Map, gl: WebGL2RenderingContext): void {
     this.unsubCatalog?.();
     this.unsubCatalog = null;
-    for (const bundle of this.programs.values()) gl.deleteProgram(bundle.program);
-    this.programs.clear();
-    if (this.terrainProgram) gl.deleteProgram(this.terrainProgram.program);
-    this.terrainProgram = null;
-    if (this.unitGridBuf) gl.deleteBuffer(this.unitGridBuf);
-    if (this.terrainQuadBuf) gl.deleteBuffer(this.terrainQuadBuf);
-    if (this.emptyTex) gl.deleteTexture(this.emptyTex);
-    if (this.windTex) gl.deleteTexture(this.windTex);
-    for (const entry of this.textures.values()) gl.deleteTexture(entry.tex);
-    this.textures.clear();
-    this.unitGridBuf = null;
-    this.terrainQuadBuf = null;
-    this.emptyTex = null;
-    this.windTex = null;
-    this.uploadedWindSig = '';
-    this.hasUploadedWind = false;
+    this.disposeGlResources(gl);
+    this.lastViewportSig = '';
+    this.gl = null;
     this.map = null;
   }
 
   private getOrCompileProjectionProgram(
     gl: WebGL2RenderingContext,
     shaderData: maplibregl.CustomRenderMethodInput['shaderData'],
-  ): SatProgramBundle {
+  ): SatProgramBundle | null {
+    if (!this.unitGridBuf) return null;
     const existing = this.programs.get(shaderData.variantName);
     if (existing) return existing;
     const vs = buildProjectionVertexSource(shaderData, PROJECTION_VERTEX_BODY);
-    const bundle = buildSatProgramBundle(gl, vs, `GpuSatellite:${shaderData.variantName}`);
+    const bundle = buildSatProgramBundle(
+      gl,
+      vs,
+      `GpuSatellite:${shaderData.variantName}`,
+      this.unitGridBuf,
+    );
+    if (!bundle) return null;
     this.programs.set(shaderData.variantName, bundle);
     return bundle;
   }
 
-  private getOrCompileTerrainProgram(gl: WebGL2RenderingContext): SatProgramBundle {
+  private getOrCompileTerrainProgram(gl: WebGL2RenderingContext): SatProgramBundle | null {
     if (this.terrainProgram) return this.terrainProgram;
-    this.terrainProgram = buildSatProgramBundle(
+    if (!this.terrainQuadBuf) return null;
+    const bundle = buildSatProgramBundle(
       gl,
       TERRAIN_TILE_VERTEX_SOURCE,
       'GpuSatellite:terrain-tile',
+      this.terrainQuadBuf,
     );
-    return this.terrainProgram;
+    if (!bundle) return null;
+    this.terrainProgram = bundle;
+    return bundle;
   }
 
   private evictTexturesIfNeeded(gl: WebGL2RenderingContext): void {
@@ -496,13 +571,15 @@ export class GpuSatelliteLayer implements maplibregl.CustomLayerInterface {
     gl: WebGL2RenderingContext,
     cacheKey: string,
     rgba: Uint8ClampedArray,
-  ): WebGLTexture {
+  ): WebGLTexture | null {
     const existing = this.textures.get(cacheKey);
     if (existing) {
       existing.lastUsed = this.frameCounter;
       return existing.tex;
     }
-    const tex = gl.createTexture()!;
+    if (gl.isContextLost()) return null;
+    const tex = gl.createTexture();
+    if (!tex) return null;
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
@@ -517,6 +594,7 @@ export class GpuSatelliteLayer implements maplibregl.CustomLayerInterface {
       gl.UNSIGNED_BYTE,
       rgba,
     );
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
@@ -590,8 +668,10 @@ export class GpuSatelliteLayer implements maplibregl.CustomLayerInterface {
     if (exact !== undefined) {
       if (!exact) return null; // Verified empty transparent sky
       const key = buildSatCacheKey(mode, theme, frameRef.slotKey, z, x, y);
+      const tex = this.uploadTexture(gl, key, exact);
+      if (!tex) return null;
       return {
-        tex: this.uploadTexture(gl, key, exact),
+        tex,
         u0: 0,
         v0: 0,
         du: 1,
@@ -622,8 +702,10 @@ export class GpuSatelliteLayer implements maplibregl.CustomLayerInterface {
       const alt = getCachedSatTile(mode, theme, altSlot, z, x, y);
       if (alt) {
         const key = buildSatCacheKey(mode, theme, altSlot, z, x, y);
+        const tex = this.uploadTexture(gl, key, alt);
+        if (!tex) return null;
         return {
-          tex: this.uploadTexture(gl, key, alt),
+          tex,
           u0: 0,
           v0: 0,
           du: 1,
@@ -643,11 +725,13 @@ export class GpuSatelliteLayer implements maplibregl.CustomLayerInterface {
         const parentRgba = getCachedSatTile(mode, theme, sKey, pz, px, py);
         if (parentRgba) {
           const pKey = buildSatCacheKey(mode, theme, sKey, pz, px, py);
+          const tex = this.uploadTexture(gl, pKey, parentRgba);
+          if (!tex) return null;
           const u0 = (x - (px << dz)) / scale;
           const v0 = (y - (py << dz)) / scale;
           const span = 1 / scale;
           return {
-            tex: this.uploadTexture(gl, pKey, parentRgba),
+            tex,
             u0,
             v0,
             du: span,
@@ -798,13 +882,6 @@ export class GpuSatelliteLayer implements maplibregl.CustomLayerInterface {
     const n = 2 ** z;
     const span = 1 / n;
 
-    // Track viewport changes so stale queued requests yield immediately on pan/zoom
-    const vpSig = `${mode}/${cfg.theme}/${z}/${xMin}:${xMax}/${yMin}:${yMax}`;
-    if (vpSig !== this.lastViewportSig) {
-      this.lastViewportSig = vpSig;
-      bumpSatelliteFetchGeneration();
-    }
-
     for (let y = yMin; y <= yMax; y++) {
       for (let xRaw = xMin; xRaw <= xMax; xRaw++) {
         const xWrapped = ((xRaw % n) + n) % n;
@@ -912,46 +989,76 @@ export class GpuSatelliteLayer implements maplibregl.CustomLayerInterface {
     }
   }
 
+  private syncViewportGeneration(
+    grid: { z: number; xMin: number; xMax: number; yMin: number; yMax: number },
+  ): void {
+    const vpSig = `${this.config.mode}/${this.config.theme}/${grid.z}/${grid.xMin}:${grid.xMax}/${grid.yMin}:${grid.yMax}`;
+    if (vpSig !== this.lastViewportSig) {
+      this.lastViewportSig = vpSig;
+      bumpSatelliteFetchGeneration();
+    }
+  }
+
   render(
     gl: WebGL2RenderingContext,
     args: maplibregl.CustomRenderMethodInput,
   ): void {
-    if (this.config.mode === 'off' || !this.unitGridBuf || !this.map) return;
+    if (
+      this.config.mode === 'off' ||
+      !this.unitGridBuf ||
+      !this.emptyTex ||
+      !this.map ||
+      gl.isContextLost()
+    ) {
+      return;
+    }
     const proj = args.defaultProjectionData;
     if (!proj) return;
 
     const grid = this.computeViewportTileGrid();
     if (!grid) return;
 
+    this.syncViewportGeneration(grid);
     this.frameCounter++;
     const bundle = this.getOrCompileProjectionProgram(gl, args.shaderData);
+    if (!bundle) return;
 
-    gl.useProgram(bundle.program);
-    gl.disable(gl.DEPTH_TEST);
-    gl.disable(gl.STENCIL_TEST);
-    gl.colorMask(true, true, true, true);
-    gl.enable(gl.BLEND);
-    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    try {
+      gl.useProgram(bundle.program);
+      gl.disable(gl.DEPTH_TEST);
+      gl.disable(gl.STENCIL_TEST);
+      gl.disable(gl.CULL_FACE);
+      gl.colorMask(true, true, true, true);
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
 
-    uploadProjectionUniforms(gl, bundle.projLocs, proj);
+      uploadProjectionUniforms(gl, bundle.projLocs, proj);
 
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.unitGridBuf);
-    gl.enableVertexAttribArray(bundle.aUv);
-    gl.vertexAttribPointer(bundle.aUv, 2, gl.FLOAT, false, 0, 0);
+      if (bundle.vao) {
+        gl.bindVertexArray(bundle.vao);
+      } else if (bundle.aUv >= 0) {
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.unitGridBuf);
+        gl.enableVertexAttribArray(bundle.aUv);
+        gl.vertexAttribPointer(bundle.aUv, 2, gl.FLOAT, false, 0, 0);
+      }
 
-    this.drawTileRange(
-      gl,
-      bundle,
-      this.unitGridVertCount,
-      grid.z,
-      grid.xMin,
-      grid.xMax,
-      grid.yMin,
-      grid.yMax,
-    );
+      this.drawTileRange(
+        gl,
+        bundle,
+        this.unitGridVertCount,
+        grid.z,
+        grid.xMin,
+        grid.xMax,
+        grid.yMin,
+        grid.yMax,
+      );
 
-    gl.activeTexture(gl.TEXTURE0);
-    gl.disableVertexAttribArray(bundle.aUv);
+      if (!bundle.vao && bundle.aUv >= 0) {
+        gl.disableVertexAttribArray(bundle.aUv);
+      }
+    } finally {
+      resetCustomLayerGlState(gl);
+    }
   }
 
   /**
@@ -962,9 +1069,19 @@ export class GpuSatelliteLayer implements maplibregl.CustomLayerInterface {
     gl: WebGL2RenderingContext,
     options: maplibregl.CustomTerrainRenderInput,
   ): void {
-    if (this.config.mode === 'off' || !this.terrainQuadBuf || !this.map) return;
+    if (
+      this.config.mode === 'off' ||
+      !this.terrainQuadBuf ||
+      !this.emptyTex ||
+      !this.map ||
+      gl.isContextLost()
+    ) {
+      return;
+    }
     const grid = this.computeViewportTileGrid();
     if (!grid) return;
+
+    this.syncViewportGeneration(grid);
 
     const { z: tz, x: tx, y: ty } = options.tileID.canonical;
     const tn = 2 ** tz;
@@ -984,17 +1101,33 @@ export class GpuSatelliteLayer implements maplibregl.CustomLayerInterface {
 
     this.frameCounter++;
     const bundle = this.getOrCompileTerrainProgram(gl);
+    if (!bundle) return;
 
-    gl.useProgram(bundle.program);
-    gl.uniform4f(bundle.uTerrainRect, tMx0, tMy0, tSpan, tSpan);
+    try {
+      gl.useProgram(bundle.program);
+      gl.disable(gl.DEPTH_TEST);
+      gl.disable(gl.STENCIL_TEST);
+      gl.disable(gl.CULL_FACE);
+      gl.colorMask(true, true, true, true);
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+      gl.uniform4f(bundle.uTerrainRect, tMx0, tMy0, tSpan, tSpan);
 
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.terrainQuadBuf);
-    gl.enableVertexAttribArray(bundle.aUv);
-    gl.vertexAttribPointer(bundle.aUv, 2, gl.FLOAT, false, 0, 0);
+      if (bundle.vao) {
+        gl.bindVertexArray(bundle.vao);
+      } else if (bundle.aUv >= 0) {
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.terrainQuadBuf);
+        gl.enableVertexAttribArray(bundle.aUv);
+        gl.vertexAttribPointer(bundle.aUv, 2, gl.FLOAT, false, 0, 0);
+      }
 
-    this.drawTileRange(gl, bundle, 6, sz, sxMin, sxMax, syMin, syMax);
+      this.drawTileRange(gl, bundle, 6, sz, sxMin, sxMax, syMin, syMax);
 
-    gl.activeTexture(gl.TEXTURE0);
-    gl.disableVertexAttribArray(bundle.aUv);
+      if (!bundle.vao && bundle.aUv >= 0) {
+        gl.disableVertexAttribArray(bundle.aUv);
+      }
+    } finally {
+      resetCustomLayerGlState(gl);
+    }
   }
 }

@@ -365,6 +365,7 @@ export function RadarMap(props: RadarMapProps) {
     stormTracksBundle,
     selectedStormCellId,
     lightningBucket,
+    satelliteBucket,
     selectedPin,
     userLocation,
     measureMode,
@@ -475,7 +476,7 @@ export function RadarMap(props: RadarMapProps) {
       'bottom-right',
     );
     // Keep attribution cleanly collapsed to its compact info pill on desktop so it never touches the timeline dock
-    requestAnimationFrame(() => {
+    const attribRaf = requestAnimationFrame(() => {
       const el = containerRef.current?.querySelector('.maplibregl-ctrl-attrib');
       el?.classList.remove('maplibregl-compact-show');
     });
@@ -526,6 +527,12 @@ export function RadarMap(props: RadarMapProps) {
         if (msg.requestId !== isobarReqIdRef.current) return;
         isobarBundleRef.current = msg.bundle;
         applyIsobarBundleToMap(map, msg.bundle, latestRef.current.isobarsEnabled);
+      };
+      isoWorker.onerror = () => {
+        isoWorker.terminate();
+        if (isobarWorkerRef.current === isoWorker) {
+          isobarWorkerRef.current = null;
+        }
       };
       isobarWorkerRef.current = isoWorker;
     }
@@ -616,6 +623,8 @@ export function RadarMap(props: RadarMapProps) {
         if (interactiveLayers.length > 0) {
           const hovered = map.queryRenderedFeatures(e.point, { layers: interactiveLayers });
           map.getCanvas().style.cursor = hovered.length > 0 ? 'pointer' : '';
+        } else {
+          map.getCanvas().style.cursor = '';
         }
       }
 
@@ -1263,14 +1272,17 @@ export function RadarMap(props: RadarMapProps) {
       const bus = latestRef.current.dualPaneSyncBus;
       if (bus.syncFromPrimary && bus.lock !== 'secondary') {
         bus.lock = 'primary';
-        const c = map.getCenter();
-        bus.syncFromPrimary({
-          center: [c.lng, c.lat],
-          zoom: map.getZoom(),
-          bearing: map.getBearing(),
-          pitch: map.getPitch(),
-        });
-        bus.lock = null;
+        try {
+          const c = map.getCenter();
+          bus.syncFromPrimary({
+            center: [c.lng, c.lat],
+            zoom: map.getZoom(),
+            bearing: map.getBearing(),
+            pitch: map.getPitch(),
+          });
+        } finally {
+          bus.lock = null;
+        }
       }
     });
     map.on('zoomend', () => {
@@ -1339,6 +1351,7 @@ export function RadarMap(props: RadarMapProps) {
         latestRef.current.windEnabled ||
         latestRef.current.isobarsEnabled ||
         latestRef.current.isPlaying ||
+        latestRef.current.measureMode ||
         latestRef.current.frames.some((f) => f.kind !== 'observed')
       ) {
         if (windTimer) window.clearTimeout(windTimer);
@@ -1352,6 +1365,7 @@ export function RadarMap(props: RadarMapProps) {
     });
 
     return () => {
+      cancelAnimationFrame(attribRaf);
       unsubField();
       unsubEchoTops();
       unsubGlm();
@@ -1366,11 +1380,19 @@ export function RadarMap(props: RadarMapProps) {
         pitchLockTimerRef.current = null;
       }
       windAbortRef.current?.abort();
+      windAbortRef.current = null;
       isobarWorkerRef.current?.terminate();
       isobarWorkerRef.current = null;
       styleReadyRef.current = false;
       map.remove();
       mapRef.current = null;
+      polarLayerRef.current = null;
+      volumetricLayerRef.current = null;
+      stormReliefLayerRef.current = null;
+      stormColumnsLayerRef.current = null;
+      gpuLayerRef.current = null;
+      gpuSatLayerRef.current = null;
+      windLayerRef.current = null;
     };
   }, []);
 
@@ -1379,6 +1401,7 @@ export function RadarMap(props: RadarMapProps) {
     const map = mapRef.current;
     if (!map) return;
     let cancelled = false;
+    let activeStyleListener: (() => void) | null = null;
     styleReadyRef.current = false;
     frameUrlsRef.current = [];
     caUrlsRef.current = [];
@@ -1445,6 +1468,7 @@ export function RadarMap(props: RadarMapProps) {
           syncStormColumnsRef.current();
         };
 
+        activeStyleListener = onStyleReady;
         map.once('style.load', onStyleReady);
         map.setStyle(style);
         if (map.isStyleLoaded()) {
@@ -1457,6 +1481,9 @@ export function RadarMap(props: RadarMapProps) {
 
     return () => {
       cancelled = true;
+      if (activeStyleListener && mapRef.current) {
+        mapRef.current.off('style.load', activeStyleListener);
+      }
     };
   }, [theme, basemap]);
 
@@ -1515,6 +1542,12 @@ export function RadarMap(props: RadarMapProps) {
         map.setMaxPitch(0);
       }
     }
+    return () => {
+      if (pitchLockTimerRef.current !== null) {
+        window.clearTimeout(pitchLockTimerRef.current);
+        pitchLockTimerRef.current = null;
+      }
+    };
   }, [view3D, theme, basemap, terrainExaggeration, buildings3D]);
 
   // 3. Synchronize composite frames, progressive hi-res layer, Canada companion, palette, opacity
@@ -1891,6 +1924,7 @@ export function RadarMap(props: RadarMapProps) {
     stormTracksBundle,
     selectedStormCellId,
     lightningBucket,
+    satelliteBucket,
     selectedPin,
     userLocation,
     measureMode,

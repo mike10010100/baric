@@ -8,6 +8,8 @@
  * and degrades silently whenever offline or opted out.
  */
 
+import { fetchWithTimeout, safeParseJson } from '../utils/fetchWithTimeout';
+
 export const BARIC_API_BASE = 'https://baric-api.mike10010100.com';
 
 const OPTOUT_KEY = 'baric:telemetry-optout';
@@ -38,6 +40,7 @@ export interface BaricSystemHealth {
 }
 
 let healthCache: BaricSystemHealth | null = null;
+let healthFailedUntilMs = 0;
 
 export function isTelemetryEnabled(): boolean {
   try {
@@ -86,7 +89,7 @@ export function reportClientError(
   if (beaconsSent >= MAX_BEACONS_PER_SESSION) return;
 
   // Strip query strings & coordinate-like decimals for strict zero-PII hygiene
-  const message = rawMessage
+  const message = String(rawMessage ?? '')
     .replace(/\?[^\s]*/g, '')
     .replace(/-?\d{1,3}\.\d{3,}/g, '<num>')
     .trim()
@@ -156,26 +159,71 @@ export function initErrorTelemetry(): () => void {
   };
 }
 
+function sanitizeUpstreamRow(row: unknown): UpstreamHealthRow | null {
+  if (!row || typeof row !== 'object' || Array.isArray(row)) return null;
+  const r = row as Record<string, unknown>;
+  if (typeof r.provider !== 'string' || !r.provider.trim()) return null;
+  return {
+    provider: r.provider.slice(0, 64),
+    ok: r.ok ? 1 : 0,
+    status_code: typeof r.status_code === 'number' && Number.isFinite(r.status_code) ? r.status_code : 0,
+    latency_ms: typeof r.latency_ms === 'number' && Number.isFinite(r.latency_ms) ? r.latency_ms : 0,
+    detail: typeof r.detail === 'string' ? r.detail.slice(0, 200) : '',
+    consecutive_fails:
+      typeof r.consecutive_fails === 'number' && Number.isFinite(r.consecutive_fails)
+        ? r.consecutive_fails
+        : 0,
+    checked_at: typeof r.checked_at === 'number' && Number.isFinite(r.checked_at) ? r.checked_at : 0,
+  };
+}
+
 /**
  * Fetches live 15-minute synthetic upstream health probes from baric-api (60s memory cache).
  */
 export async function fetchBaricSystemHealth(
   signal?: AbortSignal,
 ): Promise<BaricSystemHealth | null> {
-  if (healthCache && Date.now() - healthCache.fetchedAtMs < 60_000) {
+  const now = Date.now();
+  if (healthCache && now - healthCache.fetchedAtMs < 60_000) {
+    return healthCache;
+  }
+  if (now < healthFailedUntilMs) {
     return healthCache;
   }
   try {
-    const res = await fetch(`${BARIC_API_BASE}/v1/health`, { signal });
-    if (!res.ok) return healthCache;
-    const data = (await res.json()) as Omit<BaricSystemHealth, 'fetchedAtMs'>;
+    const res = await fetchWithTimeout(`${BARIC_API_BASE}/v1/health`, { signal }, 6_000);
+    if (!res.ok) {
+      healthFailedUntilMs = Date.now() + 15_000;
+      return healthCache;
+    }
+    const raw = await safeParseJson<Record<string, unknown>>(res);
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      healthFailedUntilMs = Date.now() + 15_000;
+      return healthCache;
+    }
+    const upstreams = Array.isArray(raw.upstreams)
+      ? raw.upstreams
+          .map(sanitizeUpstreamRow)
+          .filter((row): row is UpstreamHealthRow => row !== null)
+      : [];
     healthCache = {
-      ...data,
-      upstreams: Array.isArray(data.upstreams) ? data.upstreams : [],
+      service: typeof raw.service === 'string' ? raw.service : 'baric-api',
+      version: typeof raw.version === 'string' ? raw.version : APP_VERSION,
+      ok: Boolean(raw.ok),
+      pushConfigured: Boolean(raw.pushConfigured),
+      activePushSubscribers:
+        typeof raw.activePushSubscribers === 'number' && Number.isFinite(raw.activePushSubscribers)
+          ? raw.activePushSubscribers
+          : 0,
+      upstreams,
       fetchedAtMs: Date.now(),
     };
+    healthFailedUntilMs = 0;
     return healthCache;
   } catch {
+    if (!signal?.aborted) {
+      healthFailedUntilMs = Date.now() + 15_000;
+    }
     return healthCache;
   }
 }

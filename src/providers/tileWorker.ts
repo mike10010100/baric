@@ -26,6 +26,28 @@ import {
   type OpticalFlowPrior,
 } from './opticalFlow';
 import type { UpstreamTileTask } from './registry';
+import { fetchWithTimeout } from '../utils/fetchWithTimeout';
+
+const WORKER_FETCH_TIMEOUT_MS = 12_000;
+
+function asOwnedUint8(arr: Uint8Array): Uint8Array {
+  if (arr.byteOffset === 0 && arr.byteLength === arr.buffer.byteLength) {
+    return arr;
+  }
+  return new Uint8Array(arr);
+}
+
+function collectTransferables(...items: Array<Transferable | undefined>): Transferable[] {
+  const seen = new Set<Transferable>();
+  const out: Transferable[] = [];
+  for (const item of items) {
+    if (item && !seen.has(item)) {
+      seen.add(item);
+      out.push(item);
+    }
+  }
+  return out;
+}
 
 const ORIGIN_SHIFT = 20037508.342789244;
 const SAMPLE_GRID = 32;
@@ -190,19 +212,39 @@ export type TileWorkerResponse =
   | {
       type: 'aborted';
       id: number;
+    }
+  | {
+      type: 'error';
+      id: number;
+      message?: string;
     };
 
 const inflightControllers = new Map<number, AbortController>();
+
+function postError(id: number, err: unknown): void {
+  const message = err instanceof Error ? err.message : 'Tile worker failure';
+  (self as unknown as Worker).postMessage({
+    type: 'error',
+    id,
+    message,
+  } satisfies TileWorkerResponse);
+}
 
 function renderPackedFieldToBitmap(
   packedField: Uint8Array,
   resPx: number,
   paletteId: PaletteId,
 ): ImageBitmap {
+  if (!Number.isInteger(resPx) || resPx <= 0 || packedField.length < resPx * resPx) {
+    throw new Error('Invalid packedField dimensions');
+  }
   const { rainLut, snowLut, mixLut, iceLut } = getLuts(paletteId);
   const luts = [rainLut, snowLut, mixLut, iceLut];
   const canvas = new OffscreenCanvas(resPx, resPx);
-  const ctx = canvas.getContext('2d')!;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    throw new Error('OffscreenCanvas 2D context unavailable');
+  }
   const out = ctx.createImageData(resPx, resPx);
   const outData = out.data;
   const pixelCount = resPx * resPx;
@@ -233,25 +275,34 @@ async function fetchTaskPixels(
   signal: AbortSignal,
 ): Promise<{ pixels: Uint8ClampedArray | null; ok: boolean }> {
   try {
-    const res = await fetch(task.url, { mode: 'cors', signal });
+    const res = await fetchWithTimeout(
+      task.url,
+      { mode: 'cors', signal },
+      WORKER_FETCH_TIMEOUT_MS,
+    );
     if (!res.ok) return { pixels: null, ok: false };
     const blob = await res.blob();
+    if (signal.aborted) return { pixels: null, ok: false };
     if (blob.size < 80) return { pixels: null, ok: true };
     const bitmap = await createImageBitmap(blob);
-    const canvas = new OffscreenCanvas(resPx, resPx);
-    const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
-    // Preserve crisp discrete colors for categorical precip-type masks & multi-class ramps
-    ctx.imageSmoothingEnabled = !(task.isPrecipMask || task.isMultiClass);
-    if (task.clipToCanada) {
-      ctx.save();
-      applyCanadaClip(ctx, bbox, resPx);
-      ctx.drawImage(bitmap, 0, 0, resPx, resPx);
-      ctx.restore();
-    } else {
-      ctx.drawImage(bitmap, 0, 0, resPx, resPx);
+    try {
+      const canvas = new OffscreenCanvas(resPx, resPx);
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      if (!ctx) return { pixels: null, ok: false };
+      // Preserve crisp discrete colors for categorical precip-type masks & multi-class ramps
+      ctx.imageSmoothingEnabled = !(task.isPrecipMask || task.isMultiClass);
+      if (task.clipToCanada) {
+        ctx.save();
+        applyCanadaClip(ctx, bbox, resPx);
+        ctx.drawImage(bitmap, 0, 0, resPx, resPx);
+        ctx.restore();
+      } else {
+        ctx.drawImage(bitmap, 0, 0, resPx, resPx);
+      }
+      return { pixels: ctx.getImageData(0, 0, resPx, resPx).data, ok: true };
+    } finally {
+      bitmap.close();
     }
-    bitmap.close();
-    return { pixels: ctx.getImageData(0, 0, resPx, resPx).data, ok: true };
   } catch {
     return { pixels: null, ok: false };
   }
@@ -259,6 +310,7 @@ async function fetchTaskPixels(
 
 self.onmessage = async (ev: MessageEvent<TileWorkerRequest>) => {
   const msg = ev.data;
+  if (!msg || typeof msg !== 'object') return;
 
   if (msg.type === 'abort') {
     const ctrl = inflightControllers.get(msg.id);
@@ -270,31 +322,46 @@ self.onmessage = async (ev: MessageEvent<TileWorkerRequest>) => {
   }
 
   if (msg.type === 'recolor') {
-    const bitmap = renderPackedFieldToBitmap(msg.packedField, msg.resPx, msg.paletteId);
-    const res: TileWorkerResponse = {
-      type: 'done',
-      id: msg.id,
-      empty: false,
-      bitmap,
-    };
-    (self as unknown as Worker).postMessage(res, [bitmap]);
+    let bitmap: ImageBitmap | null = null;
+    try {
+      bitmap = renderPackedFieldToBitmap(msg.packedField, msg.resPx, msg.paletteId);
+      const res: TileWorkerResponse = {
+        type: 'done',
+        id: msg.id,
+        empty: false,
+        bitmap,
+      };
+      (self as unknown as Worker).postMessage(res, [bitmap]);
+      bitmap = null;
+    } catch (err) {
+      bitmap?.close();
+      postError(msg.id, err);
+    }
     return;
   }
 
   if (msg.type === 'flow') {
-    const padPx = Math.round(msg.resPx * PAD_RATIO);
-    const padA = buildPaddedField(msg.ringA, msg.resPx, padPx);
-    const padB = buildPaddedField(msg.ringB, msg.resPx, padPx);
-    const flow = estimatePaddedOpticalFlow(padA, padB, msg.prior);
-    const flowRgba = encodeFlowToRgba(flow);
-    const res: TileWorkerResponse = {
-      type: 'flow-done',
-      id: msg.id,
-      flowRgba,
-      dim: flow.dim,
-      hasMotion: flow.hasMotion,
-    };
-    (self as unknown as Worker).postMessage(res, [flowRgba.buffer]);
+    try {
+      if (!Number.isInteger(msg.resPx) || msg.resPx <= 0) {
+        postError(msg.id, new Error('Invalid flow tile resolution'));
+        return;
+      }
+      const padPx = Math.round(msg.resPx * PAD_RATIO);
+      const padA = buildPaddedField(msg.ringA, msg.resPx, padPx);
+      const padB = buildPaddedField(msg.ringB, msg.resPx, padPx);
+      const flow = estimatePaddedOpticalFlow(padA, padB, msg.prior);
+      const flowRgba = asOwnedUint8(encodeFlowToRgba(flow));
+      const res: TileWorkerResponse = {
+        type: 'flow-done',
+        id: msg.id,
+        flowRgba,
+        dim: flow.dim,
+        hasMotion: flow.hasMotion,
+      };
+      (self as unknown as Worker).postMessage(res, collectTransferables(flowRgba.buffer));
+    } catch (err) {
+      postError(msg.id, err);
+    }
     return;
   }
 
@@ -303,6 +370,15 @@ self.onmessage = async (ev: MessageEvent<TileWorkerRequest>) => {
     inflightControllers.set(msg.id, controller);
     try {
       const size = msg.resPx;
+      if (!Number.isInteger(size) || size <= 0) {
+        (self as unknown as Worker).postMessage({
+          type: 'echo-tops-done',
+          id: msg.id,
+          empty: true,
+          cacheable: true,
+        } satisfies TileWorkerResponse);
+        return;
+      }
       const pixelCount = size * size;
       const rawHeights = new Uint8Array(pixelCount);
       let anyData = false;
@@ -312,31 +388,43 @@ self.onmessage = async (ev: MessageEvent<TileWorkerRequest>) => {
       await Promise.all(
         msg.urls.map(async (url) => {
           try {
-            const resp = await fetch(url, { mode: 'cors', signal: controller.signal });
+            const resp = await fetchWithTimeout(
+              url,
+              { mode: 'cors', signal: controller.signal },
+              WORKER_FETCH_TIMEOUT_MS,
+            );
             if (!resp.ok) {
               anyFailed = true;
               return;
             }
             anyOk = true;
             const blob = await resp.blob();
+            if (controller.signal.aborted) return;
             if (blob.size < 80) return;
             const bitmap = await createImageBitmap(blob);
-            const canvas = new OffscreenCanvas(size, size);
-            const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
-            // Nearest-neighbor only: never blend across discrete multi-band Echo Tops colors!
-            ctx.imageSmoothingEnabled = false;
-            ctx.drawImage(bitmap, 0, 0, size, size);
-            bitmap.close();
-            const px = ctx.getImageData(0, 0, size, size).data;
-            for (let p = 0; p < pixelCount; p++) {
-              const o = p * 4;
-              const kft = decodeNoaaEchoTopKft(px[o], px[o + 1], px[o + 2], px[o + 3]);
-              if (kft <= 0) continue;
-              const byteVal = encodeEchoTopKftByte(kft);
-              if (byteVal > rawHeights[p]) {
-                rawHeights[p] = byteVal;
-                anyData = true;
+            try {
+              const canvas = new OffscreenCanvas(size, size);
+              const ctx = canvas.getContext('2d', { willReadFrequently: true });
+              if (!ctx) {
+                anyFailed = true;
+                return;
               }
+              // Nearest-neighbor only: never blend across discrete multi-band Echo Tops colors!
+              ctx.imageSmoothingEnabled = false;
+              ctx.drawImage(bitmap, 0, 0, size, size);
+              const px = ctx.getImageData(0, 0, size, size).data;
+              for (let p = 0; p < pixelCount; p++) {
+                const o = p * 4;
+                const kft = decodeNoaaEchoTopKft(px[o], px[o + 1], px[o + 2], px[o + 3]);
+                if (kft <= 0) continue;
+                const byteVal = encodeEchoTopKftByte(kft);
+                if (byteVal > rawHeights[p]) {
+                  rawHeights[p] = byteVal;
+                  anyData = true;
+                }
+              }
+            } finally {
+              bitmap.close();
             }
           } catch {
             anyFailed = true;
@@ -362,7 +450,7 @@ self.onmessage = async (ev: MessageEvent<TileWorkerRequest>) => {
         return;
       }
 
-      const smoothed = smoothEchoTopField(rawHeights, size);
+      const smoothed = asOwnedUint8(smoothEchoTopField(rawHeights, size));
       const res: TileWorkerResponse = {
         type: 'echo-tops-done',
         id: msg.id,
@@ -370,14 +458,21 @@ self.onmessage = async (ev: MessageEvent<TileWorkerRequest>) => {
         cacheable: true,
         heightField: smoothed,
       };
-      (self as unknown as Worker).postMessage(res, [smoothed.buffer]);
+      (self as unknown as Worker).postMessage(res, collectTransferables(smoothed.buffer));
     } catch {
-      (self as unknown as Worker).postMessage({
-        type: 'echo-tops-done',
-        id: msg.id,
-        empty: true,
-        cacheable: false,
-      } satisfies TileWorkerResponse);
+      if (controller.signal.aborted) {
+        (self as unknown as Worker).postMessage({
+          type: 'aborted',
+          id: msg.id,
+        } satisfies TileWorkerResponse);
+      } else {
+        (self as unknown as Worker).postMessage({
+          type: 'echo-tops-done',
+          id: msg.id,
+          empty: true,
+          cacheable: false,
+        } satisfies TileWorkerResponse);
+      }
     } finally {
       inflightControllers.delete(msg.id);
     }
@@ -385,106 +480,143 @@ self.onmessage = async (ev: MessageEvent<TileWorkerRequest>) => {
   }
 
   if (msg.type === 'nowcast') {
-    const padPx = Math.round(msg.resPx * PAD_RATIO);
-    const hasAnyCurr = msg.currRing.some(Boolean);
-    const echoTopPadded =
-      msg.echoTopRing && msg.echoTopResPx
-        ? buildPaddedField(
-            msg.echoTopRing,
-            msg.echoTopResPx,
-            Math.round(msg.echoTopResPx * PAD_RATIO),
-          )
-        : null;
+    let bitmap: ImageBitmap | null = null;
+    try {
+      if (!Number.isInteger(msg.resPx) || msg.resPx <= 0) {
+        postEmpty(msg.id, true);
+        return;
+      }
+      const padPx = Math.round(msg.resPx * PAD_RATIO);
+      const hasAnyCurr = msg.currRing.some(Boolean);
+      const echoTopPadded =
+        msg.echoTopRing && msg.echoTopResPx
+          ? buildPaddedField(
+              msg.echoTopRing,
+              msg.echoTopResPx,
+              Math.round(msg.echoTopResPx * PAD_RATIO),
+            )
+          : null;
 
-    let advected: Uint8Array;
-    if (hasAnyCurr) {
-      const currPadded = buildPaddedField(msg.currRing, msg.resPx, padPx);
-      if (msg.prevRing.some(Boolean)) {
-        const prevPadded = buildPaddedField(msg.prevRing, msg.resPx, padPx);
-        const flow = estimatePaddedOpticalFlow(prevPadded, currPadded, msg.prior);
-        advected = advectPaddedNowcastField(currPadded, flow, msg.scale, msg.decay, {
-          echoTopPadded,
-        });
+      let advected: Uint8Array;
+      if (hasAnyCurr) {
+        const currPadded = buildPaddedField(msg.currRing, msg.resPx, padPx);
+        if (msg.prevRing.some(Boolean)) {
+          const prevPadded = buildPaddedField(msg.prevRing, msg.resPx, padPx);
+          const flow = estimatePaddedOpticalFlow(prevPadded, currPadded, msg.prior);
+          advected = advectPaddedNowcastField(currPadded, flow, msg.scale, msg.decay, {
+            echoTopPadded,
+          });
+        } else {
+          advected = msg.currRing[4]
+            ? new Uint8Array(msg.currRing[4])
+            : new Uint8Array(msg.resPx * msg.resPx);
+        }
       } else {
-        advected = msg.currRing[4]
-          ? new Uint8Array(msg.currRing[4])
-          : new Uint8Array(msg.resPx * msg.resPx);
+        advected = new Uint8Array(msg.resPx * msg.resPx);
       }
-    } else {
-      advected = new Uint8Array(msg.resPx * msg.resPx);
-    }
 
-    if (msg.hrrrWeight && msg.hrrrWeight > 0) {
-      advected = blendNowcastWithHrrr(
-        advected,
-        msg.hrrrField ?? null,
-        msg.hrrrWeight,
-        Boolean(msg.hrrrFadeToClear),
-        msg.tileBounds,
+      if (msg.hrrrWeight && msg.hrrrWeight > 0) {
+        advected = blendNowcastWithHrrr(
+          advected,
+          msg.hrrrField ?? null,
+          msg.hrrrWeight,
+          Boolean(msg.hrrrFadeToClear),
+          msg.tileBounds,
+        );
+      }
+
+      let anyEcho = false;
+      for (let i = 0; i < advected.length; i++) {
+        if (advected[i] !== 0) {
+          anyEcho = true;
+          break;
+        }
+      }
+      if (!anyEcho) {
+        postEmpty(msg.id, true);
+        return;
+      }
+
+      advected = asOwnedUint8(advected);
+      bitmap = renderPackedFieldToBitmap(advected, msg.resPx, msg.paletteId);
+      const telemetry = new Uint8Array(SAMPLE_GRID * SAMPLE_GRID);
+      const step = msg.resPx / SAMPLE_GRID;
+      for (let gy = 0; gy < SAMPLE_GRID; gy++) {
+        for (let gx = 0; gx < SAMPLE_GRID; gx++) {
+          const px = Math.min(msg.resPx - 1, Math.floor(gx * step + step / 2));
+          const py = Math.min(msg.resPx - 1, Math.floor(gy * step + step / 2));
+          telemetry[gy * SAMPLE_GRID + gx] = advected[py * msg.resPx + px];
+        }
+      }
+
+      const res: TileWorkerResponse = {
+        type: 'done',
+        id: msg.id,
+        empty: false,
+        bitmap,
+        packedField: advected,
+        telemetry,
+      };
+      (self as unknown as Worker).postMessage(
+        res,
+        collectTransferables(bitmap, advected.buffer, telemetry.buffer),
       );
+      bitmap = null;
+    } catch (err) {
+      bitmap?.close();
+      postError(msg.id, err);
     }
-
-    let anyEcho = false;
-    for (let i = 0; i < advected.length; i++) {
-      if (advected[i] !== 0) {
-        anyEcho = true;
-        break;
-      }
-    }
-    if (!anyEcho) {
-      postEmpty(msg.id, true);
-      return;
-    }
-
-    const bitmap = renderPackedFieldToBitmap(advected, msg.resPx, msg.paletteId);
-    const telemetry = new Uint8Array(SAMPLE_GRID * SAMPLE_GRID);
-    const step = msg.resPx / SAMPLE_GRID;
-    for (let gy = 0; gy < SAMPLE_GRID; gy++) {
-      for (let gx = 0; gx < SAMPLE_GRID; gx++) {
-        const px = Math.min(msg.resPx - 1, Math.floor(gx * step + step / 2));
-        const py = Math.min(msg.resPx - 1, Math.floor(gy * step + step / 2));
-        telemetry[gy * SAMPLE_GRID + gx] = advected[py * msg.resPx + px];
-      }
-    }
-
-    const res: TileWorkerResponse = {
-      type: 'done',
-      id: msg.id,
-      empty: false,
-      bitmap,
-      packedField: advected,
-      telemetry,
-    };
-    (self as unknown as Worker).postMessage(res, [
-      bitmap,
-      advected.buffer,
-      telemetry.buffer,
-    ]);
     return;
   }
 
   // Full fetch + decode + 3D-LUT harmonize + zero-copy ImageBitmap transfer
   const controller = new AbortController();
   inflightControllers.set(msg.id, controller);
+  let bitmap: ImageBitmap | null = null;
 
   try {
     const { tasks, bbox, resPx, paletteId } = msg;
+    if (!Number.isInteger(resPx) || resPx <= 0) {
+      postEmpty(msg.id, true);
+      return;
+    }
 
     // Passthrough mode (e.g., NOAA Precip Type categorical image)
     if (tasks.length === 1 && tasks[0].passthrough) {
-      const resp = await fetch(tasks[0].url, { mode: 'cors', signal: controller.signal });
+      const resp = await fetchWithTimeout(
+        tasks[0].url,
+        { mode: 'cors', signal: controller.signal },
+        WORKER_FETCH_TIMEOUT_MS,
+      );
       if (!resp.ok) {
         postEmpty(msg.id, false);
         return;
       }
       const blob = await resp.blob();
+      if (controller.signal.aborted) {
+        (self as unknown as Worker).postMessage({
+          type: 'aborted',
+          id: msg.id,
+        } satisfies TileWorkerResponse);
+        return;
+      }
       if (blob.size < 80) {
         postEmpty(msg.id, true);
         return;
       }
-      const bitmap = await createImageBitmap(blob);
+      bitmap = await createImageBitmap(blob);
+      if (controller.signal.aborted) {
+        bitmap.close();
+        bitmap = null;
+        (self as unknown as Worker).postMessage({
+          type: 'aborted',
+          id: msg.id,
+        } satisfies TileWorkerResponse);
+        return;
+      }
       const out: TileWorkerResponse = { type: 'done', id: msg.id, empty: false, bitmap };
       (self as unknown as Worker).postMessage(out, [bitmap]);
+      bitmap = null;
       return;
     }
 
@@ -628,7 +760,7 @@ self.onmessage = async (ev: MessageEvent<TileWorkerRequest>) => {
       return;
     }
 
-    const bitmap = renderPackedFieldToBitmap(packedField, resPx, paletteId);
+    bitmap = renderPackedFieldToBitmap(packedField, resPx, paletteId);
 
     // Compact 32x32 telemetry lookup
     const telemetry = new Uint8Array(SAMPLE_GRID * SAMPLE_GRID);
@@ -649,12 +781,13 @@ self.onmessage = async (ev: MessageEvent<TileWorkerRequest>) => {
       packedField,
       telemetry,
     };
-    (self as unknown as Worker).postMessage(out, [
-      bitmap,
-      packedField.buffer,
-      telemetry.buffer,
-    ]);
+    (self as unknown as Worker).postMessage(
+      out,
+      collectTransferables(bitmap, packedField.buffer, telemetry.buffer),
+    );
+    bitmap = null;
   } catch {
+    bitmap?.close();
     if (controller.signal.aborted) {
       (self as unknown as Worker).postMessage({ type: 'aborted', id: msg.id } satisfies TileWorkerResponse);
     } else {

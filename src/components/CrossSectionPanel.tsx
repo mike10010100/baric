@@ -64,6 +64,7 @@ export function CrossSectionPanel(props: CrossSectionPanelProps) {
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [terrainProfile, setTerrainProfile] = useState<TerrainProfileResult | null>(null);
+  const [resizeTick, setResizeTick] = useState(0);
   const [hoverInfo, setHoverInfo] = useState<{
     col: number;
     row: number;
@@ -77,17 +78,24 @@ export function CrossSectionPanel(props: CrossSectionPanelProps) {
     return computeCrossSection(station, volume, moment, baseline, stormMotion);
   }, [active, station, volume, moment, baseline, stormMotion]);
 
+  const latestSliceRef = useRef(sliceData);
+  latestSliceRef.current = sliceData;
+
   // Sample real Mapterhorn Terrarium DEM terrain elevation along the A -> B baseline
   const baselineKey = baseline
     ? `${baseline.start.lat.toFixed(4)},${baseline.start.lon.toFixed(4)}->${baseline.end.lat.toFixed(4)},${baseline.end.lon.toFixed(4)}`
     : '';
+  const terrainSliceKey =
+    sliceData && baselineKey ? `${baselineKey}|${sliceData.coords.length}` : '';
+
   useEffect(() => {
-    if (!sliceData || !baselineKey) {
+    const curSlice = latestSliceRef.current;
+    if (!curSlice || !terrainSliceKey) {
       setTerrainProfile(null);
       return;
     }
     const ctrl = new AbortController();
-    fetchTerrainProfileAlongCoords(sliceData.coords, sliceData.lowestBeamKm, ctrl.signal)
+    fetchTerrainProfileAlongCoords(curSlice.coords, curSlice.lowestBeamKm, ctrl.signal)
       .then((res) => {
         if (!ctrl.signal.aborted) setTerrainProfile(res);
       })
@@ -95,11 +103,55 @@ export function CrossSectionPanel(props: CrossSectionPanelProps) {
         if (!ctrl.signal.aborted) setTerrainProfile(null);
       });
     return () => ctrl.abort();
-    // Only re-fetch DEM tiles when the A -> B baseline geometry changes (not on moment switches)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [baselineKey]);
+  }, [terrainSliceKey]);
 
-  const spec = getMomentColorSpec(moment, palette);
+  const spec = useMemo(() => getMomentColorSpec(moment, palette), [moment, palette]);
+
+  // Pre-rasterize RHI data texture only when sliceData or color spec changes (not on hover!)
+  const rasterCanvas = useMemo(() => {
+    if (!sliceData) return null;
+    const { cols, rows, values } = sliceData;
+    if (cols <= 0 || rows <= 0) return null;
+    const lut = buildLut(spec.stops, spec.minVal, spec.maxVal);
+    const span = spec.maxVal - spec.minVal || 1;
+    const offscreen = document.createElement('canvas');
+    offscreen.width = cols;
+    offscreen.height = rows;
+    const octx = offscreen.getContext('2d');
+    if (!octx) return null;
+    const img = octx.createImageData(cols, rows);
+    const px = img.data;
+    for (let y = 0; y < rows; y++) {
+      // Canvas row 0 is top (maxAltitudeKm), sliceData row 0 is ground (0 km)
+      const srcRow = rows - 1 - y;
+      const srcOff = srcRow * cols;
+      const dstOff = y * cols * 4;
+      for (let x = 0; x < cols; x++) {
+        const val = values[srcOff + x];
+        if (Number.isNaN(val)) continue;
+        const norm = Math.max(0, Math.min(1, (val - spec.minVal) / span));
+        const lutIdx = Math.round(norm * 255) * 4;
+        const o = dstOff + x * 4;
+        px[o] = lut[lutIdx];
+        px[o + 1] = lut[lutIdx + 1];
+        px[o + 2] = lut[lutIdx + 2];
+        px[o + 3] = lut[lutIdx + 3];
+      }
+    }
+    octx.putImageData(img, 0, 0);
+    return offscreen;
+  }, [sliceData, spec]);
+
+  // Redraw HiDPI canvas cleanly whenever container resizes (window resize / orientation change)
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas || !sliceData) return;
+    const ro = new ResizeObserver(() => {
+      setResizeTick((t) => t + 1);
+    });
+    ro.observe(canvas);
+    return () => ro.disconnect();
+  }, [sliceData]);
 
   // Clear synced map hover dot whenever panel closes or baseline resets
   useEffect(() => {
@@ -141,38 +193,14 @@ export function CrossSectionPanel(props: CrossSectionPanelProps) {
     ctx.fillStyle = '#050b16';
     ctx.fillRect(PAD_L, PAD_T, plotW, plotH);
 
-    // Build offscreen ImageData from computed RHI value grid
-    const { cols, rows, values, maxAltitudeKm, lowestBeamKm, beamCurves } = sliceData;
-    const lut = buildLut(spec.stops, spec.minVal, spec.maxVal);
-    const span = spec.maxVal - spec.minVal || 1;
+    // Draw memoized offscreen RHI raster texture
+    const { cols, maxAltitudeKm, lowestBeamKm, beamCurves } = sliceData;
+    const colDenom = Math.max(1, cols - 1);
+    const safeMaxAlt = maxAltitudeKm > 0 ? maxAltitudeKm : 1;
 
-    const offscreen = document.createElement('canvas');
-    offscreen.width = cols;
-    offscreen.height = rows;
-    const octx = offscreen.getContext('2d');
-    if (octx) {
-      const img = octx.createImageData(cols, rows);
-      const px = img.data;
-      for (let y = 0; y < rows; y++) {
-        // Canvas row 0 is top (maxAltitudeKm), sliceData row 0 is ground (0 km)
-        const srcRow = rows - 1 - y;
-        const srcOff = srcRow * cols;
-        const dstOff = y * cols * 4;
-        for (let x = 0; x < cols; x++) {
-          const val = values[srcOff + x];
-          if (Number.isNaN(val)) continue;
-          const norm = Math.max(0, Math.min(1, (val - spec.minVal) / span));
-          const lutIdx = Math.round(norm * 255) * 4;
-          const o = dstOff + x * 4;
-          px[o] = lut[lutIdx];
-          px[o + 1] = lut[lutIdx + 1];
-          px[o + 2] = lut[lutIdx + 2];
-          px[o + 3] = lut[lutIdx + 3];
-        }
-      }
-      octx.putImageData(img, 0, 0);
+    if (rasterCanvas) {
       ctx.imageSmoothingEnabled = true;
-      ctx.drawImage(offscreen, PAD_L, PAD_T, plotW, plotH);
+      ctx.drawImage(rasterCanvas, PAD_L, PAD_T, plotW, plotH);
     }
 
     // Subtle Earth-curvature blind zone below the lowest elevation beam (0.5°)
@@ -180,8 +208,8 @@ export function CrossSectionPanel(props: CrossSectionPanelProps) {
     ctx.beginPath();
     ctx.moveTo(PAD_L, PAD_T + plotH);
     for (let x = 0; x < cols; x++) {
-      const pxX = PAD_L + (x / (cols - 1)) * plotW;
-      const hFrac = Math.max(0, Math.min(1, lowestBeamKm[x] / maxAltitudeKm));
+      const pxX = PAD_L + (x / colDenom) * plotW;
+      const hFrac = Math.max(0, Math.min(1, lowestBeamKm[x] / safeMaxAlt));
       const pxY = PAD_T + plotH * (1 - hFrac);
       ctx.lineTo(pxX, pxY);
     }
@@ -202,8 +230,8 @@ export function CrossSectionPanel(props: CrossSectionPanelProps) {
       ctx.beginPath();
       ctx.moveTo(PAD_L, PAD_T + plotH);
       for (let x = 0; x < cols; x++) {
-        const pxX = PAD_L + (x / (cols - 1)) * plotW;
-        const tFrac = Math.max(0, Math.min(1, elev[x] / maxAltitudeKm));
+        const pxX = PAD_L + (x / colDenom) * plotW;
+        const tFrac = Math.max(0, Math.min(1, elev[x] / safeMaxAlt));
         const pxY = PAD_T + plotH * (1 - tFrac);
         ctx.lineTo(pxX, pxY);
       }
@@ -220,8 +248,8 @@ export function CrossSectionPanel(props: CrossSectionPanelProps) {
       // Crisp warm ridge crest highlight so Appalachian/Rocky peaks stand out against dark sky
       ctx.beginPath();
       for (let x = 0; x < cols; x++) {
-        const pxX = PAD_L + (x / (cols - 1)) * plotW;
-        const tFrac = Math.max(0, Math.min(1, elev[x] / maxAltitudeKm));
+        const pxX = PAD_L + (x / colDenom) * plotW;
+        const tFrac = Math.max(0, Math.min(1, elev[x] / safeMaxAlt));
         const pxY = PAD_T + plotH * (1 - tFrac);
         if (x === 0) ctx.moveTo(pxX, pxY);
         else ctx.lineTo(pxX, pxY);
@@ -244,8 +272,8 @@ export function CrossSectionPanel(props: CrossSectionPanelProps) {
       const curve = beamCurves[k];
       ctx.beginPath();
       for (let x = 0; x < cols; x += 2) {
-        const pxX = PAD_L + (x / (cols - 1)) * plotW;
-        const hFrac = curve.heightsKm[x] / maxAltitudeKm;
+        const pxX = PAD_L + (x / colDenom) * plotW;
+        const hFrac = curve.heightsKm[x] / safeMaxAlt;
         const pxY = PAD_T + plotH * (1 - hFrac);
         if (x === 0) ctx.moveTo(pxX, pxY);
         else ctx.lineTo(pxX, pxY);
@@ -253,8 +281,8 @@ export function CrossSectionPanel(props: CrossSectionPanelProps) {
       ctx.stroke();
 
       const endH = curve.heightsKm[cols - 1];
-      if (endH >= 0.4 && endH <= maxAltitudeKm - 0.5) {
-        const yPx = PAD_T + plotH * (1 - endH / maxAltitudeKm);
+      if (endH >= 0.4 && endH <= safeMaxAlt - 0.5) {
+        const yPx = PAD_T + plotH * (1 - endH / safeMaxAlt);
         labelTargets.push({ y: yPx, text: `${curve.elevationDeg.toFixed(1)}°` });
       }
     }
@@ -282,9 +310,9 @@ export function CrossSectionPanel(props: CrossSectionPanelProps) {
     ctx.textAlign = 'right';
     ctx.textBaseline = 'middle';
     for (const aKm of altStepsKm) {
-      if (aKm > maxAltitudeKm + 0.35) continue;
-      const clamped = Math.min(maxAltitudeKm, aKm);
-      const yPx = PAD_T + plotH * (1 - clamped / maxAltitudeKm);
+      if (aKm > safeMaxAlt + 0.35) continue;
+      const clamped = Math.min(safeMaxAlt, aKm);
+      const yPx = PAD_T + plotH * (1 - clamped / safeMaxAlt);
       ctx.strokeStyle = 'rgba(148, 163, 184, 0.18)';
       ctx.lineWidth = 1;
       ctx.beginPath();
@@ -327,8 +355,8 @@ export function CrossSectionPanel(props: CrossSectionPanelProps) {
 
     // Interactive hover crosshairs
     if (hoverInfo) {
-      const hx = PAD_L + (hoverInfo.col / (cols - 1)) * plotW;
-      const hy = PAD_T + plotH * (1 - hoverInfo.altKm / maxAltitudeKm);
+      const hx = PAD_L + (hoverInfo.col / colDenom) * plotW;
+      const hy = PAD_T + plotH * (1 - hoverInfo.altKm / safeMaxAlt);
       ctx.save();
       ctx.strokeStyle = 'rgba(56, 189, 248, 0.85)';
       ctx.lineWidth = 1;
@@ -348,7 +376,7 @@ export function CrossSectionPanel(props: CrossSectionPanelProps) {
     }
 
     ctx.restore();
-  }, [sliceData, terrainProfile, spec, units, hoverInfo]);
+  }, [sliceData, rasterCanvas, terrainProfile, units, hoverInfo, resizeTick]);
 
   if (!active || !station) return null;
 
@@ -383,7 +411,7 @@ export function CrossSectionPanel(props: CrossSectionPanelProps) {
           aria-label="Cancel vertical cross-section"
           title="Close 3D Slice (Esc)"
         >
-          <X size={14} />
+          <X size={14} aria-hidden="true" />
         </button>
       </div>
     );
@@ -441,11 +469,12 @@ export function CrossSectionPanel(props: CrossSectionPanelProps) {
       return;
     }
 
-    const col = Math.max(0, Math.min(sliceData.cols - 1, Math.round(nx * (sliceData.cols - 1))));
+    const colDenom = Math.max(1, sliceData.cols - 1);
+    const col = Math.max(0, Math.min(sliceData.cols - 1, Math.round(nx * colDenom)));
     const row = Math.max(0, Math.min(sliceData.rows - 1, Math.round(ny * (sliceData.rows - 1))));
     const rawVal = sliceData.values[row * sliceData.cols + col];
-    const altKm = ((row + 0.5) / sliceData.rows) * sliceData.maxAltitudeKm;
-    const distKm = (col / (sliceData.cols - 1)) * sliceData.lengthKm;
+    const altKm = ((row + 0.5) / Math.max(1, sliceData.rows)) * sliceData.maxAltitudeKm;
+    const distKm = (col / colDenom) * sliceData.lengthKm;
 
     setHoverInfo({
       col,
@@ -513,7 +542,7 @@ export function CrossSectionPanel(props: CrossSectionPanelProps) {
             aria-label="Close vertical cross-section panel"
             title="Close 3D Slice (Esc)"
           >
-            <X size={14} />
+            <X size={14} aria-hidden="true" />
           </button>
         </div>
       </div>

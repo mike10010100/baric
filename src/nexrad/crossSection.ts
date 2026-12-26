@@ -59,6 +59,7 @@ function sampleRawGateAtPolar(
   rangeM: number,
   azimuthDeg: number,
 ): number {
+  if (slice.gateSizeM <= 0 || slice.gateCount <= 0) return Number.NaN;
   const gateIdx = Math.floor((rangeM - slice.firstGateM) / slice.gateSizeM);
   if (gateIdx < 0 || gateIdx >= slice.gateCount) return Number.NaN;
 
@@ -137,7 +138,8 @@ function destinationPoint(
   const sinD = Math.sin(d);
   const cosD = Math.cos(d);
 
-  const phi2 = Math.asin(sinPhi1 * cosD + cosPhi1 * sinD * Math.cos(brng));
+  const sinPhi2 = Math.max(-1, Math.min(1, sinPhi1 * cosD + cosPhi1 * sinD * Math.cos(brng)));
+  const phi2 = Math.asin(sinPhi2);
   const lam2 =
     lam1 +
     Math.atan2(
@@ -164,6 +166,20 @@ export function computeCrossSection(
   rows = 108,
   maxAltitudeKm = 18,
 ): CrossSectionResult | null {
+  const safeCols = Number.isFinite(cols) ? Math.max(1, Math.floor(cols)) : 220;
+  const safeRows = Number.isFinite(rows) ? Math.max(1, Math.floor(rows)) : 108;
+  const safeMaxAltKm = Number.isFinite(maxAltitudeKm) && maxAltitudeKm > 0 ? maxAltitudeKm : 18;
+  if (
+    !Number.isFinite(station.lat) ||
+    !Number.isFinite(station.lon) ||
+    !Number.isFinite(baseline.start.lat) ||
+    !Number.isFinite(baseline.start.lon) ||
+    !Number.isFinite(baseline.end.lat) ||
+    !Number.isFinite(baseline.end.lon)
+  ) {
+    return null;
+  }
+
   const sweeps = collectSweepsForCrossSection(volume, moment);
   if (sweeps.length === 0) return null;
 
@@ -178,13 +194,13 @@ export function computeCrossSection(
   );
   const lengthKm = Math.max(0.5, lengthM / 1000);
 
-  const values = new Float32Array(cols * rows);
+  const values = new Float32Array(safeCols * safeRows);
   values.fill(Number.NaN);
-  const lowestBeamKm = new Float32Array(cols);
-  const coords: MeasurePoint[] = new Array(cols);
+  const lowestBeamKm = new Float32Array(safeCols);
+  const coords: MeasurePoint[] = new Array(safeCols);
   const beamCurves = sweeps.map((s) => ({
     elevationDeg: s.elevationDeg,
-    heightsKm: new Float32Array(cols),
+    heightsKm: new Float32Array(safeCols),
   }));
 
   const sCount = sweeps.length;
@@ -197,8 +213,8 @@ export function computeCrossSection(
   let peakAltKm: number | null = null;
   let peakDistKm: number | null = null;
 
-  for (let x = 0; x < cols; x++) {
-    const frac = cols > 1 ? x / (cols - 1) : 0;
+  for (let x = 0; x < safeCols; x++) {
+    const frac = safeCols > 1 ? x / (safeCols - 1) : 0;
     const pt = destinationPoint(
       baseline.start.lat,
       baseline.start.lon,
@@ -260,13 +276,13 @@ export function computeCrossSection(
       }
     }
 
-    // Vertically interpolate onto the regular altitude grid [0..maxAltitudeKm]
-    for (let y = 0; y < rows; y++) {
-      const altKm = ((y + 0.5) / rows) * maxAltitudeKm;
+    // Vertically interpolate onto the regular altitude grid [0..safeMaxAltKm]
+    for (let y = 0; y < safeRows; y++) {
+      const altKm = ((y + 0.5) / safeRows) * safeMaxAltKm;
 
       if (altKm < colHeights[0]) {
         if (colHeights[0] - altKm <= halfBeamKm && !Number.isNaN(colVals[0])) {
-          values[y * cols + x] = colVals[0];
+          values[y * safeCols + x] = colVals[0];
         }
         continue;
       }
@@ -277,7 +293,7 @@ export function computeCrossSection(
           altKm - colHeights[lastIdx] <= halfBeamKm &&
           !Number.isNaN(colVals[lastIdx])
         ) {
-          values[y * cols + x] = colVals[lastIdx];
+          values[y * safeCols + x] = colVals[lastIdx];
         }
         continue;
       }
@@ -297,27 +313,27 @@ export function computeCrossSection(
       if (!v0Valid && !v1Valid) continue;
 
       const gapKm = Math.max(0.001, h1 - h0);
-      const w = (altKm - h0) / gapKm;
+      const w = Math.max(0, Math.min(1, (altKm - h0) / gapKm));
 
       if (v0Valid && v1Valid) {
-        values[y * cols + x] = v0 + (v1 - v0) * w;
+        values[y * safeCols + x] = v0 + (v1 - v0) * w;
       } else if (v0Valid) {
         // Preserve sharp storm tops / overhang vaults instead of smearing across empty sky
         if (altKm - h0 <= Math.min(gapKm * 0.48, halfBeamKm * 1.45)) {
-          values[y * cols + x] = v0;
+          values[y * safeCols + x] = v0;
         }
       } else if (v1Valid) {
         if (h1 - altKm <= Math.min(gapKm * 0.48, halfBeamKm * 1.45)) {
-          values[y * cols + x] = v1;
+          values[y * safeCols + x] = v1;
         }
       }
     }
   }
 
   return {
-    cols,
-    rows,
-    maxAltitudeKm,
+    cols: safeCols,
+    rows: safeRows,
+    maxAltitudeKm: safeMaxAltKm,
     lengthKm,
     bearingDeg,
     moment,
@@ -344,11 +360,20 @@ export function findStrongestStormBaseline(
   station: RadarStation,
   volume: Level2Volume,
 ): CrossSectionBaseline | null {
+  if (!Number.isFinite(station.lat) || !Number.isFinite(station.lon)) return null;
   const refSweeps = collectSweepsForCrossSection(volume, 'REF');
   const baseSweep = refSweeps[0];
   if (!baseSweep) return null;
 
   const { tilt, slice } = baseSweep;
+  if (
+    slice.gateSizeM <= 0 ||
+    slice.gateCount <= 0 ||
+    tilt.radialCount <= 0 ||
+    tilt.azimuths.length === 0
+  ) {
+    return null;
+  }
   const minGate = Math.max(0, Math.floor((15_000 - slice.firstGateM) / slice.gateSizeM));
   const maxGate = Math.min(
     slice.gateCount - 1,
@@ -359,9 +384,10 @@ export function findStrongestStormBaseline(
   let bestDbz = 18;
   let bestRadial = -1;
   let bestGate = -1;
+  const radialLimit = Math.min(tilt.radialCount, tilt.azimuths.length);
 
   // Stride by 2 radials & 3 gates for instant (<1 ms) core detection
-  for (let r = 0; r < tilt.radialCount; r += 2) {
+  for (let r = 0; r < radialLimit; r += 2) {
     const rowOff = r * slice.gateCount;
     for (let g = minGate; g <= maxGate; g += 3) {
       const val = readSliceGate(slice, rowOff + g);

@@ -26,14 +26,19 @@ interface RawRadialMoment {
   raw: Uint8Array | Uint16Array;
 }
 
+const MAX_RADIALS_PER_ELEV = 2400;
+const MAX_GATES_PER_RADIAL = 8192;
+
 /**
  * Decodes a single compact raw NEXRAD Level II gate to physical units (dBZ, m/s, CC, dB, etc.),
  * returning NaN for below-threshold (0) or range-folded (1) sentinel codes.
  */
 export function readSliceGate(slice: Level2MomentSlice, index: number): number {
+  if (index < 0 || index >= slice.raw.length) return Number.NaN;
   const code = slice.raw[index];
   if (code <= 1) return Number.NaN;
-  return (code - slice.offset) / (slice.scale || 1);
+  const scale = Number.isFinite(slice.scale) && slice.scale !== 0 ? slice.scale : 1;
+  return (code - slice.offset) / scale;
 }
 
 interface RawRadial {
@@ -45,6 +50,7 @@ interface RawRadial {
 }
 
 function readAscii(view: DataView, offset: number, length: number): string {
+  if (offset < 0 || length <= 0 || offset + length > view.byteLength) return '';
   let out = '';
   for (let i = 0; i < length; i++) {
     out += String.fromCharCode(view.getUint8(offset + i));
@@ -92,7 +98,7 @@ export function parseNexradLevel2(
     const msOfDay = view.getUint32(16, false);
     const site = readAscii(view, 20, 4).trim();
     if (site.length === 4) stationId = site;
-    if (mjd > 10000 && mjd < 100000) {
+    if (mjd > 10000 && mjd < 100000 && msOfDay <= 86400 * 1000) {
       timestampMs = (mjd - 1) * 86400 * 1000 + msOfDay;
     }
     cursor = 24;
@@ -105,8 +111,7 @@ export function parseNexradLevel2(
     const controlWord = view.getInt32(cursor, false);
     cursor += 4;
     const blockSize = Math.abs(controlWord);
-    if (blockSize === 0) break;
-    if (cursor + blockSize > bytes.length) break;
+    if (blockSize <= 0 || cursor + blockSize > bytes.length) break;
 
     const rawBlock = bytes.subarray(cursor, cursor + blockSize);
     cursor += blockSize;
@@ -392,20 +397,21 @@ export function selectSweepForMoment(
   targetElevDeg: number,
   moment: SingleSiteProduct,
 ): Level2Tilt | null {
+  const safeTarget = Number.isFinite(targetElevDeg) ? targetElevDeg : 0.5;
   const rawMoment = resolveRawMoment(moment);
   const candidates = volume.tilts.filter((t) => Boolean(t.moments[rawMoment]));
   if (candidates.length === 0) return volume.tilts[0] ?? null;
 
   // Find candidates near target elevation angle
-  const near = candidates.filter((t) => Math.abs(t.elevationDeg - targetElevDeg) < 0.28);
+  const near = candidates.filter((t) => Math.abs(t.elevationDeg - safeTarget) < 0.28);
   const pool = near.length > 0 ? near : candidates;
 
   if (rawMoment === 'VEL' || rawMoment === 'SW') {
     // Prefer higher Nyquist velocity (Doppler cut), then closest elevation
     return [...pool].sort((a, b) => {
       const eDiff =
-        Math.abs(a.elevationDeg - targetElevDeg) -
-        Math.abs(b.elevationDeg - targetElevDeg);
+        Math.abs(a.elevationDeg - safeTarget) -
+        Math.abs(b.elevationDeg - safeTarget);
       if (Math.abs(eDiff) > 0.25) return eDiff;
       return (b.nyquistMs ?? 0) - (a.nyquistMs ?? 0);
     })[0];
@@ -414,8 +420,8 @@ export function selectSweepForMoment(
   // For REF / RHO / ZDR / PHI: prefer closest elevation, then larger gate count (long-range cut)
   return [...pool].sort((a, b) => {
     const eDiff =
-      Math.abs(a.elevationDeg - targetElevDeg) -
-      Math.abs(b.elevationDeg - targetElevDeg);
+      Math.abs(a.elevationDeg - safeTarget) -
+      Math.abs(b.elevationDeg - safeTarget);
     if (Math.abs(eDiff) > 0.25) return eDiff;
     const ga = a.moments[rawMoment]?.gateCount ?? 0;
     const gb = b.moments[rawMoment]?.gateCount ?? 0;
@@ -482,7 +488,7 @@ function parseLdmBlock(
           if (vcpVal > 0 && vcpVal < 1000) foundVcp = vcpVal;
         } else if (blockType === 'R' && blockName === 'RAD' && blockOff + 18 <= pos + totalBytes) {
           const nyqRaw = view.getInt16(blockOff + 16, false);
-          if (nyqRaw > 0) nyquistMs = nyqRaw * 0.01;
+          if (nyqRaw > 0 && nyqRaw < 32000) nyquistMs = nyqRaw * 0.01;
         } else if (blockType === 'D' && SUPPORTED_MOMENTS.has(blockName as SingleSiteProduct)) {
           const momentKey = blockName as SingleSiteProduct;
           const gateCount = view.getUint16(blockOff + 8, false);
@@ -492,7 +498,17 @@ function parseLdmBlock(
           const scale = view.getFloat32(blockOff + 20, false);
           const offset = view.getFloat32(blockOff + 24, false);
 
-          if (gateCount === 0 || (dataWordSize !== 8 && dataWordSize !== 16)) continue;
+          if (
+            gateCount === 0 ||
+            gateCount > MAX_GATES_PER_RADIAL ||
+            gateSizeM === 0 ||
+            (dataWordSize !== 8 && dataWordSize !== 16) ||
+            !Number.isFinite(scale) ||
+            scale === 0 ||
+            !Number.isFinite(offset)
+          ) {
+            continue;
+          }
           const bytesPerGate = dataWordSize === 16 ? 2 : 1;
           const dataStart = blockOff + 28;
           if (dataStart + gateCount * bytesPerGate > pos + totalBytes) continue;
@@ -521,19 +537,28 @@ function parseLdmBlock(
         }
       }
 
-      if (moments.length > 0 && Number.isFinite(azimuthDeg) && elevationNumber > 0) {
+      if (
+        moments.length > 0 &&
+        Number.isFinite(azimuthDeg) &&
+        Number.isFinite(elevationDeg) &&
+        elevationDeg >= -5 &&
+        elevationDeg <= 90 &&
+        elevationNumber > 0
+      ) {
         let list = radialsByElev.get(elevationNumber);
         if (!list) {
           list = [];
           radialsByElev.set(elevationNumber, list);
         }
-        list.push({
-          azimuthDeg: ((azimuthDeg % 360) + 360) % 360,
-          elevationNumber,
-          elevationDeg,
-          nyquistMs,
-          moments,
-        });
+        if (list.length < MAX_RADIALS_PER_ELEV) {
+          list.push({
+            azimuthDeg: ((azimuthDeg % 360) + 360) % 360,
+            elevationNumber,
+            elevationDeg,
+            nyquistMs,
+            moments,
+          });
+        }
       }
 
       pos += totalBytes;

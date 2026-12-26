@@ -12,6 +12,7 @@ export interface TerrainProfileResult {
 const DEM_ZOOM = 9; // ~150 m ground resolution; a 90 km RHI line hits only 1–2 tiles!
 const TILE_SIZE = 512;
 const MAX_CACHED_DEM_TILES = 24;
+const DEM_FETCH_TIMEOUT_MS = 12_000;
 
 interface DecodedDemTile {
   width: number;
@@ -21,6 +22,34 @@ interface DecodedDemTile {
 
 const demTileCache = new Map<string, DecodedDemTile>();
 const inflightTiles = new Map<string, Promise<DecodedDemTile | null>>();
+let demOffscreenCanvas: OffscreenCanvas | null = null;
+let demOffscreenCtx: OffscreenCanvasRenderingContext2D | null = null;
+
+function decodeBitmapToImageData(bmp: ImageBitmap): ImageData | null {
+  if (bmp.width <= 0 || bmp.height <= 0) return null;
+  if (typeof OffscreenCanvas !== 'undefined') {
+    if (!demOffscreenCanvas || demOffscreenCanvas.width !== bmp.width || demOffscreenCanvas.height !== bmp.height) {
+      demOffscreenCanvas = new OffscreenCanvas(bmp.width, bmp.height);
+      demOffscreenCtx = demOffscreenCanvas.getContext('2d', { willReadFrequently: true });
+    }
+    if (!demOffscreenCtx) return null;
+    demOffscreenCtx.clearRect(0, 0, bmp.width, bmp.height);
+    demOffscreenCtx.drawImage(bmp, 0, 0);
+    return demOffscreenCtx.getImageData(0, 0, bmp.width, bmp.height);
+  }
+  const canvas = document.createElement('canvas');
+  canvas.width = bmp.width;
+  canvas.height = bmp.height;
+  try {
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return null;
+    ctx.drawImage(bmp, 0, 0);
+    return ctx.getImageData(0, 0, bmp.width, bmp.height);
+  } finally {
+    canvas.width = 0;
+    canvas.height = 0;
+  }
+}
 
 function lngLatToTilePixel(
   lon: number,
@@ -58,25 +87,22 @@ async function fetchDemTile(
   let promise = inflightTiles.get(key);
   if (!promise) {
     promise = (async () => {
+      const controller = new AbortController();
+      const timer = setTimeout(
+        () => controller.abort(new DOMException('DEM tile timeout', 'TimeoutError')),
+        DEM_FETCH_TIMEOUT_MS,
+      );
+      let bmp: ImageBitmap | null = null;
       try {
         const res = await fetch(
           `https://tiles.mapterhorn.com/${z}/${x}/${y}.webp`,
-          { mode: 'cors' },
+          { mode: 'cors', signal: controller.signal },
         );
         if (!res.ok) return null;
         const blob = await res.blob();
-        const bmp = await createImageBitmap(blob);
-        const canvas = document.createElement('canvas');
-        canvas.width = bmp.width;
-        canvas.height = bmp.height;
-        const ctx = canvas.getContext('2d', { willReadFrequently: true });
-        if (!ctx) {
-          bmp.close();
-          return null;
-        }
-        ctx.drawImage(bmp, 0, 0);
-        const img = ctx.getImageData(0, 0, bmp.width, bmp.height);
-        bmp.close();
+        bmp = await createImageBitmap(blob);
+        const img = decodeBitmapToImageData(bmp);
+        if (!img || img.width <= 0 || img.height <= 0) return null;
 
         const tile: DecodedDemTile = {
           width: img.width,
@@ -93,6 +119,8 @@ async function fetchDemTile(
       } catch {
         return null;
       } finally {
+        clearTimeout(timer);
+        bmp?.close();
         inflightTiles.delete(key);
       }
     })();
@@ -116,14 +144,20 @@ export async function fetchTerrainProfileAlongCoords(
 ): Promise<TerrainProfileResult | null> {
   if (coords.length === 0) return null;
 
-  const sampleRefs = coords.map((pt) => lngLatToTilePixel(pt.lon, pt.lat, DEM_ZOOM));
+  const sampleRefs = coords.map((pt) =>
+    Number.isFinite(pt.lon) && Number.isFinite(pt.lat)
+      ? lngLatToTilePixel(pt.lon, pt.lat, DEM_ZOOM)
+      : null,
+  );
   const uniqueTileKeys = new Map<string, { x: number; y: number }>();
   for (const ref of sampleRefs) {
+    if (!ref) continue;
     const k = `${DEM_ZOOM}/${ref.tx}/${ref.ty}`;
     if (!uniqueTileKeys.has(k)) {
       uniqueTileKeys.set(k, { x: ref.tx, y: ref.ty });
     }
   }
+  if (uniqueTileKeys.size === 0) return null;
 
   // Fetch all touched Mapterhorn DEM tiles in parallel (typically 1–2 tiles!)
   const tileEntries = await Promise.all(
@@ -146,11 +180,12 @@ export async function fetchTerrainProfileAlongCoords(
 
   for (let i = 0; i < coords.length; i++) {
     const ref = sampleRefs[i];
+    if (!ref) continue;
     const tile = tiles.get(`${DEM_ZOOM}/${ref.tx}/${ref.ty}`);
-    if (!tile) continue;
+    if (!tile || tile.width <= 0 || tile.height <= 0) continue;
 
-    const px = Math.min(tile.width - 1, Math.round((ref.px / TILE_SIZE) * tile.width));
-    const py = Math.min(tile.height - 1, Math.round((ref.py / TILE_SIZE) * tile.height));
+    const px = Math.max(0, Math.min(tile.width - 1, Math.round((ref.px / TILE_SIZE) * tile.width)));
+    const py = Math.max(0, Math.min(tile.height - 1, Math.round((ref.py / TILE_SIZE) * tile.height)));
     const off = (py * tile.width + px) * 4;
     const r = tile.data[off];
     const g = tile.data[off + 1];
@@ -162,7 +197,12 @@ export async function fetchTerrainProfileAlongCoords(
     elevationsKm[i] = elevKm;
 
     if (elevKm > maxTerrainKm) maxTerrainKm = elevKm;
-    if (lowestBeamKm && elevKm >= lowestBeamKm[i] - 0.05) {
+    if (
+      lowestBeamKm &&
+      i < lowestBeamKm.length &&
+      Number.isFinite(lowestBeamKm[i]) &&
+      elevKm >= lowestBeamKm[i] - 0.05
+    ) {
       blockedCols++;
     }
   }

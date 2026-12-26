@@ -7,10 +7,54 @@
  *   and supports optional Chromium/Android PWA Periodic Background Sync.
  */
 
-const CACHE_NAME = 'baric-shell-v4';
+const CACHE_NAME = 'baric-shell-v5';
 const WATCHDOG_CACHE = 'baric-watchdog-v1';
 const WATCHDOG_CONFIG_URL = '/__baric_watchdog_config.json';
 const WATCHDOG_SEEN_URL = '/__baric_watchdog_seen.json';
+
+function isCacheableStaticResponse(res) {
+  return Boolean(res && res.status === 200 && res.type === 'basic');
+}
+
+function isNeverCachePath(pathname) {
+  return (
+    pathname.endsWith('/sw.js') ||
+    pathname.includes('/__baric_watchdog_') ||
+    pathname.startsWith('/api/') ||
+    pathname.startsWith('/v1/')
+  );
+}
+
+function isAllowedSwrStaticAsset(pathname) {
+  return (
+    pathname.endsWith('/manifest.webmanifest') ||
+    pathname.endsWith('/robots.txt') ||
+    pathname.includes('/screenshots/') ||
+    /\.(?:png|svg|webp|jpe?g|ico|woff2|css|js|json)$/.test(pathname)
+  );
+}
+
+function sanitizeSameOriginUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return './';
+  try {
+    const resolved = new URL(rawUrl, self.location.href);
+    if (resolved.origin !== self.location.origin) return './';
+    return resolved.href;
+  } catch {
+    return './';
+  }
+}
+
+function isValidCoord(lat, lon) {
+  return (
+    typeof lat === 'number' &&
+    typeof lon === 'number' &&
+    Number.isFinite(lat) &&
+    Number.isFinite(lon) &&
+    Math.abs(lat) <= 85 &&
+    Math.abs(lon) <= 180
+  );
+}
 
 const CORE_SHELL_ASSETS = [
   './',
@@ -51,9 +95,16 @@ self.addEventListener('fetch', (event) => {
   const { request } = event;
   if (request.method !== 'GET') return;
 
-  const url = new URL(request.url);
+  let url;
+  try {
+    url = new URL(request.url);
+  } catch {
+    return;
+  }
   // Never intercept cross-origin public meteorological / map tile / API traffic
   if (url.origin !== self.location.origin) return;
+  // Never cache Service Worker script, internal watchdog state, or API routes
+  if (isNeverCachePath(url.pathname)) return;
 
   // HTML navigations: network-first with HTTP ETag revalidation (`cache: 'no-cache'`) so
   // installed PWAs pick up fresh deploys immediately instead of waiting out CDN max-age,
@@ -62,16 +113,20 @@ self.addEventListener('fetch', (event) => {
     event.respondWith(
       fetch(request, { cache: 'no-cache' })
         .then((res) => {
-          if (res.ok) {
+          const ct = (res.headers.get('content-type') || '').toLowerCase();
+          if (isCacheableStaticResponse(res) && ct.includes('text/html')) {
             const copy = res.clone();
-            caches.open(CACHE_NAME).then((c) => c.put('./index.html', copy)).catch(() => {});
+            event.waitUntil(
+              caches.open(CACHE_NAME).then((c) => c.put('./index.html', copy)).catch(() => {}),
+            );
           }
           return res;
         })
         .catch(() =>
           caches
             .match('./index.html')
-            .then((cached) => cached || caches.match('./') || Response.error()),
+            .then((cached) => cached || caches.match('./'))
+            .then((cached) => cached || Response.error()),
         ),
     );
     return;
@@ -88,31 +143,43 @@ self.addEventListener('fetch', (event) => {
     event.respondWith(
       caches.match(request).then((cached) => {
         if (cached) return cached;
-        return fetch(request).then((res) => {
-          if (res.ok) {
-            const copy = res.clone();
-            caches.open(CACHE_NAME).then((c) => c.put(request, copy)).catch(() => {});
-          }
-          return res;
-        });
+        return fetch(request)
+          .then((res) => {
+            if (isCacheableStaticResponse(res)) {
+              const copy = res.clone();
+              event.waitUntil(
+                caches.open(CACHE_NAME).then((c) => c.put(request, copy)).catch(() => {}),
+              );
+            }
+            return res;
+          })
+          .catch(() => Response.error());
       }),
     );
     return;
   }
 
-  // Manifest and other same-origin metadata: stale-while-revalidate
+  // Only apply stale-while-revalidate to explicit static app metadata/assets
+  if (!isAllowedSwrStaticAsset(url.pathname)) return;
+
   event.respondWith(
     caches.match(request).then((cached) => {
       const networkFetch = fetch(request)
         .then((res) => {
-          if (res.ok) {
+          if (isCacheableStaticResponse(res)) {
             const copy = res.clone();
-            caches.open(CACHE_NAME).then((c) => c.put(request, copy)).catch(() => {});
+            event.waitUntil(
+              caches.open(CACHE_NAME).then((c) => c.put(request, copy)).catch(() => {}),
+            );
           }
           return res;
         })
-        .catch(() => cached);
-      return cached || networkFetch;
+        .catch(() => cached || Response.error());
+      if (cached) {
+        event.waitUntil(networkFetch);
+        return cached;
+      }
+      return networkFetch;
     }),
   );
 });
@@ -132,18 +199,32 @@ self.addEventListener('push', (event) => {
     try {
       const parsed = event.data.json();
       if (parsed && typeof parsed === 'object') {
+        const hasCoords = isValidCoord(parsed.lat, parsed.lon);
         payload = {
-          title: typeof parsed.title === 'string' && parsed.title ? parsed.title : payload.title,
-          body: typeof parsed.body === 'string' ? parsed.body : payload.body,
-          tag: typeof parsed.tag === 'string' && parsed.tag ? parsed.tag : payload.tag,
-          lat: typeof parsed.lat === 'number' ? parsed.lat : null,
-          lon: typeof parsed.lon === 'number' ? parsed.lon : null,
-          url: typeof parsed.url === 'string' && parsed.url ? parsed.url : './',
+          title:
+            typeof parsed.title === 'string' && parsed.title.trim()
+              ? parsed.title.trim().slice(0, 120)
+              : payload.title,
+          body:
+            typeof parsed.body === 'string'
+              ? parsed.body.trim().slice(0, 240)
+              : payload.body,
+          tag:
+            typeof parsed.tag === 'string' && parsed.tag.trim()
+              ? parsed.tag.trim().slice(0, 64)
+              : payload.tag,
+          lat: hasCoords ? parsed.lat : null,
+          lon: hasCoords ? parsed.lon : null,
+          url: sanitizeSameOriginUrl(parsed.url),
         };
       }
     } catch {
-      const text = event.data.text();
-      if (text) payload.body = text.slice(0, 240);
+      try {
+        const text = event.data.text();
+        if (text) payload.body = text.trim().slice(0, 240);
+      } catch {
+        // Keep default fallback payload if body cannot be decoded
+      }
     }
   }
 
@@ -167,17 +248,21 @@ self.addEventListener('push', (event) => {
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
   const data = event.notification.data || {};
-  const targetUrl =
-    typeof data.url === 'string' && data.url.length > 0 ? data.url : './';
+  const targetUrl = sanitizeSameOriginUrl(data.url);
+  const hasCoords = isValidCoord(data.lat, data.lon);
 
   event.waitUntil(
-    self.clients
-      .matchAll({ type: 'window', includeUncontrolled: true })
-      .then((clientList) => {
-        for (const client of clientList) {
-          if ('focus' in client) {
-            client.focus();
-            if (typeof data.lat === 'number' && typeof data.lon === 'number') {
+    (async () => {
+      const clientList = await self.clients.matchAll({
+        type: 'window',
+        includeUncontrolled: true,
+      });
+      for (const client of clientList) {
+        if (!client.url || !client.url.startsWith(self.location.origin)) continue;
+        if ('focus' in client) {
+          try {
+            await client.focus();
+            if (hasCoords) {
               client.postMessage({
                 type: 'BARIC_FOCUS_ALERT',
                 lat: data.lat,
@@ -185,13 +270,15 @@ self.addEventListener('notificationclick', (event) => {
               });
             }
             return;
+          } catch {
+            // Fall through to try another window or openWindow
           }
         }
-        if (self.clients.openWindow) {
-          return self.clients.openWindow(targetUrl);
-        }
-        return undefined;
-      }),
+      }
+      if (self.clients.openWindow) {
+        await self.clients.openWindow(targetUrl).catch(() => undefined);
+      }
+    })(),
   );
 });
 
@@ -235,7 +322,10 @@ async function runBackgroundWatchdogCheck() {
     const seenRes = await cache.match(WATCHDOG_SEEN_URL);
     if (seenRes) {
       try {
-        seen = await seenRes.json();
+        const parsedSeen = await seenRes.json();
+        if (parsedSeen && typeof parsedSeen === 'object' && !Array.isArray(parsedSeen)) {
+          seen = parsedSeen;
+        }
       } catch {
         seen = {};
       }
@@ -243,7 +333,7 @@ async function runBackgroundWatchdogCheck() {
 
     const now = Date.now();
     for (const k of Object.keys(seen)) {
-      if (seen[k] < now) delete seen[k];
+      if (typeof seen[k] !== 'number' || seen[k] < now) delete seen[k];
     }
 
     const tier = cfg.rules.warningTier || 'warnings';
@@ -252,51 +342,64 @@ async function runBackgroundWatchdogCheck() {
 
     let seenChanged = false;
     for (const p of places) {
+      if (!p || !isValidCoord(p.lat, p.lon)) continue;
       // NWS point alerts cover US & territories (roughly lat 17..72, lon -180..-64)
       if (p.lat < 17 || p.lat > 72 || p.lon < -180 || p.lon > -64) continue;
-      const res = await fetch(
-        `https://api.weather.gov/alerts/active?point=${p.lat.toFixed(3)},${p.lon.toFixed(3)}`,
-        { headers: { Accept: 'application/geo+json' } },
-      );
-      if (!res.ok) continue;
-      const data = await res.json();
-      for (const f of data.features || []) {
-        const props = f.properties || {};
-        const id = props.id || f.id;
-        if (!id || seen[id]) continue;
-        const severity = String(props.severity || '');
-        const ev = String(props.event || 'Weather Alert');
-        const evLower = ev.toLowerCase();
-        const isExtreme =
-          severity === 'Extreme' ||
-          evLower.includes('tornado warning') ||
-          evLower.includes('flash flood emergency') ||
-          evLower.includes('hurricane warning') ||
-          evLower.includes('tsunami warning');
-        const isWarning =
-          isExtreme ||
-          severity === 'Severe' ||
-          evLower.includes('warning') ||
-          evLower.includes('blizzard') ||
-          evLower.includes('ice storm');
+      const placeName = typeof p.name === 'string' && p.name.trim() ? p.name.trim().slice(0, 64) : 'Watched Place';
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 7000);
+      try {
+        const res = await fetch(
+          `https://api.weather.gov/alerts/active?point=${p.lat.toFixed(3)},${p.lon.toFixed(3)}`,
+          { headers: { Accept: 'application/geo+json' }, signal: ctrl.signal },
+        );
+        if (!res.ok) {
+          await res.body?.cancel().catch(() => {});
+          continue;
+        }
+        const data = await res.json();
+        for (const f of data.features || []) {
+          const props = f?.properties || {};
+          const id = props.id || f?.id;
+          if (!id || seen[id]) continue;
+          const severity = String(props.severity || '');
+          const ev = String(props.event || 'Weather Alert');
+          const evLower = ev.toLowerCase();
+          const isExtreme =
+            severity === 'Extreme' ||
+            evLower.includes('tornado warning') ||
+            evLower.includes('flash flood emergency') ||
+            evLower.includes('hurricane warning') ||
+            evLower.includes('tsunami warning');
+          const isWarning =
+            isExtreme ||
+            severity === 'Severe' ||
+            evLower.includes('warning') ||
+            evLower.includes('blizzard') ||
+            evLower.includes('ice storm');
 
-        if (tier === 'extreme' && !isExtreme) continue;
-        if (tier === 'warnings' && !isWarning) continue;
-        if (quiet && !(isExtreme && bypassExtreme)) continue;
+          if (tier === 'extreme' && !isExtreme) continue;
+          if (tier === 'warnings' && !isWarning) continue;
+          if (quiet && !(isExtreme && bypassExtreme)) continue;
 
-        seen[id] = now + 6 * 60 * 60 * 1000;
-        seenChanged = true;
-        await self.registration.showNotification(`${ev} · ${p.name}`, {
-          body: props.headline || `${ev} active near ${p.name}`,
-          tag: `official:${id}`,
-          icon: './icons/icon-192.png',
-          badge: './icons/icon-192.png',
-          data: {
-            lat: p.lat,
-            lon: p.lon,
-            url: `./#map=8.50/${p.lat.toFixed(3)}/${p.lon.toFixed(3)}`,
-          },
-        });
+          seen[id] = now + 6 * 60 * 60 * 1000;
+          seenChanged = true;
+          await self.registration.showNotification(`${ev} · ${placeName}`, {
+            body: props.headline || `${ev} active near ${placeName}`,
+            tag: `official:${id}`,
+            icon: './icons/icon-192.png',
+            badge: './icons/icon-192.png',
+            data: {
+              lat: p.lat,
+              lon: p.lon,
+              url: `./#map=8.50/${p.lat.toFixed(3)}/${p.lon.toFixed(3)}`,
+            },
+          });
+        }
+      } catch {
+        // Isolate per-place fetch failure so remaining watched places are still evaluated
+      } finally {
+        clearTimeout(timer);
       }
     }
 

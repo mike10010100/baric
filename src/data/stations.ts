@@ -1,3 +1,4 @@
+import { fetchWithTimeout, safeParseJson } from '../utils/fetchWithTimeout';
 import type { RadarStation } from '../types/radar';
 
 /**
@@ -70,17 +71,49 @@ interface NwsStationFeature {
 }
 
 let stationsPromise: Promise<RadarStation[]> | null = null;
+let stationsLoadedFromRemote = false;
+let stationsRetryAfterMs = 0;
+
+function isValidRadarStation(item: unknown): item is RadarStation {
+  if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
+  const s = item as Record<string, unknown>;
+  return (
+    typeof s.id === 'string' &&
+    s.id.length > 0 &&
+    typeof s.name === 'string' &&
+    typeof s.state === 'string' &&
+    (s.country === 'US' || s.country === 'CA') &&
+    typeof s.lat === 'number' &&
+    Number.isFinite(s.lat) &&
+    Math.abs(s.lat) <= 90 &&
+    typeof s.lon === 'number' &&
+    Number.isFinite(s.lon) &&
+    Math.abs(s.lon) <= 180 &&
+    typeof s.elevationM === 'number' &&
+    Number.isFinite(s.elevationM) &&
+    (s.stationType === 'WSR-88D' || s.stationType === 'TDWR')
+  );
+}
 
 export async function loadRadarStations(): Promise<RadarStation[]> {
-  if (stationsPromise) return stationsPromise;
+  if (stationsPromise) {
+    if (stationsLoadedFromRemote || Date.now() < stationsRetryAfterMs) {
+      return stationsPromise;
+    }
+    stationsPromise = null;
+  }
 
-  stationsPromise = (async () => {
+  const task = (async (): Promise<RadarStation[]> => {
     try {
       const cached = sessionStorage.getItem(CACHE_KEY);
       if (cached) {
-        const parsed = JSON.parse(cached) as RadarStation[];
-        if (Array.isArray(parsed) && parsed.length > 80) {
-          return parsed;
+        const parsed = JSON.parse(cached);
+        if (Array.isArray(parsed)) {
+          const valid = parsed.filter(isValidRadarStation);
+          if (valid.length > 80) {
+            stationsLoadedFromRemote = true;
+            return valid;
+          }
         }
       }
     } catch {
@@ -88,49 +121,60 @@ export async function loadRadarStations(): Promise<RadarStation[]> {
     }
 
     try {
-      const res = await fetch('https://api.weather.gov/radar/stations', {
-        headers: { Accept: 'application/geo+json' },
-      });
+      const res = await fetchWithTimeout(
+        'https://api.weather.gov/radar/stations',
+        { headers: { Accept: 'application/geo+json' } },
+        9_000,
+      );
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const json = (await res.json()) as { features?: NwsStationFeature[] };
-      const features = json.features ?? [];
+      const json = await safeParseJson<{ features?: NwsStationFeature[] }>(res);
+      const features = Array.isArray(json?.features) ? json.features : [];
       const seen = new Set<string>();
       const stations: RadarStation[] = [];
 
       for (const f of features) {
+        if (!f || typeof f !== 'object') continue;
         const props = f.properties;
         const coords = f.geometry?.coordinates;
-        if (!props?.id || !coords || coords.length < 2) continue;
-        const id = props.id.toUpperCase();
-        if (seen.has(id)) continue;
+        if (!props?.id || !Array.isArray(coords) || coords.length < 2) continue;
+        const lon = Number(coords[0]);
+        const lat = Number(coords[1]);
+        if (!Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180) {
+          continue;
+        }
+        const id = String(props.id).trim().toUpperCase();
+        if (!id || seen.has(id)) continue;
 
-        const rawType = (props.stationType ?? '').toUpperCase();
+        const rawType = String(props.stationType ?? '').toUpperCase();
         // Keep WSR-88D and TDWR stations
         const isTdwr = rawType.includes('TDWR') || (id.startsWith('T') && id !== 'TJUA' && id.length === 4);
         const isWsr = rawType.includes('WSR') || id.startsWith('K') || id.startsWith('P') || id.startsWith('R') || id === 'TJUA';
         if (!isTdwr && !isWsr) continue;
 
         seen.add(id);
-        const rawName = props.name ?? id;
+        const rawName = typeof props.name === 'string' ? props.name : id;
         const parts = rawName.split(',');
         const name = parts[0]?.trim() || id;
         const state = parts[1]?.trim().slice(0, 2) || '';
+        const elevRaw = props.elevation?.value;
+        const elevationM = typeof elevRaw === 'number' && Number.isFinite(elevRaw) ? Math.round(elevRaw) : 0;
 
         stations.push({
           id,
           name,
           state,
           country: 'US',
-          lon: coords[0],
-          lat: coords[1],
-          elevationM: Math.round(props.elevation?.value ?? 0),
+          lon,
+          lat,
+          elevationM,
           stationType: isTdwr ? 'TDWR' : 'WSR-88D',
-          rdaStatus: props.rda?.properties?.status,
+          rdaStatus: typeof props.rda?.properties?.status === 'string' ? props.rda.properties.status : undefined,
         });
       }
 
       if (stations.length > 80) {
         stations.sort((a, b) => a.id.localeCompare(b.id));
+        stationsLoadedFromRemote = true;
         try {
           sessionStorage.setItem(CACHE_KEY, JSON.stringify(stations));
         } catch {
@@ -139,12 +183,14 @@ export async function loadRadarStations(): Promise<RadarStation[]> {
         return stations;
       }
     } catch {
-      // Fall back cleanly
+      // Fall back cleanly with polite retry cooldown
     }
+    stationsRetryAfterMs = Date.now() + 60_000;
     return FALLBACK_STATIONS;
   })();
 
-  return stationsPromise;
+  stationsPromise = task;
+  return task;
 }
 
 export function findNearestStation(
@@ -153,7 +199,7 @@ export function findNearestStation(
   stations: RadarStation[],
   preferWsr88d = false,
 ): { station: RadarStation; distanceKm: number } | null {
-  if (!stations.length) return null;
+  if (!stations.length || !Number.isFinite(lat) || !Number.isFinite(lon)) return null;
   let best: RadarStation | null = null;
   let bestDist = Infinity;
 
@@ -172,12 +218,25 @@ export function findNearestStation(
 }
 
 export function haversineKm(lat1: number, lon1: number, lat2: number, lon2: number): number {
+  if (
+    !Number.isFinite(lat1) ||
+    !Number.isFinite(lon1) ||
+    !Number.isFinite(lat2) ||
+    !Number.isFinite(lon2)
+  ) {
+    return Infinity;
+  }
   const R = 6371;
   const toRad = Math.PI / 180;
   const dLat = (lat2 - lat1) * toRad;
   const dLon = (lon2 - lon1) * toRad;
-  const a =
-    Math.sin(dLat / 2) ** 2 +
-    Math.cos(lat1 * toRad) * Math.cos(lat2 * toRad) * Math.sin(dLon / 2) ** 2;
+  const a = Math.max(
+    0,
+    Math.min(
+      1,
+      Math.sin(dLat / 2) ** 2 +
+        Math.cos(lat1 * toRad) * Math.cos(lat2 * toRad) * Math.sin(dLon / 2) ** 2,
+    ),
+  );
   return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }

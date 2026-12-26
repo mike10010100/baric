@@ -218,10 +218,13 @@ export function TopBar(props: TopBarProps) {
   const opacityRef = useRef<HTMLInputElement | null>(null);
   const shareTimerRef = useRef<number | null>(null);
   const lastShareMsgRef = useRef('');
+  const healthAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     return () => {
       if (shareTimerRef.current !== null) window.clearTimeout(shareTimerRef.current);
+      healthAbortRef.current?.abort();
+      healthAbortRef.current = null;
     };
   }, []);
 
@@ -248,11 +251,29 @@ export function TopBar(props: TopBarProps) {
     };
   }, [satelliteMode, windEnabled, alertsCount, personalAlertsCount, proMode, view3D, basemap, activeRegionId]);
 
+  // Close fixed region dropdown if viewport resizes or horizontal rail scrolls
+  useEffect(() => {
+    if (!regionOpen) return;
+    const close = () => setRegionOpen(false);
+    const rail = actionsRailRef.current;
+    window.addEventListener('resize', close);
+    rail?.addEventListener('scroll', close, { passive: true });
+    return () => {
+      window.removeEventListener('resize', close);
+      rail?.removeEventListener('scroll', close);
+    };
+  }, [regionOpen]);
+
   // Copy-button feedback following modern-web-guidance/copy-button:
   // never disables the button, uses sibling role="status" bubble shown via opacity,
   // and appends NBSP on repeat messages so VoiceOver announces repeat clicks.
   const handleCopyLinkClick = async () => {
-    const ok = await onShareView();
+    let ok = false;
+    try {
+      ok = await onShareView();
+    } catch {
+      ok = false;
+    }
     if (shareTimerRef.current !== null) window.clearTimeout(shareTimerRef.current);
     let msg = ok ? 'Link copied' : 'Copy failed';
     if (msg === lastShareMsgRef.current) msg += '\u00A0';
@@ -278,10 +299,13 @@ export function TopBar(props: TopBarProps) {
   // Global "/" shortcut focuses search
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      const active = document.activeElement as HTMLElement | null;
       if (
         e.key === '/' &&
-        document.activeElement?.tagName !== 'INPUT' &&
-        document.activeElement?.tagName !== 'TEXTAREA'
+        active?.tagName !== 'INPUT' &&
+        active?.tagName !== 'TEXTAREA' &&
+        active?.tagName !== 'SELECT' &&
+        !active?.isContentEditable
       ) {
         e.preventDefault();
         searchInputRef.current?.focus();
@@ -322,12 +346,16 @@ export function TopBar(props: TopBarProps) {
     }
     const ctrl = new AbortController();
     const timer = setTimeout(() => {
-      searchLocations(query, stations, ctrl.signal).then((items) => {
-        if (!ctrl.signal.aborted) {
-          setResults(items);
-          setSearchOpen(true);
-        }
-      });
+      searchLocations(query, stations, ctrl.signal)
+        .then((items) => {
+          if (!ctrl.signal.aborted) {
+            setResults(items);
+            setSearchOpen(true);
+          }
+        })
+        .catch(() => {
+          // Ignore aborted or transient search errors
+        });
     }, 180);
 
     return () => {
@@ -430,7 +458,7 @@ export function TopBar(props: TopBarProps) {
               }}
               aria-label="Clear search"
             >
-              <X size={14} />
+              <X size={14} aria-hidden="true" />
             </button>
           ) : (
             <kbd className="search-kbd" aria-hidden="true">
@@ -441,7 +469,7 @@ export function TopBar(props: TopBarProps) {
           {searchOpen && !query.trim() && savedLocations.length > 0 && (
             <div className="floating-menu search-results saved-places-menu" role="region" aria-label="Saved places">
               <div className="menu-heading">Saved Places</div>
-              <ul className="saved-places-list" role="listbox">
+              <ul className="saved-places-list">
                 {savedLocations.map((loc) => (
                   <li key={loc.id} className="saved-place-row">
                     <button
@@ -452,7 +480,7 @@ export function TopBar(props: TopBarProps) {
                         setSearchOpen(false);
                       }}
                     >
-                      <Star size={14} className="row-icon saved-star" fill="currentColor" />
+                      <Star size={14} className="row-icon saved-star" fill="currentColor" aria-hidden="true" />
                       <span className="row-text">
                         <span className="row-title">{loc.name}</span>
                         <span className="row-sub">
@@ -471,7 +499,7 @@ export function TopBar(props: TopBarProps) {
                       aria-label={`Remove ${loc.name} from saved places`}
                       title="Remove saved place"
                     >
-                      <X size={13} />
+                      <X size={13} aria-hidden="true" />
                     </button>
                   </li>
                 ))}
@@ -480,7 +508,7 @@ export function TopBar(props: TopBarProps) {
           )}
 
           {searchOpen && query.trim().length > 0 && results.length > 0 && (
-            <ul className="floating-menu search-results" role="listbox">
+            <ul className="floating-menu search-results" aria-label="Search results">
               {results.map((item) => (
                 <li key={item.id}>
                   <button
@@ -493,9 +521,9 @@ export function TopBar(props: TopBarProps) {
                     }}
                   >
                     {item.kind === 'station' ? (
-                      <Radio size={15} className="row-icon accent" />
+                      <Radio size={15} className="row-icon accent" aria-hidden="true" />
                     ) : (
-                      <MapPin size={15} className="row-icon" />
+                      <MapPin size={15} className="row-icon" aria-hidden="true" />
                     )}
                     <span className="row-text">
                       <span className="row-title">{item.title}</span>
@@ -769,9 +797,14 @@ export function TopBar(props: TopBarProps) {
             aria-label="Appearance and radar settings"
             title="Appearance, units & data sources"
             onClick={() => {
-              void fetchBaricSystemHealth().then((h) => {
-                if (h) setSystemHealth(h);
-              });
+              healthAbortRef.current?.abort();
+              const ctrl = new AbortController();
+              healthAbortRef.current = ctrl;
+              void fetchBaricSystemHealth(ctrl.signal)
+                .then((h) => {
+                  if (!ctrl.signal.aborted && h) setSystemHealth(h);
+                })
+                .catch(() => {});
             }}
           >
             <Settings2 size={16} aria-hidden="true" />
@@ -806,7 +839,7 @@ export function TopBar(props: TopBarProps) {
             >
               <span className="row-title">{r.label}</span>
               {r.badge && <span className="micro-badge">{r.badge}</span>}
-              {r.id === activeRegionId && <Check size={14} className="accent" />}
+              {r.id === activeRegionId && <Check size={14} className="accent" aria-hidden="true" />}
             </button>
           ))}
         </div>
@@ -836,7 +869,7 @@ export function TopBar(props: TopBarProps) {
             popoverTargetAction="hide"
             aria-label="Close settings"
           >
-            <X size={15} />
+            <X size={15} aria-hidden="true" />
           </button>
         </div>
 
@@ -1149,6 +1182,7 @@ export function TopBar(props: TopBarProps) {
                   key={pid}
                   type="button"
                   className={`palette-card ${palette === pid ? 'is-active' : ''}`}
+                  aria-pressed={palette === pid}
                   onClick={() => onChangePalette(pid)}
                 >
                   <span

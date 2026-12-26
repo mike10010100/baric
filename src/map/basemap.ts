@@ -52,12 +52,35 @@ export const BASEMAP_SPECS: Record<BasemapStyle, BasemapSpec> = {
 
 const styleCache = new Map<string, StyleSpecification>();
 const inflightStyle = new Map<string, Promise<StyleSpecification>>();
+const STYLE_FETCH_TIMEOUT_MS = 15_000;
+const USGS_FETCH_TIMEOUT_MS = 12_000;
 
 let usgsProtocolRegistered = false;
 let emptyBitmapData: ImageData | null = null;
-let usgsCanvas: OffscreenCanvas | HTMLCanvasElement | null = null;
 let usgsCtx: OffscreenCanvasRenderingContext2D | CanvasRenderingContext2D | null = null;
 const USGS_PX = 256;
+
+function fetchWithTimeout(
+  url: string,
+  timeoutMs: number,
+  init?: RequestInit,
+): Promise<Response> {
+  const controller = new AbortController();
+  const outer = init?.signal;
+  const onOuterAbort = () => controller.abort(outer?.reason);
+  if (outer) {
+    if (outer.aborted) {
+      controller.abort(outer.reason);
+    } else {
+      outer.addEventListener('abort', onOuterAbort, { once: true });
+    }
+  }
+  const timer = setTimeout(() => controller.abort(new DOMException('Fetch timeout', 'TimeoutError')), timeoutMs);
+  return fetch(url, { ...init, signal: controller.signal }).finally(() => {
+    clearTimeout(timer);
+    outer?.removeEventListener('abort', onOuterAbort);
+  });
+}
 
 function createTransparentBitmap(): Promise<ImageBitmap> {
   if (!emptyBitmapData) {
@@ -69,13 +92,12 @@ function createTransparentBitmap(): Promise<ImageBitmap> {
 function getUsgsCtx(): OffscreenCanvasRenderingContext2D | CanvasRenderingContext2D | null {
   if (usgsCtx) return usgsCtx;
   if (typeof OffscreenCanvas !== 'undefined') {
-    usgsCanvas = new OffscreenCanvas(USGS_PX, USGS_PX);
-    usgsCtx = usgsCanvas.getContext('2d', { willReadFrequently: true });
+    const canvas = new OffscreenCanvas(USGS_PX, USGS_PX);
+    usgsCtx = canvas.getContext('2d', { willReadFrequently: true });
   } else {
     const c = document.createElement('canvas');
     c.width = USGS_PX;
     c.height = USGS_PX;
-    usgsCanvas = c;
     usgsCtx = c.getContext('2d', { willReadFrequently: true });
   }
   return usgsCtx;
@@ -216,30 +238,45 @@ export function registerBaricUsgsProtocol(): void {
       // ArcGIS MapServer tile order is /{z}/{y}/{x}
       const url = `${USGS_IMAGERY_BASE}/${z}/${y}/${x}`;
 
+      let bmp: ImageBitmap | null = null;
       try {
-        const res = await fetch(url, { mode: 'cors', signal: abortController.signal });
+        const res = await fetchWithTimeout(url, USGS_FETCH_TIMEOUT_MS, {
+          mode: 'cors',
+          signal: abortController.signal,
+        });
         if (!res.ok) return { data: await createTransparentBitmap() };
         const blob = await res.blob();
-        if (blob.size < 200) return { data: await createTransparentBitmap() };
+        if (abortController.signal.aborted || blob.size < 200) {
+          return { data: await createTransparentBitmap() };
+        }
 
-        const bmp = await createImageBitmap(blob);
+        bmp = await createImageBitmap(blob);
         const ctx = getUsgsCtx();
-        if (!ctx) return { data: bmp };
+        if (!ctx) {
+          const out = bmp;
+          bmp = null;
+          return { data: out };
+        }
 
         ctx.clearRect(0, 0, USGS_PX, USGS_PX);
         ctx.drawImage(bmp, 0, 0, USGS_PX, USGS_PX);
         const imgData = ctx.getImageData(0, 0, USGS_PX, USGS_PX);
         const { modified, anyOpaque } = stripUsgsWhiteBorder(imgData.data);
         if (!modified) {
-          return { data: bmp };
+          const out = bmp;
+          bmp = null;
+          return { data: out };
         }
         bmp.close();
+        bmp = null;
         if (!anyOpaque) {
           return { data: await createTransparentBitmap() };
         }
         return { data: await createImageBitmap(imgData) };
       } catch {
         return { data: await createTransparentBitmap() };
+      } finally {
+        bmp?.close();
       }
     },
   );
@@ -266,26 +303,37 @@ export async function loadBasemapStyle(
   theme: ResolvedTheme,
   basemap: BasemapStyle = 'vector',
 ): Promise<StyleSpecification> {
-  const cacheKey = basemap === 'vector' ? `${theme}:vector` : `sat:${basemap}`;
+  const viirsDate = basemap === 'earth' ? getLatestCompleteViirsDateUtc() : '';
+  const cacheKey =
+    basemap === 'vector'
+      ? `${theme}:vector`
+      : basemap === 'earth'
+        ? `sat:earth:${viirsDate}`
+        : `sat:${basemap}`;
   const cached = styleCache.get(cacheKey);
   if (cached) return structuredClone(cached);
 
   let promise = inflightStyle.get(cacheKey);
   if (!promise) {
-    promise =
+    const work =
       basemap === 'vector'
-        ? fetchAndGradeVectorStyle(theme)
-        : fetchAndBuildSatelliteHybridStyle(basemap);
+        ? fetchAndGradeVectorStyle(theme, cacheKey)
+        : fetchAndBuildSatelliteHybridStyle(basemap, cacheKey, viirsDate);
+    promise = work.finally(() => {
+      inflightStyle.delete(cacheKey);
+    });
     inflightStyle.set(cacheKey, promise);
   }
   const graded = await promise;
   return structuredClone(graded);
 }
 
-async function fetchAndGradeVectorStyle(theme: ResolvedTheme): Promise<StyleSpecification> {
-  const res = await fetch(STYLE_URLS[theme]);
+async function fetchAndGradeVectorStyle(
+  theme: ResolvedTheme,
+  cacheKey: string,
+): Promise<StyleSpecification> {
+  const res = await fetchWithTimeout(STYLE_URLS[theme], STYLE_FETCH_TIMEOUT_MS);
   if (!res.ok) {
-    inflightStyle.delete(`${theme}:vector`);
     throw new Error(`OpenFreeMap style HTTP ${res.status}`);
   }
   const style = (await res.json()) as StyleSpecification;
@@ -405,7 +453,7 @@ async function fetchAndGradeVectorStyle(theme: ResolvedTheme): Promise<StyleSpec
     }
   }
 
-  styleCache.set(`${theme}:vector`, style);
+  styleCache.set(cacheKey, style);
   return style;
 }
 
@@ -416,11 +464,11 @@ async function fetchAndGradeVectorStyle(theme: ResolvedTheme): Promise<StyleSpec
  */
 async function fetchAndBuildSatelliteHybridStyle(
   basemap: Exclude<BasemapStyle, 'vector'>,
+  cacheKey: string,
+  viirsDate: string,
 ): Promise<StyleSpecification> {
-  const cacheKey = `sat:${basemap}`;
-  const res = await fetch(STYLE_URLS.dark);
+  const res = await fetchWithTimeout(STYLE_URLS.dark, STYLE_FETCH_TIMEOUT_MS);
   if (!res.ok) {
-    inflightStyle.delete(cacheKey);
     throw new Error(`OpenFreeMap style HTTP ${res.status}`);
   }
   const style = (await res.json()) as StyleSpecification;
@@ -464,7 +512,6 @@ async function fetchAndBuildSatelliteHybridStyle(
       attribution: 'NASA Earth Observatory / VIIRS Black Marble',
     };
   } else if (basemap === 'earth') {
-    const viirsDate = getLatestCompleteViirsDateUtc();
     sources['baric-sat-viirs'] = {
       type: 'raster',
       tiles: [
@@ -661,6 +708,11 @@ async function fetchAndBuildSatelliteHybridStyle(
   }
 
   style.layers = [...baseLayers, ...overlayLayers];
+  if (basemap === 'earth') {
+    for (const k of styleCache.keys()) {
+      if (k.startsWith('sat:earth:') && k !== cacheKey) styleCache.delete(k);
+    }
+  }
   styleCache.set(cacheKey, style);
   return style;
 }

@@ -1,4 +1,14 @@
-import { sendWebPush, type PushSubscriptionKeys, type VapidConfig } from './webpush';
+import {
+  isImportablePushPublicKey,
+  isPrivateOrForbiddenHost,
+  isValidPushEndpoint,
+  isValidPushKeys,
+  sendWebPush,
+  type PushSubscriptionKeys,
+  type VapidConfig,
+} from './webpush';
+
+export { isPrivateOrForbiddenHost, isValidPushEndpoint, isValidPushKeys };
 
 // Minimal D1-compatible interface so the exact same code runs on Cloudflare Workers D1
 // AND locally on Node.js 22+ `node:sqlite` behind a Cloudflare Tunnel!
@@ -76,18 +86,40 @@ const ALLOWED_ORIGINS = new Set([
 ]);
 
 const WORKER_VERSION = '1.0.0';
-const MAX_BODY_BYTES = 16_384;
+const MAX_SUBSCRIBE_BODY_BYTES = 16_384;
+const MAX_UNSUBSCRIBE_BODY_BYTES = 2_048;
+const MAX_TEST_BODY_BYTES = 4_096;
+const MAX_TELEMETRY_BODY_BYTES = 2_048;
+const CLIENT_ERROR_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+const ALLOWED_TELEMETRY_KINDS = new Set([
+  'js_error',
+  'unhandled_rejection',
+  'upstream_error',
+  'webgl_error',
+  'push_error',
+  'unknown',
+]);
+
+function stripControlChars(input: string): string {
+  return input.replace(/[\x00-\x1f\x7f]+/g, ' ');
+}
+
+function isOriginAllowed(origin: string | null): boolean {
+  return Boolean(origin && ALLOWED_ORIGINS.has(origin));
+}
 
 function corsHeaders(request: Request): Record<string, string> {
-  const origin = request.headers.get('Origin') ?? '';
-  const allowed = ALLOWED_ORIGINS.has(origin) ? origin : 'https://baric.app';
-  return {
-    'Access-Control-Allow-Origin': allowed,
-    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, Authorization',
-    'Access-Control-Max-Age': '86400',
+  const origin = request.headers.get('Origin');
+  const headers: Record<string, string> = {
     Vary: 'Origin',
   };
+  if (isOriginAllowed(origin)) {
+    headers['Access-Control-Allow-Origin'] = origin!;
+    headers['Access-Control-Allow-Methods'] = 'GET, POST, OPTIONS';
+    headers['Access-Control-Allow-Headers'] = 'Content-Type, Authorization';
+    headers['Access-Control-Max-Age'] = '86400';
+  }
+  return headers;
 }
 
 function jsonRes(
@@ -100,16 +132,29 @@ function jsonRes(
     status,
     headers: {
       'Content-Type': 'application/json; charset=utf-8',
+      'X-Content-Type-Options': 'nosniff',
+      'Cache-Control': 'no-store',
       ...corsHeaders(request),
       ...extraHeaders,
     },
   });
 }
 
-async function readBoundedJson<T>(request: Request): Promise<T | null> {
-  const cl = Number(request.headers.get('Content-Length') ?? '0');
-  if (cl > MAX_BODY_BYTES) return null;
-  if (!request.body) return null;
+type BoundedJsonResult<T> =
+  | { ok: true; data: T }
+  | { ok: false; reason: 'too_large' | 'invalid' };
+
+async function readBoundedJson<T extends Record<string, unknown>>(
+  request: Request,
+  maxBytes: number,
+): Promise<BoundedJsonResult<T>> {
+  const clHeader = request.headers.get('Content-Length');
+  if (clHeader !== null) {
+    const cl = Number(clHeader);
+    if (!Number.isFinite(cl) || cl < 0) return { ok: false, reason: 'invalid' };
+    if (cl > maxBytes) return { ok: false, reason: 'too_large' };
+  }
+  if (!request.body) return { ok: false, reason: 'invalid' };
 
   const reader = request.body.getReader();
   const chunks: Uint8Array[] = [];
@@ -120,16 +165,18 @@ async function readBoundedJson<T>(request: Request): Promise<T | null> {
       if (done) break;
       if (value) {
         total += value.byteLength;
-        if (total > MAX_BODY_BYTES) {
+        if (total > maxBytes) {
           await reader.cancel().catch(() => {});
-          return null;
+          return { ok: false, reason: 'too_large' };
         }
         chunks.push(value);
       }
     }
   } catch {
-    return null;
+    return { ok: false, reason: 'invalid' };
   }
+
+  if (total === 0) return { ok: false, reason: 'invalid' };
 
   const merged = new Uint8Array(total);
   let offset = 0;
@@ -138,9 +185,13 @@ async function readBoundedJson<T>(request: Request): Promise<T | null> {
     offset += c.byteLength;
   }
   try {
-    return JSON.parse(new TextDecoder().decode(merged)) as T;
+    const parsed = JSON.parse(new TextDecoder().decode(merged));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { ok: false, reason: 'invalid' };
+    }
+    return { ok: true, data: parsed as T };
   } catch {
-    return null;
+    return { ok: false, reason: 'invalid' };
   }
 }
 
@@ -166,18 +217,27 @@ async function verifyBearerSecret(provided: string, expected: string): Promise<b
   return diff === 0;
 }
 
-function sanitizePlaces(raw: unknown): WatchedPlacePayload[] {
+export function sanitizePlaces(raw: unknown): WatchedPlacePayload[] {
   if (!Array.isArray(raw)) return [];
   const out: WatchedPlacePayload[] = [];
-  for (const item of raw) {
+  const seenIds = new Set<string>();
+  const scanLimit = Math.min(raw.length, 32);
+  for (let i = 0; i < scanLimit; i++) {
+    const item = raw[i];
     if (!item || typeof item !== 'object') continue;
     const r = item as Record<string, unknown>;
-    const lat = Number(r.lat);
-    const lon = Number(r.lon);
+    if (typeof r.lat !== 'number' || typeof r.lon !== 'number') continue;
+    const lat = r.lat;
+    const lon = r.lon;
     if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue;
     if (Math.abs(lat) > 85 || Math.abs(lon) > 180) continue;
-    const name = String(r.name ?? 'Saved Place').trim().slice(0, 64) || 'Saved Place';
-    const id = String(r.id ?? `${lat.toFixed(3)},${lon.toFixed(3)}`).slice(0, 64);
+    const rawName = typeof r.name === 'string' ? r.name : 'Saved Place';
+    const name = stripControlChars(rawName).trim().slice(0, 64) || 'Saved Place';
+    const fallbackId = `${lat.toFixed(3)},${lon.toFixed(3)}`;
+    const rawId = typeof r.id === 'string' ? r.id : fallbackId;
+    const id = stripControlChars(rawId).trim().slice(0, 64) || fallbackId;
+    if (seenIds.has(id)) continue;
+    seenIds.add(id);
     out.push({
       id,
       name,
@@ -190,7 +250,7 @@ function sanitizePlaces(raw: unknown): WatchedPlacePayload[] {
   return out;
 }
 
-function sanitizeRules(raw: unknown): PushRulesPayload {
+export function sanitizeRules(raw: unknown): PushRulesPayload {
   const r = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
   const tier =
     r.warningTier === 'all' || r.warningTier === 'warnings' || r.warningTier === 'extreme'
@@ -203,12 +263,14 @@ function sanitizeRules(raw: unknown): PushRulesPayload {
     r.highWindThresholdKmh === 80
       ? r.highWindThresholdKmh
       : null;
-  const qStart = Number.isFinite(Number(r.quietStartHour))
-    ? Math.max(0, Math.min(23, Math.floor(Number(r.quietStartHour))))
-    : 22;
-  const qEnd = Number.isFinite(Number(r.quietEndHour))
-    ? Math.max(0, Math.min(23, Math.floor(Number(r.quietEndHour))))
-    : 7;
+  const qStart =
+    typeof r.quietStartHour === 'number' && Number.isFinite(r.quietStartHour)
+      ? Math.max(0, Math.min(23, Math.floor(r.quietStartHour)))
+      : 22;
+  const qEnd =
+    typeof r.quietEndHour === 'number' && Number.isFinite(r.quietEndHour)
+      ? Math.max(0, Math.min(23, Math.floor(r.quietEndHour)))
+      : 7;
 
   return {
     enabled: r.enabled !== false,
@@ -225,6 +287,52 @@ function sanitizeRules(raw: unknown): PushRulesPayload {
   };
 }
 
+export function sanitizeTelemetryPayload(raw: unknown): {
+  kind: string;
+  provider: string | null;
+  message: string;
+  appVersion: string;
+} {
+  const body = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+  const rawKind = typeof body.kind === 'string' ? body.kind.trim().slice(0, 48) : 'unknown';
+  const kind = ALLOWED_TELEMETRY_KINDS.has(rawKind) ? rawKind : 'unknown';
+  const rawProvider =
+    typeof body.provider === 'string'
+      ? stripControlChars(body.provider)
+          .replace(/[^a-zA-Z0-9._/-]/g, '')
+          .slice(0, 48)
+      : '';
+  const provider = rawProvider || null;
+  // Strip control chars, query strings, and coordinate-like decimals for strict zero-PII hygiene
+  const rawMessage = typeof body.message === 'string' ? body.message : '';
+  const message = stripControlChars(rawMessage)
+    .replace(/\?[^\s]*/g, '')
+    .replace(/-?\d{1,3}\.\d{3,}/g, '<num>')
+    .trim()
+    .slice(0, 240);
+  const rawVersion =
+    typeof body.appVersion === 'string'
+      ? stripControlChars(body.appVersion)
+          .replace(/[^a-zA-Z0-9._+-]/g, '')
+          .slice(0, 32)
+      : '';
+  const appVersion = rawVersion || 'unknown';
+  return { kind, provider, message, appVersion };
+}
+
+export function isValidWebhookUrl(rawUrl: string): boolean {
+  if (!rawUrl || rawUrl.length > 1024 || /[\s\x00-\x1f\x7f]/.test(rawUrl)) return false;
+  try {
+    const u = new URL(rawUrl);
+    if (u.protocol !== 'https:') return false;
+    if (u.username || u.password) return false;
+    if (u.port !== '' && u.port !== '443') return false;
+    return !isPrivateOrForbiddenHost(u.hostname);
+  } catch {
+    return false;
+  }
+}
+
 function isQuietLocalHour(rules: PushRulesPayload, tzOffsetMin: number): boolean {
   if (!rules.quietHoursEnabled) return false;
   // JS Date.getTimezoneOffset() returns UTC - local in minutes (e.g. EST = +300)
@@ -237,12 +345,24 @@ function isQuietLocalHour(rules: PushRulesPayload, tzOffsetMin: number): boolean
 }
 
 function pointInRing(x: number, y: number, ring: number[][]): boolean {
+  if (!Array.isArray(ring) || ring.length < 3) return false;
   let inside = false;
   for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
-    const xi = ring[i][0];
-    const yi = ring[i][1];
-    const xj = ring[j][0];
-    const yj = ring[j][1];
+    const pi = ring[i];
+    const pj = ring[j];
+    if (!Array.isArray(pi) || !Array.isArray(pj)) continue;
+    const xi = pi[0];
+    const yi = pi[1];
+    const xj = pj[0];
+    const yj = pj[1];
+    if (
+      typeof xi !== 'number' ||
+      typeof yi !== 'number' ||
+      typeof xj !== 'number' ||
+      typeof yj !== 'number'
+    ) {
+      continue;
+    }
     const intersect =
       yi > y !== yj > y && x < ((xj - xi) * (y - yi)) / (yj - yi || 1e-12) + xi;
     if (intersect) inside = !inside;
@@ -259,7 +379,7 @@ function pointInGeometry(lon: number, lat: number, geom: GeoGeom | null | undefi
   if (!geom) return false;
   if (geom.type === 'Polygon') {
     const rings = geom.coordinates as number[][][];
-    if (!rings.length || !pointInRing(lon, lat, rings[0])) return false;
+    if (!Array.isArray(rings) || !rings.length || !pointInRing(lon, lat, rings[0])) return false;
     for (let i = 1; i < rings.length; i++) {
       if (pointInRing(lon, lat, rings[i])) return false;
     }
@@ -267,8 +387,9 @@ function pointInGeometry(lon: number, lat: number, geom: GeoGeom | null | undefi
   }
   if (geom.type === 'MultiPolygon') {
     const polys = geom.coordinates as number[][][][];
+    if (!Array.isArray(polys)) return false;
     return polys.some((rings) => {
-      if (!rings.length || !pointInRing(lon, lat, rings[0])) return false;
+      if (!Array.isArray(rings) || !rings.length || !pointInRing(lon, lat, rings[0])) return false;
       for (let i = 1; i < rings.length; i++) {
         if (pointInRing(lon, lat, rings[i])) return false;
       }
@@ -283,31 +404,23 @@ function geometryBbox(geom: GeoGeom): [number, number, number, number] | null {
   let maxLon = -Infinity;
   let minLat = Infinity;
   let maxLat = -Infinity;
-  const scan = (coords: unknown) => {
-    if (!Array.isArray(coords) || coords.length === 0) return;
+  const scan = (coords: unknown, depth: number) => {
+    if (depth > 6 || !Array.isArray(coords) || coords.length === 0) return;
     if (typeof coords[0] === 'number' && typeof coords[1] === 'number') {
       const lon = coords[0] as number;
       const lat = coords[1] as number;
+      if (!Number.isFinite(lon) || !Number.isFinite(lat)) return;
       if (lon < minLon) minLon = lon;
       if (lon > maxLon) maxLon = lon;
       if (lat < minLat) minLat = lat;
       if (lat > maxLat) maxLat = lat;
       return;
     }
-    for (const c of coords) scan(c);
+    for (const c of coords) scan(c, depth + 1);
   };
-  scan(geom.coordinates);
+  scan(geom.coordinates, 0);
   if (!Number.isFinite(minLon)) return null;
   return [minLat, maxLat, minLon, maxLon];
-}
-
-function isValidPushEndpoint(endpoint: string): boolean {
-  try {
-    const u = new URL(endpoint);
-    return u.protocol === 'https:' && u.hostname.length > 3 && endpoint.length <= 1024;
-  } catch {
-    return false;
-  }
 }
 
 function getVapidConfig(env: BaricWorkerEnv): VapidConfig | null {
@@ -429,19 +542,29 @@ async function runUpstreamHealthProbes(env: BaricWorkerEnv): Promise<
 
   for (const r of results) {
     const nextFails = r.ok ? 0 : (prevFails.get(r.provider) ?? 0) + 1;
-    await env.DB.prepare(
-      `INSERT INTO upstream_health (provider, ok, status_code, latency_ms, detail, consecutive_fails, checked_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(provider) DO UPDATE SET
-         ok = excluded.ok,
-         status_code = excluded.status_code,
-         latency_ms = excluded.latency_ms,
-         detail = excluded.detail,
-         consecutive_fails = excluded.consecutive_fails,
-         checked_at = excluded.checked_at`,
-    )
-      .bind(r.provider, r.ok ? 1 : 0, r.status, r.latencyMs, r.detail, nextFails, now)
-      .run();
+    try {
+      await env.DB.prepare(
+        `INSERT INTO upstream_health (provider, ok, status_code, latency_ms, detail, consecutive_fails, checked_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(provider) DO UPDATE SET
+           ok = excluded.ok,
+           status_code = excluded.status_code,
+           latency_ms = excluded.latency_ms,
+           detail = excluded.detail,
+           consecutive_fails = excluded.consecutive_fails,
+           checked_at = excluded.checked_at`,
+      )
+        .bind(r.provider, r.ok ? 1 : 0, r.status, r.latencyMs, r.detail, nextFails, now)
+        .run();
+    } catch (err) {
+      console.error(
+        JSON.stringify({
+          event: 'upstream_health_db_write_error',
+          provider: r.provider,
+          error: err instanceof Error ? err.message : String(err),
+        }),
+      );
+    }
 
     if (!r.ok) {
       degraded.push({
@@ -466,27 +589,38 @@ async function runUpstreamHealthProbes(env: BaricWorkerEnv): Promise<
 
     // Optional external webhook alert on sustained failures (consecutiveFails >= 2)
     const sustained = degraded.filter((d) => d.consecutiveFails >= 2);
-    if (env.ALERT_WEBHOOK_URL && sustained.length > 0) {
+    if (env.ALERT_WEBHOOK_URL && isValidWebhookUrl(env.ALERT_WEBHOOK_URL) && sustained.length > 0) {
       const summary = sustained
         .map((s) => `${s.provider} (${s.detail}, fails=${s.consecutiveFails})`)
         .join(', ');
-      await fetch(env.ALERT_WEBHOOK_URL, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          content: `[Baric Ops] Upstream outage detected: ${summary}`,
-          text: `[Baric Ops] Upstream outage detected: ${summary}`,
-          event: 'upstream_health_degraded',
-          sustained,
-        }),
-      }).catch(() => {});
+      const whCtrl = new AbortController();
+      const whTimer = setTimeout(() => whCtrl.abort(), 5000);
+      try {
+        const whRes = await fetch(env.ALERT_WEBHOOK_URL, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            content: `[Baric Ops] Upstream outage detected: ${summary}`,
+            text: `[Baric Ops] Upstream outage detected: ${summary}`,
+            event: 'upstream_health_degraded',
+            sustained,
+          }),
+          redirect: 'manual',
+          signal: whCtrl.signal,
+        });
+        await whRes.body?.cancel().catch(() => {});
+      } catch {
+        // Never allow webhook alert outage to break health probes
+      } finally {
+        clearTimeout(whTimer);
+      }
     }
   } else {
     console.log(
       JSON.stringify({
         event: 'upstream_health_ok',
         checked: results.length,
-        maxLatencyMs: Math.max(...results.map((r) => r.latencyMs)),
+        maxLatencyMs: results.length > 0 ? Math.max(...results.map((r) => r.latencyMs)) : 0,
       }),
     );
   }
@@ -521,7 +655,10 @@ async function fetchActiveNwsPolygons(): Promise<NwsRawAlert[]> {
         signal: ctrl.signal,
       },
     );
-    if (!res.ok) return [];
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
+      return [];
+    }
     const json = (await res.json()) as {
       features?: Array<{
         id?: string;
@@ -601,7 +738,10 @@ async function fetchGridForecast(lat: number, lon: number): Promise<GridForecast
       `&current=temperature_2m,apparent_temperature,precipitation,wind_gusts_10m` +
       `&minutely_15=precipitation,rain,snowfall,weather_code&forecast_minutely_15=4&timezone=UTC`;
     const res = await fetch(url, { signal: ctrl.signal });
-    if (!res.ok) return null;
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
+      return null;
+    }
     const d = (await res.json()) as {
       current?: {
         temperature_2m?: number;
@@ -684,8 +824,14 @@ async function runPushCronTick(env: BaricWorkerEnv): Promise<void> {
     return;
   }
 
-  const maxPush = Math.max(5, Number(env.MAX_PUSH_PER_TICK ?? '28'));
-  const maxWeatherCells = Math.max(2, Number(env.MAX_WEATHER_CELLS_PER_TICK ?? '8'));
+  const rawMaxPush = Number(env.MAX_PUSH_PER_TICK ?? '28');
+  const maxPush = Number.isFinite(rawMaxPush)
+    ? Math.max(5, Math.min(5000, Math.floor(rawMaxPush)))
+    : 28;
+  const rawMaxWeatherCells = Number(env.MAX_WEATHER_CELLS_PER_TICK ?? '8');
+  const maxWeatherCells = Number.isFinite(rawMaxWeatherCells)
+    ? Math.max(2, Math.min(250, Math.floor(rawMaxWeatherCells)))
+    : 8;
 
   // Parse active subscribers and collect unique 0.1° (~10 km) weather grid cells
   const parsedSubs: Array<{
@@ -700,6 +846,9 @@ async function runPushCronTick(env: BaricWorkerEnv): Promise<void> {
 
   for (const row of subs) {
     try {
+      if (!isValidPushEndpoint(row.endpoint) || !isValidPushKeys(row.p256dh, row.auth)) {
+        continue;
+      }
       const rules = sanitizeRules(JSON.parse(row.rules_json));
       if (!rules.enabled) continue;
       const places = sanitizePlaces(JSON.parse(row.places_json)).filter((p) => !p.muted);
@@ -882,59 +1031,77 @@ async function runPushCronTick(env: BaricWorkerEnv): Promise<void> {
   let sentCount = 0;
   let prunedCount = 0;
   let failedCount = 0;
+  const prunedSubIds = new Set<string>();
 
   for (const item of candidates) {
     if (sentCount >= maxPush) break;
+    if (prunedSubIds.has(item.sub.sub_id)) continue;
 
-    const already = await env.DB.prepare(
-      'SELECT 1 AS hit FROM sent_notifications WHERE sub_id = ? AND dedupe_key = ? AND expires_at > ?',
-    )
-      .bind(item.sub.sub_id, item.dedupeKey, now)
-      .first<{ hit: number }>();
-    if (already) continue;
-
-    const subKeys: PushSubscriptionKeys = {
-      endpoint: item.sub.endpoint,
-      p256dh: item.sub.p256dh,
-      auth: item.sub.auth,
-    };
-
-    const res = await sendWebPush(subKeys, item.payload, vapid, {
-      urgency: item.urgency,
-      ttlSec: item.urgency === 'high' ? 3600 : 1200,
-    });
-
-    if (res.ok) {
-      sentCount++;
-      await env.DB.prepare(
-        `INSERT INTO sent_notifications (sub_id, dedupe_key, expires_at)
-         VALUES (?, ?, ?)
-         ON CONFLICT(sub_id, dedupe_key) DO UPDATE SET expires_at = excluded.expires_at`,
+    try {
+      const already = await env.DB.prepare(
+        'SELECT 1 AS hit FROM sent_notifications WHERE sub_id = ? AND dedupe_key = ? AND expires_at > ?',
       )
-        .bind(item.sub.sub_id, item.dedupeKey, now + item.ttlDedupMs)
-        .run();
-      if (item.sub.fail_count > 0) {
-        await env.DB.prepare('UPDATE push_subscriptions SET fail_count = 0 WHERE sub_id = ?')
+        .bind(item.sub.sub_id, item.dedupeKey, now)
+        .first<{ hit: number }>();
+      if (already) continue;
+
+      const subKeys: PushSubscriptionKeys = {
+        endpoint: item.sub.endpoint,
+        p256dh: item.sub.p256dh,
+        auth: item.sub.auth,
+      };
+
+      const res = await sendWebPush(subKeys, item.payload, vapid, {
+        urgency: item.urgency,
+        ttlSec: item.urgency === 'high' ? 3600 : 1200,
+      });
+
+      if (res.ok) {
+        sentCount++;
+        await env.DB.prepare(
+          `INSERT INTO sent_notifications (sub_id, dedupe_key, expires_at)
+           VALUES (?, ?, ?)
+           ON CONFLICT(sub_id, dedupe_key) DO UPDATE SET expires_at = excluded.expires_at`,
+        )
+          .bind(item.sub.sub_id, item.dedupeKey, now + item.ttlDedupMs)
+          .run();
+        if (item.sub.fail_count > 0) {
+          await env.DB.prepare('UPDATE push_subscriptions SET fail_count = 0 WHERE sub_id = ?')
+            .bind(item.sub.sub_id)
+            .run();
+        }
+      } else if (res.gone) {
+        prunedCount++;
+        prunedSubIds.add(item.sub.sub_id);
+        await env.DB.prepare('DELETE FROM push_subscriptions WHERE sub_id = ?')
           .bind(item.sub.sub_id)
           .run();
+        await env.DB.prepare('DELETE FROM sent_notifications WHERE sub_id = ?')
+          .bind(item.sub.sub_id)
+          .run();
+      } else {
+        failedCount++;
+        await env.DB.prepare(
+          'UPDATE push_subscriptions SET fail_count = fail_count + 1 WHERE sub_id = ?',
+        )
+          .bind(item.sub.sub_id)
+          .run();
+        console.error(
+          JSON.stringify({
+            event: 'webpush_send_failed',
+            subId: item.sub.sub_id,
+            status: res.status,
+            detail: res.detail,
+          }),
+        );
       }
-    } else if (res.gone) {
-      prunedCount++;
-      await env.DB.prepare('DELETE FROM push_subscriptions WHERE sub_id = ?')
-        .bind(item.sub.sub_id)
-        .run();
-    } else {
+    } catch (err) {
       failedCount++;
-      await env.DB.prepare(
-        'UPDATE push_subscriptions SET fail_count = fail_count + 1 WHERE sub_id = ?',
-      )
-        .bind(item.sub.sub_id)
-        .run();
       console.error(
         JSON.stringify({
-          event: 'webpush_send_failed',
-          status: res.status,
-          detail: res.detail,
+          event: 'webpush_candidate_error',
+          subId: item.sub.sub_id,
+          error: err instanceof Error ? err.message : String(err),
         }),
       );
     }
@@ -961,6 +1128,10 @@ async function runPushCronTick(env: BaricWorkerEnv): Promise<void> {
 export default {
   async fetch(request: Request, env: BaricWorkerEnv, _ctx: WorkerCtxLike): Promise<Response> {
     if (request.method === 'OPTIONS') {
+      const origin = request.headers.get('Origin');
+      if (origin && !isOriginAllowed(origin)) {
+        return new Response(null, { status: 403, headers: { Vary: 'Origin' } });
+      }
       return new Response(null, { status: 204, headers: corsHeaders(request) });
     }
 
@@ -986,10 +1157,19 @@ export default {
 
         // Bootstrap initial upstream probes once on fresh DB so health is populated immediately
         if ((upstreams.results ?? []).length === 0) {
-          await runUpstreamHealthProbes(env);
-          upstreams = await env.DB.prepare(
-            'SELECT provider, ok, status_code, latency_ms, detail, consecutive_fails, checked_at FROM upstream_health ORDER BY provider ASC',
-          ).all();
+          try {
+            await runUpstreamHealthProbes(env);
+            upstreams = await env.DB.prepare(
+              'SELECT provider, ok, status_code, latency_ms, detail, consecutive_fails, checked_at FROM upstream_health ORDER BY provider ASC',
+            ).all();
+          } catch (err) {
+            console.error(
+              JSON.stringify({
+                event: 'health_bootstrap_probe_error',
+                error: err instanceof Error ? err.message : String(err),
+              }),
+            );
+          }
         }
 
         const upstreamRows = (upstreams.results ?? []) as Array<{ ok: number; provider: string }>;
@@ -1025,28 +1205,41 @@ export default {
 
       // 3. Upsert Anonymous Closed-App Push Subscription + Watched Places + Configurable Rules
       if (request.method === 'POST' && path === '/v1/push/subscribe') {
-        const body = await readBoundedJson<{
+        const parsed = await readBoundedJson<{
           subscription?: { endpoint?: string; keys?: { p256dh?: string; auth?: string } };
           places?: unknown;
           rules?: unknown;
           tzOffsetMin?: number;
           units?: string;
-        }>(request);
+        }>(request, MAX_SUBSCRIBE_BODY_BYTES);
+        if (!parsed.ok) {
+          return jsonRes(
+            request,
+            { error: parsed.reason === 'too_large' ? 'Payload too large' : 'Invalid JSON payload' },
+            parsed.reason === 'too_large' ? 413 : 400,
+          );
+        }
+        const body = parsed.data;
 
-        const endpoint = body?.subscription?.endpoint ?? '';
-        const p256dh = body?.subscription?.keys?.p256dh ?? '';
-        const auth = body?.subscription?.keys?.auth ?? '';
+        const endpoint = typeof body.subscription?.endpoint === 'string' ? body.subscription.endpoint : '';
+        const p256dh = typeof body.subscription?.keys?.p256dh === 'string' ? body.subscription.keys.p256dh : '';
+        const auth = typeof body.subscription?.keys?.auth === 'string' ? body.subscription.keys.auth : '';
 
-        if (!isValidPushEndpoint(endpoint) || p256dh.length < 40 || auth.length < 16) {
+        if (
+          !isValidPushEndpoint(endpoint) ||
+          !isValidPushKeys(p256dh, auth) ||
+          !(await isImportablePushPublicKey(p256dh))
+        ) {
           return jsonRes(request, { error: 'Invalid Web Push subscription payload' }, 400);
         }
 
-        const places = sanitizePlaces(body?.places);
-        const rules = sanitizeRules(body?.rules);
-        const tzOffsetMin = Number.isFinite(Number(body?.tzOffsetMin))
-          ? Math.max(-840, Math.min(840, Math.round(Number(body?.tzOffsetMin))))
-          : 0;
-        const units = body?.units === 'metric' ? 'metric' : 'imperial';
+        const places = sanitizePlaces(body.places);
+        const rules = sanitizeRules(body.rules);
+        const tzOffsetMin =
+          typeof body.tzOffsetMin === 'number' && Number.isFinite(body.tzOffsetMin)
+            ? Math.max(-840, Math.min(840, Math.round(body.tzOffsetMin)))
+            : 0;
+        const units = body.units === 'metric' ? 'metric' : 'imperial';
 
         let minLat = 90;
         let maxLat = -90;
@@ -1121,8 +1314,18 @@ export default {
 
       // 4. Unsubscribe Closed-App Push
       if (request.method === 'POST' && path === '/v1/push/unsubscribe') {
-        const body = await readBoundedJson<{ endpoint?: string }>(request);
-        const endpoint = body?.endpoint ?? '';
+        const parsed = await readBoundedJson<{ endpoint?: string }>(
+          request,
+          MAX_UNSUBSCRIBE_BODY_BYTES,
+        );
+        if (!parsed.ok) {
+          return jsonRes(
+            request,
+            { error: parsed.reason === 'too_large' ? 'Payload too large' : 'Invalid JSON payload' },
+            parsed.reason === 'too_large' ? 413 : 400,
+          );
+        }
+        const endpoint = typeof parsed.data.endpoint === 'string' ? parsed.data.endpoint : '';
         if (!isValidPushEndpoint(endpoint)) {
           return jsonRes(request, { error: 'Invalid endpoint' }, 400);
         }
@@ -1132,29 +1335,48 @@ export default {
         return jsonRes(request, { ok: true });
       }
 
-      // 5. Real End-to-End Encrypted Test Push (through APNs / FCM / Autopush)
+      // 5. Real End-to-End Encrypted Test Push (through APNs / FCM / Autopush / WNS)
       if (request.method === 'POST' && path === '/v1/push/test') {
         const vapid = getVapidConfig(env);
         if (!vapid) {
           return jsonRes(request, { error: 'Web Push not configured' }, 503);
         }
-        const body = await readBoundedJson<{
+        const parsed = await readBoundedJson<{
           subscription?: { endpoint?: string; keys?: { p256dh?: string; auth?: string } };
           placeName?: string;
           lat?: number;
           lon?: number;
-        }>(request);
+        }>(request, MAX_TEST_BODY_BYTES);
+        if (!parsed.ok) {
+          return jsonRes(
+            request,
+            { error: parsed.reason === 'too_large' ? 'Payload too large' : 'Invalid JSON payload' },
+            parsed.reason === 'too_large' ? 413 : 400,
+          );
+        }
+        const body = parsed.data;
 
-        const endpoint = body?.subscription?.endpoint ?? '';
-        const p256dh = body?.subscription?.keys?.p256dh ?? '';
-        const auth = body?.subscription?.keys?.auth ?? '';
-        if (!isValidPushEndpoint(endpoint) || p256dh.length < 40 || auth.length < 16) {
+        const endpoint = typeof body.subscription?.endpoint === 'string' ? body.subscription.endpoint : '';
+        const p256dh = typeof body.subscription?.keys?.p256dh === 'string' ? body.subscription.keys.p256dh : '';
+        const auth = typeof body.subscription?.keys?.auth === 'string' ? body.subscription.keys.auth : '';
+        if (
+          !isValidPushEndpoint(endpoint) ||
+          !isValidPushKeys(p256dh, auth) ||
+          !(await isImportablePushPublicKey(p256dh))
+        ) {
           return jsonRes(request, { error: 'Invalid subscription' }, 400);
         }
 
-        const placeName = String(body?.placeName ?? 'Baric').trim().slice(0, 64) || 'Baric';
-        const lat = Number.isFinite(Number(body?.lat)) ? Number(body?.lat) : 40.713;
-        const lon = Number.isFinite(Number(body?.lon)) ? Number(body?.lon) : -74.006;
+        const rawPlace = typeof body.placeName === 'string' ? body.placeName : 'Baric';
+        const placeName = stripControlChars(rawPlace).trim().slice(0, 64) || 'Baric';
+        const lat =
+          typeof body.lat === 'number' && Number.isFinite(body.lat) && Math.abs(body.lat) <= 85
+            ? Math.round(body.lat * 1000) / 1000
+            : 40.713;
+        const lon =
+          typeof body.lon === 'number' && Number.isFinite(body.lon) && Math.abs(body.lon) <= 180
+            ? Math.round(body.lon * 1000) / 1000
+            : -74.006;
 
         const sendRes = await sendWebPush(
           { endpoint, p256dh, auth },
@@ -1176,34 +1398,38 @@ export default {
             ok: sendRes.ok,
             status: sendRes.status,
             gone: sendRes.gone,
+            detail: sendRes.ok ? undefined : sendRes.detail,
           }),
         );
+        const safeDetail = sendRes.ok
+          ? undefined
+          : sendRes.gone
+            ? 'Push subscription expired — please re-enable background push'
+            : sendRes.status > 0
+              ? `Push service rejected request (HTTP ${sendRes.status})`
+              : 'Push delivery failed';
         return jsonRes(
           request,
-          { ok: sendRes.ok, status: sendRes.status, gone: sendRes.gone, detail: sendRes.detail },
+          { ok: sendRes.ok, status: sendRes.status, gone: sendRes.gone, detail: safeDetail },
           sendRes.ok ? 200 : 502,
         );
       }
 
       // 6. Anonymous Client Error & Upstream Failure Telemetry -> Cloudflare Workers Observability + D1
       if (request.method === 'POST' && path === '/v1/telemetry') {
-        const body = await readBoundedJson<{
-          kind?: string;
-          provider?: string;
-          message?: string;
-          appVersion?: string;
-          context?: string;
-        }>(request);
+        const parsed = await readBoundedJson<Record<string, unknown>>(
+          request,
+          MAX_TELEMETRY_BODY_BYTES,
+        );
+        if (!parsed.ok) {
+          return jsonRes(
+            request,
+            { error: parsed.reason === 'too_large' ? 'Payload too large' : 'Invalid JSON payload' },
+            parsed.reason === 'too_large' ? 413 : 400,
+          );
+        }
 
-        const kind = String(body?.kind ?? 'unknown').slice(0, 48);
-        const provider = body?.provider ? String(body.provider).slice(0, 48) : null;
-        // Strip query strings / potential URL tokens from messages for strict zero-PII hygiene
-        const message = String(body?.message ?? '')
-          .replace(/\?[^\s]*/g, '')
-          .trim()
-          .slice(0, 240);
-        const appVersion = String(body?.appVersion ?? 'unknown').slice(0, 32);
-
+        const { kind, provider, message, appVersion } = sanitizeTelemetryPayload(parsed.data);
         if (!message) {
           return jsonRes(request, { ok: true, ignored: true }, 202);
         }
@@ -1273,13 +1499,51 @@ export default {
     ctx: WorkerCtxLike,
   ): Promise<void> {
     const task = (async () => {
-      const minute = new Date(controller.scheduledTime || Date.now()).getUTCMinutes();
-      await runPushCronTick(env);
+      const now = controller.scheduledTime || Date.now();
+      const minute = new Date(now).getUTCMinutes();
 
-      // Run synthetic upstream health probes every 15 minutes (or on first boot when table is empty)
-      const hasProbe = await env.DB.prepare('SELECT 1 AS ok FROM upstream_health LIMIT 1').first();
-      if (!hasProbe || minute % 15 < 5) {
-        await runUpstreamHealthProbes(env);
+      // Isolate push evaluation, health probes, and log retention so a partial failure
+      // in one scheduled job never skips the others.
+      try {
+        await runPushCronTick(env);
+      } catch (err) {
+        console.error(
+          JSON.stringify({
+            event: 'cron_push_tick_error',
+            error: err instanceof Error ? err.message : String(err),
+          }),
+        );
+      }
+
+      try {
+        // Run synthetic upstream health probes every 15 minutes (or on first boot when table is empty)
+        const hasProbe = await env.DB.prepare('SELECT 1 AS ok FROM upstream_health LIMIT 1').first();
+        if (!hasProbe || minute % 15 < 5) {
+          await runUpstreamHealthProbes(env);
+        }
+      } catch (err) {
+        console.error(
+          JSON.stringify({
+            event: 'cron_health_probe_error',
+            error: err instanceof Error ? err.message : String(err),
+          }),
+        );
+      }
+
+      try {
+        // Prune stale aggregated telemetry rows older than 30 days once per hour
+        if (minute < 5) {
+          await env.DB.prepare('DELETE FROM client_error_agg WHERE last_seen < ?')
+            .bind(Date.now() - CLIENT_ERROR_RETENTION_MS)
+            .run();
+        }
+      } catch (err) {
+        console.error(
+          JSON.stringify({
+            event: 'cron_telemetry_prune_error',
+            error: err instanceof Error ? err.message : String(err),
+          }),
+        );
       }
     })();
     ctx.waitUntil(task);

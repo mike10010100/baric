@@ -7,8 +7,10 @@ import {
 import {
   buildProjectionVertexSource,
   getProjectionUniformLocations,
-  linkProgramStrict,
+  resetCustomLayerGlState,
+  safeLinkProgram,
   uploadProjectionUniforms,
+  withSavedSetupGlState,
   type ProjectionUniformLocations,
 } from './projectionUniforms';
 import type { ResolvedTheme, WindGrid } from '../types/radar';
@@ -234,6 +236,7 @@ void main() {
 
 interface WindProgramBundle {
   program: WebGLProgram;
+  vao: WebGLVertexArrayObject | null;
   projLocs: ProjectionUniformLocations;
   aPos: number;
   aOther: number;
@@ -253,27 +256,89 @@ interface WindProgramBundle {
   uStacked: WebGLUniformLocation | null;
 }
 
+function bindWindAttribs(
+  gl: WebGL2RenderingContext,
+  aPos: number,
+  aOther: number,
+  aSide: number,
+  aProgress: number,
+  aSpeed: number,
+  aLife: number,
+  aLayer: number,
+): void {
+  const stride = FLOATS_PER_VERTEX * 4;
+  if (aPos >= 0) {
+    gl.enableVertexAttribArray(aPos);
+    gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, stride, 0);
+  }
+  if (aOther >= 0) {
+    gl.enableVertexAttribArray(aOther);
+    gl.vertexAttribPointer(aOther, 2, gl.FLOAT, false, stride, 8);
+  }
+  if (aSide >= 0) {
+    gl.enableVertexAttribArray(aSide);
+    gl.vertexAttribPointer(aSide, 1, gl.FLOAT, false, stride, 16);
+  }
+  if (aProgress >= 0) {
+    gl.enableVertexAttribArray(aProgress);
+    gl.vertexAttribPointer(aProgress, 1, gl.FLOAT, false, stride, 20);
+  }
+  if (aSpeed >= 0) {
+    gl.enableVertexAttribArray(aSpeed);
+    gl.vertexAttribPointer(aSpeed, 1, gl.FLOAT, false, stride, 24);
+  }
+  if (aLife >= 0) {
+    gl.enableVertexAttribArray(aLife);
+    gl.vertexAttribPointer(aLife, 1, gl.FLOAT, false, stride, 28);
+  }
+  if (aLayer >= 0) {
+    gl.enableVertexAttribArray(aLayer);
+    gl.vertexAttribPointer(aLayer, 1, gl.FLOAT, false, stride, 32);
+  }
+}
+
 function buildWindProgramBundle(
   gl: WebGL2RenderingContext,
   shaderData: maplibregl.CustomRenderMethodInput['shaderData'],
-): WindProgramBundle {
+  vbo: WebGLBuffer,
+): WindProgramBundle | null {
   const vs = buildProjectionVertexSource(shaderData, WIND_VERTEX_BODY);
-  const program = linkProgramStrict(
+  const program = safeLinkProgram(
     gl,
     vs,
     FRAGMENT_SHADER_300,
     `WindParticle:${shaderData.variantName}`,
   );
+  if (!program) return null;
+
+  const aPos = gl.getAttribLocation(program, 'a_pos');
+  const aOther = gl.getAttribLocation(program, 'a_other');
+  const aSide = gl.getAttribLocation(program, 'a_side');
+  const aProgress = gl.getAttribLocation(program, 'a_progress');
+  const aSpeed = gl.getAttribLocation(program, 'a_speed');
+  const aLife = gl.getAttribLocation(program, 'a_life');
+  const aLayer = gl.getAttribLocation(program, 'a_layer');
+
+  const vao = gl.createVertexArray();
+  if (vao) {
+    gl.bindVertexArray(vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+    bindWindAttribs(gl, aPos, aOther, aSide, aProgress, aSpeed, aLife, aLayer);
+    gl.bindVertexArray(null);
+    gl.bindBuffer(gl.ARRAY_BUFFER, null);
+  }
+
   return {
     program,
+    vao,
     projLocs: getProjectionUniformLocations(gl, program),
-    aPos: gl.getAttribLocation(program, 'a_pos'),
-    aOther: gl.getAttribLocation(program, 'a_other'),
-    aSide: gl.getAttribLocation(program, 'a_side'),
-    aProgress: gl.getAttribLocation(program, 'a_progress'),
-    aSpeed: gl.getAttribLocation(program, 'a_speed'),
-    aLife: gl.getAttribLocation(program, 'a_life'),
-    aLayer: gl.getAttribLocation(program, 'a_layer'),
+    aPos,
+    aOther,
+    aSide,
+    aProgress,
+    aSpeed,
+    aLife,
+    aLayer,
     uResolution: gl.getUniformLocation(program, 'u_resolution'),
     uDpr: gl.getUniformLocation(program, 'u_dpr'),
     uElevLowM: gl.getUniformLocation(program, 'u_elevLowM'),
@@ -315,6 +380,7 @@ export class WindParticleLayer implements maplibregl.CustomLayerInterface {
   readonly renderingMode = '3d' as const;
 
   private map: maplibregl.Map | null = null;
+  private gl: WebGL2RenderingContext | null = null;
   private programs = new Map<string, WindProgramBundle>();
   private vbo: WebGLBuffer | null = null;
 
@@ -366,13 +432,36 @@ export class WindParticleLayer implements maplibregl.CustomLayerInterface {
     this.map?.triggerRepaint();
   }
 
-  onAdd(map: maplibregl.Map, gl: WebGL2RenderingContext): void {
-    this.map = map;
+  private disposeGlResources(gl: WebGL2RenderingContext): void {
+    if (!gl.isContextLost()) {
+      for (const bundle of this.programs.values()) {
+        if (bundle.vao) gl.deleteVertexArray(bundle.vao);
+        gl.deleteProgram(bundle.program);
+      }
+      if (this.vbo) gl.deleteBuffer(this.vbo);
+    }
     this.programs.clear();
+    this.vbo = null;
+  }
 
-    this.vbo = gl.createBuffer();
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.vbo);
-    gl.bufferData(gl.ARRAY_BUFFER, this.vertexData.byteLength, gl.DYNAMIC_DRAW);
+  onAdd(map: maplibregl.Map, gl: WebGL2RenderingContext): void {
+    if (this.gl === gl) {
+      this.disposeGlResources(gl);
+    } else {
+      this.programs.clear();
+      this.vbo = null;
+    }
+    this.map = map;
+    this.gl = gl;
+    if (gl.isContextLost()) return;
+
+    withSavedSetupGlState(gl, () => {
+      const vbo = gl.createBuffer();
+      if (!vbo) return;
+      this.vbo = vbo;
+      gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+      gl.bufferData(gl.ARRAY_BUFFER, this.vertexData.byteLength, gl.DYNAMIC_DRAW);
+    });
 
     if (this.enabled && this.grid) {
       this.seedParticles();
@@ -380,22 +469,22 @@ export class WindParticleLayer implements maplibregl.CustomLayerInterface {
   }
 
   onRemove(_map: maplibregl.Map, gl: WebGL2RenderingContext): void {
-    for (const bundle of this.programs.values()) {
-      gl.deleteProgram(bundle.program);
-    }
-    this.programs.clear();
-    if (this.vbo) gl.deleteBuffer(this.vbo);
-    this.vbo = null;
+    this.disposeGlResources(gl);
+    this.gl = null;
     this.map = null;
+    this.seeded = false;
+    this.lastTickMs = 0;
   }
 
   private getOrCompileProgram(
     gl: WebGL2RenderingContext,
     shaderData: maplibregl.CustomRenderMethodInput['shaderData'],
-  ): WindProgramBundle {
+  ): WindProgramBundle | null {
+    if (!this.vbo) return null;
     const existing = this.programs.get(shaderData.variantName);
     if (existing) return existing;
-    const bundle = buildWindProgramBundle(gl, shaderData);
+    const bundle = buildWindProgramBundle(gl, shaderData, this.vbo);
+    if (!bundle) return null;
     this.programs.set(shaderData.variantName, bundle);
     return bundle;
   }
@@ -477,12 +566,12 @@ export class WindParticleLayer implements maplibregl.CustomLayerInterface {
       const s = isUpper
         ? sampleUpperWindAt(this.grid, lat, lon, this.hourFloat)
         : sampleWindAt(this.grid, lat, lon, this.hourFloat);
-      if (s) {
+      if (s && Number.isFinite(s.u) && Number.isFinite(s.v) && Number.isFinite(s.speedMs)) {
         const cosLat = Math.max(0.22, Math.cos((lat * Math.PI) / 180));
         const mToMerc = 1 / (EARTH_CIRCUMFERENCE_M * cosLat);
         cx += s.u * mToMerc * stepScale * 0.022;
         cy -= s.v * mToMerc * stepScale * 0.022;
-        lastSpd = Math.min(1, s.speedMs / colorMax);
+        lastSpd = Math.min(1, s.speedMs / (colorMax || 1));
       }
     }
     this.speeds[i] = lastSpd;
@@ -550,7 +639,13 @@ export class WindParticleLayer implements maplibregl.CustomLayerInterface {
       const sample = isUpper
         ? sampleUpperWindAt(this.grid, lat, lon, this.hourFloat)
         : sampleWindAt(this.grid, lat, lon, this.hourFloat);
-      if (!sample || sample.speedMs < 0.25) {
+      if (
+        !sample ||
+        !Number.isFinite(sample.u) ||
+        !Number.isFinite(sample.v) ||
+        !Number.isFinite(sample.speedMs) ||
+        sample.speedMs < 0.25
+      ) {
         this.respawnParticle(i, minX, minY, maxX, maxY, stepScale, isUpper, false);
         continue;
       }
@@ -566,7 +661,7 @@ export class WindParticleLayer implements maplibregl.CustomLayerInterface {
       }
       this.trailX[headIdx] = nx;
       this.trailY[headIdx] = ny;
-      this.speeds[i] = Math.min(1, sample.speedMs / colorMax);
+      this.speeds[i] = Math.min(1, sample.speedMs / (colorMax || 1));
     }
   }
 
@@ -627,7 +722,7 @@ export class WindParticleLayer implements maplibregl.CustomLayerInterface {
     gl: WebGL2RenderingContext,
     args: maplibregl.CustomRenderMethodInput,
   ): void {
-    if (!this.enabled || !this.grid || !this.vbo || !this.map) {
+    if (!this.enabled || !this.grid || !this.vbo || !this.map || gl.isContextLost()) {
       return;
     }
 
@@ -652,7 +747,9 @@ export class WindParticleLayer implements maplibregl.CustomLayerInterface {
     if (!proj) return;
 
     const bundle = this.getOrCompileProgram(gl, args.shaderData);
+    if (!bundle) return;
     const canvas = gl.canvas as HTMLCanvasElement;
+    if (!canvas.width || !canvas.height) return;
     const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
 
     // Harmonize 3D streamline altitude with StormReliefLayer's adaptive vertical exaggeration
@@ -687,79 +784,84 @@ export class WindParticleLayer implements maplibregl.CustomLayerInterface {
       }
     }
 
-    gl.useProgram(bundle.program);
-    gl.disable(gl.STENCIL_TEST);
-    gl.disable(gl.CULL_FACE);
-    gl.colorMask(true, true, true, true);
-    gl.enable(gl.BLEND);
-    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    try {
+      gl.useProgram(bundle.program);
+      gl.disable(gl.STENCIL_TEST);
+      gl.disable(gl.CULL_FACE);
+      gl.colorMask(true, true, true, true);
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
 
-    if (pitchBlend > 0.05) {
-      gl.enable(gl.DEPTH_TEST);
-      gl.depthFunc(gl.LEQUAL);
-      gl.depthMask(false);
-    } else {
-      gl.disable(gl.DEPTH_TEST);
-    }
+      if (pitchBlend > 0.05) {
+        gl.enable(gl.DEPTH_TEST);
+        gl.depthFunc(gl.LEQUAL);
+        gl.depthMask(false);
+      } else {
+        gl.disable(gl.DEPTH_TEST);
+      }
 
-    uploadProjectionUniforms(gl, bundle.projLocs, proj);
-    gl.uniform2f(bundle.uResolution, canvas.width || 1, canvas.height || 1);
-    gl.uniform1f(bundle.uDpr, dpr);
-    gl.uniform1f(bundle.uElevLowM, elevLowM);
-    gl.uniform1f(bundle.uElevHighM, elevHighM);
-    gl.uniform1f(bundle.uIsDark, this.theme === 'dark' ? 1.0 : 0.0);
-    gl.uniform1f(bundle.uStacked, stacked ? 1.0 : 0.0);
+      uploadProjectionUniforms(gl, bundle.projLocs, proj);
+      gl.uniform2f(bundle.uResolution, canvas.width || 1, canvas.height || 1);
+      gl.uniform1f(bundle.uDpr, dpr);
+      gl.uniform1f(bundle.uElevLowM, elevLowM);
+      gl.uniform1f(bundle.uElevHighM, elevHighM);
+      gl.uniform1f(bundle.uIsDark, this.theme === 'dark' ? 1.0 : 0.0);
+      gl.uniform1f(bundle.uStacked, stacked ? 1.0 : 0.0);
 
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.vbo);
-    gl.bufferSubData(
-      gl.ARRAY_BUFFER,
-      0,
-      this.vertexData.subarray(0, vertCount * FLOATS_PER_VERTEX),
-    );
-
-    const stride = FLOATS_PER_VERTEX * 4;
-    gl.enableVertexAttribArray(bundle.aPos);
-    gl.vertexAttribPointer(bundle.aPos, 2, gl.FLOAT, false, stride, 0);
-    gl.enableVertexAttribArray(bundle.aOther);
-    gl.vertexAttribPointer(bundle.aOther, 2, gl.FLOAT, false, stride, 8);
-    gl.enableVertexAttribArray(bundle.aSide);
-    gl.vertexAttribPointer(bundle.aSide, 1, gl.FLOAT, false, stride, 16);
-    gl.enableVertexAttribArray(bundle.aProgress);
-    gl.vertexAttribPointer(bundle.aProgress, 1, gl.FLOAT, false, stride, 20);
-    gl.enableVertexAttribArray(bundle.aSpeed);
-    gl.vertexAttribPointer(bundle.aSpeed, 1, gl.FLOAT, false, stride, 24);
-    gl.enableVertexAttribArray(bundle.aLife);
-    gl.vertexAttribPointer(bundle.aLife, 1, gl.FLOAT, false, stride, 28);
-    gl.enableVertexAttribArray(bundle.aLayer);
-    gl.vertexAttribPointer(bundle.aLayer, 1, gl.FLOAT, false, stride, 32);
-
-    // Optional altitude-cued ground shadow pass underneath elevated 850 hPa / 250 hPa / Stacked Jet ribbons!
-    const hasElevatedShadow =
-      pitchBlend > 0.22 &&
-      (stacked || this.grid.altitude === '250hPa' || this.grid.altitude === '850hPa');
-    if (hasElevatedShadow) {
-      gl.uniform1f(bundle.uShadowPass, 1.0);
-      gl.uniform1f(bundle.uMinLayer, stacked ? 0.5 : -0.5);
-      gl.uniform1f(
-        bundle.uOpacity,
-        (this.theme === 'dark' ? 0.34 : 0.22) * pitchBlend,
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.vbo);
+      gl.bufferSubData(
+        gl.ARRAY_BUFFER,
+        0,
+        this.vertexData.subarray(0, vertCount * FLOATS_PER_VERTEX),
       );
+
+      if (bundle.vao) {
+        gl.bindVertexArray(bundle.vao);
+      } else {
+        bindWindAttribs(
+          gl,
+          bundle.aPos,
+          bundle.aOther,
+          bundle.aSide,
+          bundle.aProgress,
+          bundle.aSpeed,
+          bundle.aLife,
+          bundle.aLayer,
+        );
+      }
+
+      // Optional altitude-cued ground shadow pass underneath elevated 850 hPa / 250 hPa / Stacked Jet ribbons!
+      const hasElevatedShadow =
+        pitchBlend > 0.22 &&
+        (stacked || this.grid.altitude === '250hPa' || this.grid.altitude === '850hPa');
+      if (hasElevatedShadow) {
+        gl.uniform1f(bundle.uShadowPass, 1.0);
+        gl.uniform1f(bundle.uMinLayer, stacked ? 0.5 : -0.5);
+        gl.uniform1f(
+          bundle.uOpacity,
+          (this.theme === 'dark' ? 0.34 : 0.22) * pitchBlend,
+        );
+        gl.drawArrays(gl.TRIANGLES, 0, vertCount);
+      }
+
+      // Main luminous multi-altitude 3D wind ribbons pass
+      gl.uniform1f(bundle.uShadowPass, 0.0);
+      gl.uniform1f(bundle.uMinLayer, -0.5);
+      gl.uniform1f(bundle.uOpacity, this.theme === 'dark' ? 0.88 : 0.80);
       gl.drawArrays(gl.TRIANGLES, 0, vertCount);
+
+      if (!bundle.vao) {
+        if (bundle.aPos >= 0) gl.disableVertexAttribArray(bundle.aPos);
+        if (bundle.aOther >= 0) gl.disableVertexAttribArray(bundle.aOther);
+        if (bundle.aSide >= 0) gl.disableVertexAttribArray(bundle.aSide);
+        if (bundle.aProgress >= 0) gl.disableVertexAttribArray(bundle.aProgress);
+        if (bundle.aSpeed >= 0) gl.disableVertexAttribArray(bundle.aSpeed);
+        if (bundle.aLife >= 0) gl.disableVertexAttribArray(bundle.aLife);
+        if (bundle.aLayer >= 0) gl.disableVertexAttribArray(bundle.aLayer);
+      }
+    } finally {
+      resetCustomLayerGlState(gl);
     }
-
-    // Main luminous multi-altitude 3D wind ribbons pass
-    gl.uniform1f(bundle.uShadowPass, 0.0);
-    gl.uniform1f(bundle.uMinLayer, -0.5);
-    gl.uniform1f(bundle.uOpacity, this.theme === 'dark' ? 0.88 : 0.80);
-    gl.drawArrays(gl.TRIANGLES, 0, vertCount);
-
-    gl.depthMask(true);
-    gl.disableVertexAttribArray(bundle.aOther);
-    gl.disableVertexAttribArray(bundle.aSide);
-    gl.disableVertexAttribArray(bundle.aProgress);
-    gl.disableVertexAttribArray(bundle.aSpeed);
-    gl.disableVertexAttribArray(bundle.aLife);
-    gl.disableVertexAttribArray(bundle.aLayer);
 
     if (!document.hidden) {
       this.map.triggerRepaint();

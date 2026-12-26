@@ -1,6 +1,10 @@
 import * as maplibregl from 'maplibre-gl';
 import { buildLut, getMomentColorSpec } from '../data/palettes';
-import { linkProgramStrict } from '../map/projectionUniforms';
+import {
+  resetCustomLayerGlState,
+  safeLinkProgram,
+  withSavedSetupGlState,
+} from '../map/projectionUniforms';
 import { collectSweepsForCrossSection } from './crossSection';
 import { readSliceGate } from './level2Parser';
 import { computeBeamHeightM } from './polarMath';
@@ -26,9 +30,9 @@ const VOL_HALF_SPAN_M = 210_000; // +-210 km around the radar dome
 const VOL_MAX_ALT_M = 18_500; // 0..18.5 km MSL (~60.7 kft)
 const MAX_CACHED_VOLUMES = 8; // <= 13.5 MB VRAM across an entire 8-scan animated 3D storm loop
 
-// 12 triangles (36 verts) of box [-1,1] x [-1,1] x [0,1] with outward CCW winding
-// Drawn with front-face culling (gl.cullFace(gl.FRONT)) so back faces always rasterize
-// seamlessly even when the camera flies directly inside the storm volume!
+// 12 triangles (36 verts) of box [-1,1] x [-1,1] x [0,1].
+// In our left-handed (East, South, Up) local box basis, culling BACK (`gl.cullFace(gl.BACK)`)
+// rasterizes only the far interior faces so rays march cleanly even when flying inside the storm!
 const BOX_VERTS = new Float32Array([
   // Top face (z = 1)
   -1, -1, 1,  1, -1, 1,  1,  1, 1,
@@ -242,7 +246,6 @@ export interface VolumetricLoopInput {
 
 interface CachedVolumeTex {
   tex: WebGLTexture;
-  tiltCount: number;
 }
 
 // Column-major 4x4 matrix multiply (Float64 for full precision at high zoom)
@@ -321,9 +324,15 @@ function buildVoxelGrid(
   stationElevationM: number,
   moment: SingleSiteProduct,
   palette: PaletteId,
-): { data: Uint8Array; tiltCount: number } | null {
+): Uint8Array | null {
   const texMoment: SingleSiteProduct = moment === 'SRV' ? 'VEL' : moment;
-  const sweeps = collectSweepsForCrossSection(volume, texMoment);
+  const sweeps = collectSweepsForCrossSection(volume, texMoment).filter(
+    (s) =>
+      s.slice.gateCount > 0 &&
+      s.slice.gateSizeM > 0 &&
+      s.tilt.radialCount > 0 &&
+      s.tilt.azimuths.length > 0,
+  );
   if (sweeps.length === 0) return null;
 
   const spec = getMomentColorSpec(texMoment, palette);
@@ -343,7 +352,7 @@ function buildVoxelGrid(
 
     const table = new Int32Array(AZ_BINS);
     const az = tilt.azimuths;
-    const rCount = tilt.radialCount;
+    const rCount = Math.min(tilt.radialCount, az.length);
     let rPtr = 0;
     for (let bin = 0; bin < AZ_BINS; bin++) {
       const targetAz = (bin + 0.5) * (360 / AZ_BINS);
@@ -428,7 +437,7 @@ function buildVoxelGrid(
 
           if (v0Ok && v1Ok) {
             const gap = Math.max(1, h1 - h0);
-            const w = (altM - h0) / gap;
+            const w = Math.max(0, Math.min(1, (altM - h0) / gap));
             val = v0 + (v1 - v0) * w;
           } else if (v0Ok) {
             const gap = Math.max(1, h1 - h0);
@@ -451,7 +460,7 @@ function buildVoxelGrid(
     }
   }
 
-  return { data: voxels, tiltCount: sCount };
+  return voxels;
 }
 
 /**
@@ -474,6 +483,7 @@ export class VolumetricRadarLayer implements maplibregl.CustomLayerInterface {
   private map: maplibregl.Map | null = null;
   private gl: WebGL2RenderingContext | null = null;
   private program: WebGLProgram | null = null;
+  private boxVao: WebGLVertexArrayObject | null = null;
   private boxBuf: WebGLBuffer | null = null;
   private lutTex: WebGLTexture | null = null;
   private volCache = new Map<string, CachedVolumeTex>();
@@ -521,7 +531,7 @@ export class VolumetricRadarLayer implements maplibregl.CustomLayerInterface {
   }
 
   clearCache(): void {
-    if (this.gl) {
+    if (this.gl && !this.gl.isContextLost()) {
       for (const entry of this.volCache.values()) {
         this.gl.deleteTexture(entry.tex);
       }
@@ -529,52 +539,102 @@ export class VolumetricRadarLayer implements maplibregl.CustomLayerInterface {
     this.volCache.clear();
   }
 
-  onAdd(map: maplibregl.Map, gl: WebGL2RenderingContext): void {
-    this.map = map;
-    this.gl = gl;
-
-    const program = linkProgramStrict(
-      gl,
-      VERTEX_SHADER_300,
-      FRAGMENT_SHADER_300,
-      'VolumetricRadar3D',
-    );
-    this.program = program;
-    this.aBoxPos = gl.getAttribLocation(program, 'a_boxPos');
-    this.uBoxToClip = gl.getUniformLocation(program, 'u_boxToClip');
-    this.uClipToBox = gl.getUniformLocation(program, 'u_clipToBox');
-    this.uViewport = gl.getUniformLocation(program, 'u_viewport');
-    this.uVolTexA = gl.getUniformLocation(program, 'u_volTexA');
-    this.uVolTexB = gl.getUniformLocation(program, 'u_volTexB');
-    this.uLutTex = gl.getUniformLocation(program, 'u_lutTex');
-    this.uMix = gl.getUniformLocation(program, 'u_mix');
-    this.uCutoffNorm = gl.getUniformLocation(program, 'u_cutoffNorm');
-    this.uDensity = gl.getUniformLocation(program, 'u_density');
-    this.uOpacity = gl.getUniformLocation(program, 'u_opacity');
-    this.uMomentMode = gl.getUniformLocation(program, 'u_momentMode');
-    this.uSrv = gl.getUniformLocation(program, 'u_srv');
-    this.uSteps = gl.getUniformLocation(program, 'u_steps');
-
-    this.boxBuf = gl.createBuffer();
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.boxBuf);
-    gl.bufferData(gl.ARRAY_BUFFER, BOX_VERTS, gl.STATIC_DRAW);
-
-    this.lutTex = gl.createTexture();
-    this.cachedLutKey = '';
+  private disposeGlResources(gl: WebGL2RenderingContext): void {
+    if (!gl.isContextLost()) {
+      for (const entry of this.volCache.values()) {
+        gl.deleteTexture(entry.tex);
+      }
+      if (this.boxVao) gl.deleteVertexArray(this.boxVao);
+      if (this.program) gl.deleteProgram(this.program);
+      if (this.boxBuf) gl.deleteBuffer(this.boxBuf);
+      if (this.lutTex) gl.deleteTexture(this.lutTex);
+    }
     this.volCache.clear();
-  }
-
-  onRemove(_map: maplibregl.Map, gl: WebGL2RenderingContext): void {
-    this.clearCache();
-    if (this.program) gl.deleteProgram(this.program);
-    if (this.boxBuf) gl.deleteBuffer(this.boxBuf);
-    if (this.lutTex) gl.deleteTexture(this.lutTex);
+    this.boxVao = null;
     this.program = null;
     this.boxBuf = null;
     this.lutTex = null;
+    this.aBoxPos = -1;
+    this.cachedLutKey = '';
+  }
+
+  onAdd(map: maplibregl.Map, gl: WebGL2RenderingContext): void {
+    if (this.gl === gl) {
+      this.disposeGlResources(gl);
+    } else {
+      this.volCache.clear();
+      this.boxVao = null;
+      this.program = null;
+      this.boxBuf = null;
+      this.lutTex = null;
+      this.aBoxPos = -1;
+      this.cachedLutKey = '';
+    }
+    this.map = map;
+    this.gl = gl;
+
+    if (gl.isContextLost()) return;
+
+    withSavedSetupGlState(gl, () => {
+      const program = safeLinkProgram(
+        gl,
+        VERTEX_SHADER_300,
+        FRAGMENT_SHADER_300,
+        'VolumetricRadar3D',
+      );
+      if (!program) return;
+
+      const boxBuf = gl.createBuffer();
+      const lutTex = gl.createTexture();
+      if (!boxBuf || !lutTex) {
+        gl.deleteProgram(program);
+        if (boxBuf) gl.deleteBuffer(boxBuf);
+        if (lutTex) gl.deleteTexture(lutTex);
+        return;
+      }
+
+      this.program = program;
+      this.aBoxPos = gl.getAttribLocation(program, 'a_boxPos');
+      this.uBoxToClip = gl.getUniformLocation(program, 'u_boxToClip');
+      this.uClipToBox = gl.getUniformLocation(program, 'u_clipToBox');
+      this.uViewport = gl.getUniformLocation(program, 'u_viewport');
+      this.uVolTexA = gl.getUniformLocation(program, 'u_volTexA');
+      this.uVolTexB = gl.getUniformLocation(program, 'u_volTexB');
+      this.uLutTex = gl.getUniformLocation(program, 'u_lutTex');
+      this.uMix = gl.getUniformLocation(program, 'u_mix');
+      this.uCutoffNorm = gl.getUniformLocation(program, 'u_cutoffNorm');
+      this.uDensity = gl.getUniformLocation(program, 'u_density');
+      this.uOpacity = gl.getUniformLocation(program, 'u_opacity');
+      this.uMomentMode = gl.getUniformLocation(program, 'u_momentMode');
+      this.uSrv = gl.getUniformLocation(program, 'u_srv');
+      this.uSteps = gl.getUniformLocation(program, 'u_steps');
+
+      this.boxBuf = boxBuf;
+      gl.bindBuffer(gl.ARRAY_BUFFER, boxBuf);
+      gl.bufferData(gl.ARRAY_BUFFER, BOX_VERTS, gl.STATIC_DRAW);
+
+      const vao = gl.createVertexArray();
+      if (vao) {
+        gl.bindVertexArray(vao);
+        gl.bindBuffer(gl.ARRAY_BUFFER, boxBuf);
+        if (this.aBoxPos >= 0) {
+          gl.enableVertexAttribArray(this.aBoxPos);
+          gl.vertexAttribPointer(this.aBoxPos, 3, gl.FLOAT, false, 0, 0);
+        }
+        gl.bindVertexArray(null);
+        this.boxVao = vao;
+      }
+
+      this.lutTex = lutTex;
+      this.cachedLutKey = '';
+      this.volCache.clear();
+    });
+  }
+
+  onRemove(_map: maplibregl.Map, gl: WebGL2RenderingContext): void {
+    this.disposeGlResources(gl);
     this.gl = null;
     this.map = null;
-    this.cachedLutKey = '';
   }
 
   private ensureLutTexture(
@@ -582,7 +642,7 @@ export class VolumetricRadarLayer implements maplibregl.CustomLayerInterface {
     moment: SingleSiteProduct,
     palette: PaletteId,
   ): void {
-    if (!this.lutTex) return;
+    if (!this.lutTex || gl.isContextLost()) return;
     const key = `${moment}|${palette}`;
     if (key === this.cachedLutKey) return;
 
@@ -593,6 +653,7 @@ export class VolumetricRadarLayer implements maplibregl.CustomLayerInterface {
     gl.bindTexture(gl.TEXTURE_2D, this.lutTex);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 256, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, lut);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
@@ -607,6 +668,7 @@ export class VolumetricRadarLayer implements maplibregl.CustomLayerInterface {
     moment: SingleSiteProduct,
     palette: PaletteId,
   ): CachedVolumeTex | null {
+    if (gl.isContextLost()) return null;
     const texMoment = moment === 'SRV' ? 'VEL' : moment;
     const spec = getMomentColorSpec(texMoment, palette);
     const key = `${volume.scanKey}|${texMoment}|${spec.minVal}:${spec.maxVal}`;
@@ -617,8 +679,8 @@ export class VolumetricRadarLayer implements maplibregl.CustomLayerInterface {
       return existing;
     }
 
-    const built = buildVoxelGrid(volume, stationElevationM, moment, palette);
-    if (!built) return null;
+    const voxels = buildVoxelGrid(volume, stationElevationM, moment, palette);
+    if (!voxels) return null;
 
     const tex = gl.createTexture();
     if (!tex) return null;
@@ -636,15 +698,17 @@ export class VolumetricRadarLayer implements maplibregl.CustomLayerInterface {
       0,
       gl.RED,
       gl.UNSIGNED_BYTE,
-      built.data,
+      voxels,
     );
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
     gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_R, gl.CLAMP_TO_EDGE);
+    gl.bindTexture(gl.TEXTURE_3D, null);
 
-    const entry: CachedVolumeTex = { tex, tiltCount: built.tiltCount };
+    const entry: CachedVolumeTex = { tex };
     this.volCache.set(key, entry);
 
     while (this.volCache.size > MAX_CACHED_VOLUMES) {
@@ -747,7 +811,14 @@ export class VolumetricRadarLayer implements maplibregl.CustomLayerInterface {
     gl: WebGL2RenderingContext,
     args: maplibregl.CustomRenderMethodInput,
   ): void {
-    if (!this.visible || !this.currentInput || !this.program || !this.boxBuf) {
+    if (
+      !this.visible ||
+      !this.currentInput ||
+      !this.program ||
+      !this.boxBuf ||
+      !this.lutTex ||
+      gl.isContextLost()
+    ) {
       return;
     }
 
@@ -755,108 +826,132 @@ export class VolumetricRadarLayer implements maplibregl.CustomLayerInterface {
     if (!proj) return;
 
     const input = this.currentInput;
-    this.ensureLutTexture(gl, input.moment, input.palette);
-
-    const volA = this.getOrUploadVolumeTexture(
-      gl,
-      input.volumeA,
-      input.stationElevationM,
-      input.moment,
-      input.palette,
-    );
-    if (!volA) return;
-
-    const useDual = Boolean(input.volumeB && input.mix > 0.001);
-    const volB =
-      useDual && input.volumeB
-        ? this.getOrUploadVolumeTexture(
-            gl,
-            input.volumeB,
-            input.stationElevationM,
-            input.moment,
-            input.palette,
-          )
-        : null;
-
-    const boxToClip = this.computeBoxToClipMatrix(input, proj);
-    const clipToBox = mat4Invert64(boxToClip);
-    if (!clipToBox) return;
-
-    for (let i = 0; i < 16; i++) {
-      this.boxToClipF32[i] = boxToClip[i];
-      this.clipToBoxF32[i] = clipToBox[i];
+    if (!Number.isFinite(input.stationLat) || !Number.isFinite(input.stationLon)) {
+      return;
     }
 
     const canvas = gl.canvas as HTMLCanvasElement;
-    const isCompact = (canvas.clientWidth || window.innerWidth) < 760;
+    if (!canvas.width || !canvas.height) return;
 
-    // Normalize cutoff dBZ into the active moment's [0..1] LUT space
-    const momentMode =
-      input.moment === 'REF'
-        ? 0.0
-        : input.moment === 'VEL' || input.moment === 'SRV'
-          ? 1.0
-          : 2.0;
-    const refSpec = getMomentColorSpec('REF', input.palette);
-    const cutoffNorm = Math.max(
-      0,
-      Math.min(0.92, (input.cutoffDbz - refSpec.minVal) / (refSpec.maxVal - refSpec.minVal || 75)),
-    );
+    try {
+      this.ensureLutTexture(gl, input.moment, input.palette);
 
-    gl.useProgram(this.program);
-    gl.disable(gl.DEPTH_TEST);
-    gl.depthMask(false);
-    gl.disable(gl.STENCIL_TEST);
-    gl.enable(gl.BLEND);
-    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-    // In our left-handed (East, South, Up) local box basis, outward-facing triangles wind CW (BACK)
-    // and inward-facing far triangles wind CCW (FRONT). Culling BACK renders only the far faces,
-    // launching exactly one ray per pixel even when the camera flies directly inside the storm cloud!
-    gl.enable(gl.CULL_FACE);
-    gl.cullFace(gl.BACK);
+      const volA = this.getOrUploadVolumeTexture(
+        gl,
+        input.volumeA,
+        input.stationElevationM,
+        input.moment,
+        input.palette,
+      );
+      if (!volA) return;
 
-    gl.uniformMatrix4fv(this.uBoxToClip, false, this.boxToClipF32);
-    gl.uniformMatrix4fv(this.uClipToBox, false, this.clipToBoxF32);
-    gl.uniform2f(this.uViewport, canvas.width || 1, canvas.height || 1);
-    gl.uniform1f(this.uMix, volB ? Math.max(0, Math.min(1, input.mix)) : 0);
-    gl.uniform1f(this.uCutoffNorm, cutoffNorm);
-    gl.uniform1f(this.uDensity, Math.max(0.35, Math.min(1.6, input.density)));
-    gl.uniform1f(this.uOpacity, Math.max(0.15, Math.min(1.0, input.opacity)));
-    gl.uniform1f(this.uMomentMode, momentMode);
-    gl.uniform1f(this.uSteps, isCompact ? 48 : 68);
+      const useDual = Boolean(input.volumeB && input.mix > 0.001);
+      const volB =
+        useDual && input.volumeB
+          ? this.getOrUploadVolumeTexture(
+              gl,
+              input.volumeB,
+              input.stationElevationM,
+              input.moment,
+              input.palette,
+            )
+          : null;
 
-    if (input.moment === 'SRV' && input.stormMotion && input.stormMotion.speedKt > 0) {
-      const spec = getMomentColorSpec('SRV', input.palette);
-      const span = spec.maxVal - spec.minVal || 110;
-      const speedNorm = (input.stormMotion.speedKt * KT_TO_MS) / span;
-      const motionToRad = ((input.stormMotion.fromDeg + 180) % 360) * DEG2RAD;
-      gl.uniform2f(this.uSrv, speedNorm, motionToRad);
-    } else {
-      gl.uniform2f(this.uSrv, 0.0, 0.0);
+      const boxToClip = this.computeBoxToClipMatrix(input, proj);
+      const clipToBox = mat4Invert64(boxToClip);
+      if (!clipToBox) return;
+
+      for (let i = 0; i < 16; i++) {
+        this.boxToClipF32[i] = boxToClip[i];
+        this.clipToBoxF32[i] = clipToBox[i];
+      }
+
+      const fallbackWidth = typeof window !== 'undefined' ? window.innerWidth : 1024;
+      const isCompact = (canvas.clientWidth || fallbackWidth) < 760;
+
+      // Normalize cutoff dBZ into the active moment's [0..1] LUT space
+      const momentMode =
+        input.moment === 'REF'
+          ? 0.0
+          : input.moment === 'VEL' || input.moment === 'SRV'
+            ? 1.0
+            : 2.0;
+      const refSpec = getMomentColorSpec('REF', input.palette);
+      const safeCutoff = Number.isFinite(input.cutoffDbz) ? input.cutoffDbz : 15;
+      const cutoffNorm = Math.max(
+        0,
+        Math.min(0.92, (safeCutoff - refSpec.minVal) / (refSpec.maxVal - refSpec.minVal || 75)),
+      );
+      const safeDensity = Number.isFinite(input.density) ? input.density : 1.0;
+      const safeOpacity = Number.isFinite(input.opacity) ? input.opacity : 0.85;
+      const safeMix = Number.isFinite(input.mix) ? input.mix : 0;
+
+      gl.useProgram(this.program);
+      gl.disable(gl.DEPTH_TEST);
+      gl.depthMask(false);
+      gl.disable(gl.STENCIL_TEST);
+      gl.colorMask(true, true, true, true);
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+      // In our left-handed (East, South, Up) local box basis, outward-facing triangles wind CW (BACK)
+      // and inward-facing far triangles wind CCW (FRONT). Culling BACK renders only the far faces,
+      // launching exactly one ray per pixel even when the camera flies directly inside the storm cloud!
+      gl.enable(gl.CULL_FACE);
+      gl.cullFace(gl.BACK);
+
+      gl.uniformMatrix4fv(this.uBoxToClip, false, this.boxToClipF32);
+      gl.uniformMatrix4fv(this.uClipToBox, false, this.clipToBoxF32);
+      gl.uniform2f(this.uViewport, canvas.width, canvas.height);
+      gl.uniform1f(this.uMix, volB ? Math.max(0, Math.min(1, safeMix)) : 0);
+      gl.uniform1f(this.uCutoffNorm, cutoffNorm);
+      gl.uniform1f(this.uDensity, Math.max(0.35, Math.min(1.6, safeDensity)));
+      gl.uniform1f(this.uOpacity, Math.max(0.15, Math.min(1.0, safeOpacity)));
+      gl.uniform1f(this.uMomentMode, momentMode);
+      gl.uniform1f(this.uSteps, isCompact ? 48 : 68);
+
+      if (input.moment === 'SRV' && input.stormMotion && input.stormMotion.speedKt > 0) {
+        const spec = getMomentColorSpec('SRV', input.palette);
+        const span = spec.maxVal - spec.minVal || 110;
+        const speedNorm = (input.stormMotion.speedKt * KT_TO_MS) / span;
+        const motionToRad = ((input.stormMotion.fromDeg + 180) % 360) * DEG2RAD;
+        gl.uniform2f(this.uSrv, speedNorm, motionToRad);
+      } else {
+        gl.uniform2f(this.uSrv, 0.0, 0.0);
+      }
+
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_3D, volA.tex);
+      gl.uniform1i(this.uVolTexA, 0);
+
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_3D, (volB ?? volA).tex);
+      gl.uniform1i(this.uVolTexB, 1);
+
+      gl.activeTexture(gl.TEXTURE2);
+      gl.bindTexture(gl.TEXTURE_2D, this.lutTex);
+      gl.uniform1i(this.uLutTex, 2);
+
+      if (this.boxVao) {
+        gl.bindVertexArray(this.boxVao);
+      } else if (this.aBoxPos >= 0) {
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.boxBuf);
+        gl.enableVertexAttribArray(this.aBoxPos);
+        gl.vertexAttribPointer(this.aBoxPos, 3, gl.FLOAT, false, 0, 0);
+      }
+
+      gl.drawArrays(gl.TRIANGLES, 0, 36);
+
+      if (!this.boxVao && this.aBoxPos >= 0) {
+        gl.disableVertexAttribArray(this.aBoxPos);
+      }
+    } finally {
+      if (!gl.isContextLost()) {
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_3D, null);
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_3D, null);
+      }
+      resetCustomLayerGlState(gl);
     }
-
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_3D, volA.tex);
-    gl.uniform1i(this.uVolTexA, 0);
-
-    gl.activeTexture(gl.TEXTURE1);
-    gl.bindTexture(gl.TEXTURE_3D, (volB ?? volA).tex);
-    gl.uniform1i(this.uVolTexB, 1);
-
-    gl.activeTexture(gl.TEXTURE2);
-    gl.bindTexture(gl.TEXTURE_2D, this.lutTex);
-    gl.uniform1i(this.uLutTex, 2);
-
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.boxBuf);
-    gl.enableVertexAttribArray(this.aBoxPos);
-    gl.vertexAttribPointer(this.aBoxPos, 3, gl.FLOAT, false, 0, 0);
-
-    gl.drawArrays(gl.TRIANGLES, 0, 36);
-
-    // Restore clean GL state for MapLibre's remaining passes
-    gl.disableVertexAttribArray(this.aBoxPos);
-    gl.disable(gl.CULL_FACE);
-    gl.cullFace(gl.BACK);
-    gl.activeTexture(gl.TEXTURE0);
   }
 }

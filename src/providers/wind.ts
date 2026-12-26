@@ -1,3 +1,4 @@
+import { fetchWithTimeout, safeParseJson } from '../utils/fetchWithTimeout';
 import type { WindAltitude, WindGrid } from '../types/radar';
 
 export interface WindAltitudeMeta {
@@ -60,6 +61,30 @@ const GRID_TTL_MS = 30 * 60 * 1000; // 30-minute client cache
 const MAX_CACHED_GRIDS = 12;
 
 const windGridCache = new Map<string, WindGrid>();
+const windGridInflight = new Map<
+  string,
+  { token: object; promise: Promise<WindGrid>; signal?: AbortSignal }
+>();
+let windBackoffUntilMs = 0;
+
+function promoteWindCache(key: string, grid: WindGrid): void {
+  windGridCache.delete(key);
+  windGridCache.set(key, grid);
+}
+
+function pruneWindCache(): void {
+  const now = Date.now();
+  for (const [k, g] of windGridCache.entries()) {
+    if (now - g.fetchedAtMs > GRID_TTL_MS * 2) {
+      windGridCache.delete(k);
+    }
+  }
+  while (windGridCache.size > MAX_CACHED_GRIDS) {
+    const oldest = windGridCache.keys().next().value;
+    if (!oldest) break;
+    windGridCache.delete(oldest);
+  }
+}
 
 function snapFloor(val: number, step: number): number {
   return Math.floor(val / step) * step;
@@ -117,32 +142,60 @@ export async function fetchWindGrid(
   altitude: WindAltitude,
   signal?: AbortSignal,
 ): Promise<WindGrid> {
+  const safeVp: GeoViewport = {
+    west: Number.isFinite(viewport?.west) ? viewport.west : -130,
+    south: Number.isFinite(viewport?.south) ? viewport.south : 22,
+    east: Number.isFinite(viewport?.east) ? viewport.east : -64,
+    north: Number.isFinite(viewport?.north) ? viewport.north : 52,
+  };
+
   // Check if any cached grid already covers this viewport & altitude cleanly
-  for (const cached of windGridCache.values()) {
-    if (windGridCoversViewport(cached, viewport, altitude)) {
+  for (const [key, cached] of windGridCache.entries()) {
+    if (windGridCoversViewport(cached, safeVp, altitude)) {
+      promoteWindCache(key, cached);
       return cached;
     }
   }
 
-  const rawSpanLon = Math.min(155, Math.max(4, viewport.east - viewport.west));
-  const rawSpanLat = Math.min(110, Math.max(3, viewport.north - viewport.south));
-  const centerLon = Math.max(-175, Math.min(175, (viewport.west + viewport.east) / 2));
-  const centerLat = Math.max(-72, Math.min(72, (viewport.south + viewport.north) / 2));
+  const rawSpanLon = Math.min(155, Math.max(4, safeVp.east - safeVp.west));
+  const rawSpanLat = Math.min(110, Math.max(3, safeVp.north - safeVp.south));
+  const centerLon = Math.max(-175, Math.min(175, (safeVp.west + safeVp.east) / 2));
+  const centerLat = Math.max(-72, Math.min(72, (safeVp.south + safeVp.north) / 2));
 
   const padLon = rawSpanLon * 0.35;
   const padLat = rawSpanLat * 0.35;
 
   // Snap to coarse degree boundaries (2° local, 4° continental) for clean cache reuse
   const snapStep = rawSpanLon > 24 ? 4 : 2;
-  const west = Math.max(-178, snapFloor(centerLon - rawSpanLon / 2 - padLon, snapStep));
-  const east = Math.min(178, snapCeil(centerLon + rawSpanLon / 2 + padLon, snapStep));
-  const south = Math.max(-76, snapFloor(centerLat - rawSpanLat / 2 - padLat, snapStep));
-  const north = Math.min(76, snapCeil(centerLat + rawSpanLat / 2 + padLat, snapStep));
+  let west = Math.max(-178, snapFloor(centerLon - rawSpanLon / 2 - padLon, snapStep));
+  let east = Math.min(178, snapCeil(centerLon + rawSpanLon / 2 + padLon, snapStep));
+  let south = Math.max(-76, snapFloor(centerLat - rawSpanLat / 2 - padLat, snapStep));
+  let north = Math.min(76, snapCeil(centerLat + rawSpanLat / 2 + padLat, snapStep));
+  if (east <= west) {
+    west = Math.max(-178, west - snapStep);
+    east = Math.min(178, west + snapStep * 2);
+  }
+  if (north <= south) {
+    south = Math.max(-76, south - snapStep);
+    north = Math.min(76, south + snapStep * 2);
+  }
 
   const cacheKey = `${altitude}|${west}|${south}|${east}|${north}`;
   const exactHit = windGridCache.get(cacheKey);
   if (exactHit && Date.now() - exactHit.fetchedAtMs <= GRID_TTL_MS) {
+    promoteWindCache(cacheKey, exactHit);
     return exactHit;
+  }
+
+  // Respect good-neighbor backoff after upstream HTTP 429 / 5xx responses
+  if (Date.now() < windBackoffUntilMs) {
+    if (exactHit) return exactHit;
+    throw new Error('Open-Meteo wind grid temporarily backing off');
+  }
+
+  const existing = windGridInflight.get(cacheKey);
+  if (existing && !existing.signal?.aborted) {
+    return existing.promise;
   }
 
   const lats: string[] = [];
@@ -191,148 +244,212 @@ export async function fetchWindGrid(
     params.set('current', 'pressure_msl');
   }
 
-  const res = await fetch(`https://api.open-meteo.com/v1/forecast?${params.toString()}`, {
-    signal,
-  });
-  if (!res.ok) {
-    throw new Error(`Open-Meteo wind grid HTTP ${res.status}`);
-  }
-
-  const raw = (await res.json()) as OpenMeteoWindPoint | OpenMeteoWindPoint[];
-  const points = Array.isArray(raw) ? raw : [raw];
-  const cellCount = GRID_ROWS * GRID_COLS;
-  const u = new Float32Array(FORECAST_HOURS * cellCount);
-  const v = new Float32Array(FORECAST_HOURS * cellCount);
-  const separate10m = primaryAltKey !== '10m';
-  const u10 = separate10m ? new Float32Array(FORECAST_HOURS * cellCount) : u;
-  const v10 = separate10m ? new Float32Array(FORECAST_HOURS * cellCount) : v;
-  if (separate10m) {
-    u10.fill(Number.NaN);
-    v10.fill(Number.NaN);
-  }
-  const u700 = new Float32Array(FORECAST_HOURS * cellCount);
-  const v700 = new Float32Array(FORECAST_HOURS * cellCount);
-  const u500 = new Float32Array(FORECAST_HOURS * cellCount);
-  const v500 = new Float32Array(FORECAST_HOURS * cellCount);
-  u700.fill(Number.NaN);
-  v700.fill(Number.NaN);
-  u500.fill(Number.NaN);
-  v500.fill(Number.NaN);
-  const uUpper = isStacked ? new Float32Array(FORECAST_HOURS * cellCount) : undefined;
-  const vUpper = isStacked ? new Float32Array(FORECAST_HOURS * cellCount) : undefined;
-  const pressureHpa = new Float32Array(FORECAST_HOURS * cellCount);
-  pressureHpa.fill(Number.NaN);
-  let maxSpeedMs = 4;
-  let maxSpeedUpperMs = 12;
-
-  for (let idx = 0; idx < Math.min(points.length, cellCount); idx++) {
-    const pt = points[idx];
-    const hSpeeds = pt.hourly?.[speedKey] ?? [];
-    const hDirs = pt.hourly?.[dirKey] ?? [];
-    const h10Spd = separate10m ? (pt.hourly?.wind_speed_10m ?? []) : [];
-    const h10Dir = separate10m ? (pt.hourly?.wind_direction_10m ?? []) : [];
-    const h700Spd = pt.hourly?.wind_speed_700hPa ?? [];
-    const h700Dir = pt.hourly?.wind_direction_700hPa ?? [];
-    const h500Spd = pt.hourly?.wind_speed_500hPa ?? [];
-    const h500Dir = pt.hourly?.wind_direction_500hPa ?? [];
-    const hUpperSpeeds = isStacked ? (pt.hourly?.wind_speed_250hPa ?? []) : [];
-    const hUpperDirs = isStacked ? (pt.hourly?.wind_direction_250hPa ?? []) : [];
-    const hPress = pt.hourly?.pressure_msl ?? [];
-
-    for (let h = 0; h < FORECAST_HOURS; h++) {
-      const offset = h * cellCount + idx;
-      let pVal = hPress[h];
-      if (h === 0 && typeof pt.current?.pressure_msl === 'number' && !Number.isNaN(pt.current.pressure_msl)) {
-        pVal = pt.current.pressure_msl;
-      }
-      if (typeof pVal === 'number' && Number.isFinite(pVal) && pVal > 850 && pVal < 1090) {
-        pressureHpa[offset] = pVal;
+  const token = {};
+  const task = (async (): Promise<WindGrid> => {
+    try {
+      const res = await fetchWithTimeout(
+        `https://api.open-meteo.com/v1/forecast?${params.toString()}`,
+        { signal },
+        12_000,
+      );
+      if (!res.ok) {
+        if (res.status === 429) {
+          windBackoffUntilMs = Date.now() + 45_000;
+        } else if (res.status >= 500) {
+          windBackoffUntilMs = Date.now() + 12_000;
+        }
+        throw new Error(`Open-Meteo wind grid HTTP ${res.status}`);
       }
 
-      let spd = hSpeeds[h];
-      let dir = hDirs[h];
-      if (h === 0 && primaryAltKey === '10m' && pt.current?.wind_speed_10m != null) {
-        spd = pt.current.wind_speed_10m;
-        dir = pt.current.wind_direction_10m ?? dir;
+      const raw = await safeParseJson<OpenMeteoWindPoint | OpenMeteoWindPoint[]>(res);
+      if (!raw || typeof raw !== 'object') {
+        throw new Error('Malformed Open-Meteo wind grid payload');
       }
-      if (typeof spd === 'number' && typeof dir === 'number' && !Number.isNaN(spd)) {
-        if (spd > maxSpeedMs) maxSpeedMs = spd;
-        // Meteorological direction is where wind blows FROM (0° = North -> blows southward -v)
-        const rad = (dir * Math.PI) / 180;
-        u[offset] = -spd * Math.sin(rad);
-        v[offset] = -spd * Math.cos(rad);
-      }
-
+      const points = Array.isArray(raw) ? raw : [raw];
+      const cellCount = GRID_ROWS * GRID_COLS;
+      const u = new Float32Array(FORECAST_HOURS * cellCount);
+      const v = new Float32Array(FORECAST_HOURS * cellCount);
+      const separate10m = primaryAltKey !== '10m';
+      const u10 = separate10m ? new Float32Array(FORECAST_HOURS * cellCount) : u;
+      const v10 = separate10m ? new Float32Array(FORECAST_HOURS * cellCount) : v;
       if (separate10m) {
-        const s10 = h10Spd[h];
-        const d10 = h10Dir[h];
-        if (typeof s10 === 'number' && typeof d10 === 'number' && Number.isFinite(s10) && Number.isFinite(d10)) {
-          const r10 = (d10 * Math.PI) / 180;
-          u10[offset] = -s10 * Math.sin(r10);
-          v10[offset] = -s10 * Math.cos(r10);
+        u10.fill(Number.NaN);
+        v10.fill(Number.NaN);
+      }
+      const u700 = new Float32Array(FORECAST_HOURS * cellCount);
+      const v700 = new Float32Array(FORECAST_HOURS * cellCount);
+      const u500 = new Float32Array(FORECAST_HOURS * cellCount);
+      const v500 = new Float32Array(FORECAST_HOURS * cellCount);
+      u700.fill(Number.NaN);
+      v700.fill(Number.NaN);
+      u500.fill(Number.NaN);
+      v500.fill(Number.NaN);
+      const uUpper = isStacked ? new Float32Array(FORECAST_HOURS * cellCount) : undefined;
+      const vUpper = isStacked ? new Float32Array(FORECAST_HOURS * cellCount) : undefined;
+      const pressureHpa = new Float32Array(FORECAST_HOURS * cellCount);
+      pressureHpa.fill(Number.NaN);
+      let maxSpeedMs = 4;
+      let maxSpeedUpperMs = 12;
+
+      for (let idx = 0; idx < Math.min(points.length, cellCount); idx++) {
+        const pt = points[idx];
+        if (!pt || typeof pt !== 'object') continue;
+        const hObj = pt.hourly && typeof pt.hourly === 'object' ? pt.hourly : {};
+        const hSpeeds = Array.isArray(hObj[speedKey]) ? hObj[speedKey] : [];
+        const hDirs = Array.isArray(hObj[dirKey]) ? hObj[dirKey] : [];
+        const h10Spd = separate10m && Array.isArray(hObj.wind_speed_10m) ? hObj.wind_speed_10m : [];
+        const h10Dir =
+          separate10m && Array.isArray(hObj.wind_direction_10m) ? hObj.wind_direction_10m : [];
+        const h700Spd = Array.isArray(hObj.wind_speed_700hPa) ? hObj.wind_speed_700hPa : [];
+        const h700Dir = Array.isArray(hObj.wind_direction_700hPa) ? hObj.wind_direction_700hPa : [];
+        const h500Spd = Array.isArray(hObj.wind_speed_500hPa) ? hObj.wind_speed_500hPa : [];
+        const h500Dir = Array.isArray(hObj.wind_direction_500hPa) ? hObj.wind_direction_500hPa : [];
+        const hUpperSpeeds =
+          isStacked && Array.isArray(hObj.wind_speed_250hPa) ? hObj.wind_speed_250hPa : [];
+        const hUpperDirs =
+          isStacked && Array.isArray(hObj.wind_direction_250hPa) ? hObj.wind_direction_250hPa : [];
+        const hPress = Array.isArray(hObj.pressure_msl) ? hObj.pressure_msl : [];
+
+        for (let h = 0; h < FORECAST_HOURS; h++) {
+          const offset = h * cellCount + idx;
+          let pVal = hPress[h];
+          if (
+            h === 0 &&
+            typeof pt.current?.pressure_msl === 'number' &&
+            Number.isFinite(pt.current.pressure_msl)
+          ) {
+            pVal = pt.current.pressure_msl;
+          }
+          if (typeof pVal === 'number' && Number.isFinite(pVal) && pVal > 850 && pVal < 1090) {
+            pressureHpa[offset] = pVal;
+          }
+
+          let spd = hSpeeds[h];
+          let dir = hDirs[h];
+          if (h === 0 && primaryAltKey === '10m' && pt.current?.wind_speed_10m != null) {
+            spd = pt.current.wind_speed_10m;
+            dir = pt.current.wind_direction_10m ?? dir;
+          }
+          if (
+            typeof spd === 'number' &&
+            typeof dir === 'number' &&
+            Number.isFinite(spd) &&
+            Number.isFinite(dir) &&
+            spd >= 0 &&
+            spd < 200
+          ) {
+            if (spd > maxSpeedMs) maxSpeedMs = spd;
+            // Meteorological direction is where wind blows FROM (0° = North -> blows southward -v)
+            const rad = (dir * Math.PI) / 180;
+            u[offset] = -spd * Math.sin(rad);
+            v[offset] = -spd * Math.cos(rad);
+          }
+
+          if (separate10m) {
+            const s10 = h10Spd[h];
+            const d10 = h10Dir[h];
+            if (
+              typeof s10 === 'number' &&
+              typeof d10 === 'number' &&
+              Number.isFinite(s10) &&
+              Number.isFinite(d10) &&
+              s10 >= 0 &&
+              s10 < 200
+            ) {
+              const r10 = (d10 * Math.PI) / 180;
+              u10[offset] = -s10 * Math.sin(r10);
+              v10[offset] = -s10 * Math.cos(r10);
+            }
+          }
+
+          const s7 = h700Spd[h];
+          const d7 = h700Dir[h];
+          if (
+            typeof s7 === 'number' &&
+            typeof d7 === 'number' &&
+            Number.isFinite(s7) &&
+            Number.isFinite(d7) &&
+            s7 >= 0 &&
+            s7 < 200
+          ) {
+            const r7 = (d7 * Math.PI) / 180;
+            u700[offset] = -s7 * Math.sin(r7);
+            v700[offset] = -s7 * Math.cos(r7);
+          }
+
+          const s5 = h500Spd[h];
+          const d5 = h500Dir[h];
+          if (
+            typeof s5 === 'number' &&
+            typeof d5 === 'number' &&
+            Number.isFinite(s5) &&
+            Number.isFinite(d5) &&
+            s5 >= 0 &&
+            s5 < 200
+          ) {
+            const r5 = (d5 * Math.PI) / 180;
+            u500[offset] = -s5 * Math.sin(r5);
+            v500[offset] = -s5 * Math.cos(r5);
+          }
+
+          if (isStacked && uUpper && vUpper) {
+            const uSpd = hUpperSpeeds[h];
+            const uDir = hUpperDirs[h];
+            if (
+              typeof uSpd === 'number' &&
+              typeof uDir === 'number' &&
+              Number.isFinite(uSpd) &&
+              Number.isFinite(uDir) &&
+              uSpd >= 0 &&
+              uSpd < 200
+            ) {
+              if (uSpd > maxSpeedUpperMs) maxSpeedUpperMs = uSpd;
+              const uRad = (uDir * Math.PI) / 180;
+              uUpper[offset] = -uSpd * Math.sin(uRad);
+              vUpper[offset] = -uSpd * Math.cos(uRad);
+            }
+          }
         }
       }
 
-      const s7 = h700Spd[h];
-      const d7 = h700Dir[h];
-      if (typeof s7 === 'number' && typeof d7 === 'number' && Number.isFinite(s7) && Number.isFinite(d7)) {
-        const r7 = (d7 * Math.PI) / 180;
-        u700[offset] = -s7 * Math.sin(r7);
-        v700[offset] = -s7 * Math.cos(r7);
-      }
+      const grid: WindGrid = {
+        west,
+        south,
+        east,
+        north,
+        cols: GRID_COLS,
+        rows: GRID_ROWS,
+        hours: FORECAST_HOURS,
+        u,
+        v,
+        u10,
+        v10,
+        u700,
+        v700,
+        u500,
+        v500,
+        uUpper,
+        vUpper,
+        maxSpeedUpperMs: isStacked ? maxSpeedUpperMs : undefined,
+        pressureHpa,
+        maxSpeedMs,
+        altitude,
+        fetchedAtMs: Date.now(),
+      };
 
-      const s5 = h500Spd[h];
-      const d5 = h500Dir[h];
-      if (typeof s5 === 'number' && typeof d5 === 'number' && Number.isFinite(s5) && Number.isFinite(d5)) {
-        const r5 = (d5 * Math.PI) / 180;
-        u500[offset] = -s5 * Math.sin(r5);
-        v500[offset] = -s5 * Math.cos(r5);
-      }
-
-      if (isStacked && uUpper && vUpper) {
-        const uSpd = hUpperSpeeds[h];
-        const uDir = hUpperDirs[h];
-        if (typeof uSpd === 'number' && typeof uDir === 'number' && !Number.isNaN(uSpd)) {
-          if (uSpd > maxSpeedUpperMs) maxSpeedUpperMs = uSpd;
-          const uRad = (uDir * Math.PI) / 180;
-          uUpper[offset] = -uSpd * Math.sin(uRad);
-          vUpper[offset] = -uSpd * Math.cos(uRad);
-        }
+      promoteWindCache(cacheKey, grid);
+      pruneWindCache();
+      windBackoffUntilMs = 0;
+      return grid;
+    } finally {
+      if (windGridInflight.get(cacheKey)?.token === token) {
+        windGridInflight.delete(cacheKey);
       }
     }
-  }
+  })();
 
-  const grid: WindGrid = {
-    west,
-    south,
-    east,
-    north,
-    cols: GRID_COLS,
-    rows: GRID_ROWS,
-    hours: FORECAST_HOURS,
-    u,
-    v,
-    u10,
-    v10,
-    u700,
-    v700,
-    u500,
-    v500,
-    uUpper,
-    vUpper,
-    maxSpeedUpperMs: isStacked ? maxSpeedUpperMs : undefined,
-    pressureHpa,
-    maxSpeedMs,
-    altitude,
-    fetchedAtMs: Date.now(),
-  };
-
-  windGridCache.set(cacheKey, grid);
-  if (windGridCache.size > MAX_CACHED_GRIDS) {
-    const oldest = windGridCache.keys().next().value;
-    if (oldest) windGridCache.delete(oldest);
-  }
-  return grid;
+  windGridInflight.set(cacheKey, { token, promise: task, signal });
+  return task;
 }
 
 export interface WindSample {
@@ -352,7 +469,18 @@ function sampleWindArraysAt(
   lon: number,
   hourFloat = 0,
 ): WindSample | null {
-  if (lat < grid.south || lat > grid.north || lon < grid.west || lon > grid.east) {
+  if (
+    !grid ||
+    !Number.isFinite(lat) ||
+    !Number.isFinite(lon) ||
+    grid.cols < 2 ||
+    grid.rows < 2 ||
+    grid.hours < 1 ||
+    lat < grid.south ||
+    lat > grid.north ||
+    lon < grid.west ||
+    lon > grid.east
+  ) {
     return null;
   }
 
@@ -364,12 +492,16 @@ function sampleWindArraysAt(
   const tx = Math.max(0, Math.min(1, fx - c0));
   const ty = Math.max(0, Math.min(1, fy - r0));
 
-  const clampedH = Math.max(0, Math.min(grid.hours - 1, hourFloat));
+  const safeHour = Number.isFinite(hourFloat) ? hourFloat : 0;
+  const clampedH = Math.max(0, Math.min(grid.hours - 1, safeHour));
   const h0 = Math.floor(clampedH);
   const h1 = Math.min(grid.hours - 1, h0 + 1);
   const th = clampedH - h0;
 
   const cellCount = grid.rows * grid.cols;
+  if (uArr.length < (h1 + 1) * cellCount || vArr.length < (h1 + 1) * cellCount) {
+    return null;
+  }
   const sampleSlice = (h: number): [number, number] => {
     const base = h * cellCount;
     const i00 = base + r0 * grid.cols + c0;
@@ -392,6 +524,7 @@ function sampleWindArraysAt(
   }
   const u = uA + (uB - uA) * th;
   const v = vA + (vB - vA) * th;
+  if (!Number.isFinite(u) || !Number.isFinite(v)) return null;
   const speedMs = Math.hypot(u, v);
 
   // Convert vector (u, v) blowing TOWARD back into meteorological FROM angle
@@ -479,6 +612,16 @@ export function sampleUpperWindAt(
  * Computes true vector vertical wind shear magnitude (knots) between surface and upper-level flow.
  */
 export function computeVectorShearKt(lower: WindSample, upper: WindSample): number {
+  if (
+    !lower ||
+    !upper ||
+    !Number.isFinite(lower.u) ||
+    !Number.isFinite(lower.v) ||
+    !Number.isFinite(upper.u) ||
+    !Number.isFinite(upper.v)
+  ) {
+    return 0;
+  }
   return Math.round(Math.hypot(upper.u - lower.u, upper.v - lower.v) * 1.94384);
 }
 
@@ -488,7 +631,8 @@ const COMPASS_16 = [
 ];
 
 export function formatWindCompass(deg: number): string {
-  const idx = Math.round(((deg % 360) + 360) % 360 / 22.5) % 16;
+  if (!Number.isFinite(deg)) return 'N';
+  const idx = Math.round((((deg % 360) + 360) % 360) / 22.5) % 16;
   return COMPASS_16[idx];
 }
 
@@ -501,7 +645,19 @@ export function samplePressureAt(
   lon: number,
   hourFloat = 0,
 ): number | null {
-  if (lat < grid.south || lat > grid.north || lon < grid.west || lon > grid.east) {
+  if (
+    !grid ||
+    !grid.pressureHpa ||
+    !Number.isFinite(lat) ||
+    !Number.isFinite(lon) ||
+    grid.cols < 2 ||
+    grid.rows < 2 ||
+    grid.hours < 1 ||
+    lat < grid.south ||
+    lat > grid.north ||
+    lon < grid.west ||
+    lon > grid.east
+  ) {
     return null;
   }
 
@@ -513,12 +669,14 @@ export function samplePressureAt(
   const tx = Math.max(0, Math.min(1, fx - c0));
   const ty = Math.max(0, Math.min(1, fy - r0));
 
-  const clampedH = Math.max(0, Math.min(grid.hours - 1, hourFloat));
+  const safeHour = Number.isFinite(hourFloat) ? hourFloat : 0;
+  const clampedH = Math.max(0, Math.min(grid.hours - 1, safeHour));
   const h0 = Math.floor(clampedH);
   const h1 = Math.min(grid.hours - 1, h0 + 1);
   const th = clampedH - h0;
 
   const cellCount = grid.rows * grid.cols;
+  if (grid.pressureHpa.length < (h1 + 1) * cellCount) return null;
   const sampleSlice = (h: number): number | null => {
     const base = h * cellCount;
     const i00 = base + r0 * grid.cols + c0;
@@ -543,6 +701,7 @@ export function samplePressureAt(
 }
 
 export function formatPressure(hpa: number, units: 'imperial' | 'metric'): string {
+  if (!Number.isFinite(hpa)) return '--';
   if (units === 'imperial') {
     return `${(hpa * 0.029529983).toFixed(2)} inHg`;
   }

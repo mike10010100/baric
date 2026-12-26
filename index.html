@@ -18,7 +18,8 @@
           localStorage.getItem('oktas:color-scheme') ||
           localStorage.getItem('radome:color-scheme');
         if (saved === 'light' || saved === 'dark') {
-          document.querySelector('meta[name="color-scheme"]').content = saved;
+          var schemeMeta = document.querySelector('meta[name="color-scheme"]');
+          if (schemeMeta) schemeMeta.content = saved;
           var color = saved === 'dark' ? '#060d1a' : '#f4f7fb';
           document.querySelectorAll('meta[name="theme-color"]').forEach(function (el) {
             el.setAttribute('content', color);

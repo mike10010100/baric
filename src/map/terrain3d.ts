@@ -55,7 +55,6 @@ export function buildSkySpecification(theme: ResolvedTheme): maplibregl.SkySpeci
  */
 function findHillshadeAnchor(map: maplibregl.Map, radarAnchor?: string): string | undefined {
   if (map.getLayer('baric-gpu-satellite')) return 'baric-gpu-satellite';
-  if (map.getLayer('baric-satellite-layer')) return 'baric-satellite-layer';
   const layers = map.getStyle()?.layers ?? [];
   for (const l of layers) {
     if (
@@ -111,7 +110,9 @@ function findBuildingVectorSource(map: maplibregl.Map): string | null {
  * Lazily adds DEM source ONLY when 3D is turned on so 2D mode incurs zero extra network cost.
  */
 export function apply3DWorldState(map: maplibregl.Map, opts: World3DOptions): void {
+  if (!map.getStyle()) return;
   const { enabled, theme, basemap = 'vector', exaggeration, buildings3D, anchorLayerId } = opts;
+  const safeExag = Number.isFinite(exaggeration) ? Math.max(0.5, Math.min(3.0, exaggeration)) : 1.0;
   const isSatelliteBasemap = basemap !== 'vector';
   const isDark = isSatelliteBasemap ? true : theme === 'dark';
   const skyTheme: ResolvedTheme = isSatelliteBasemap ? 'dark' : theme;
@@ -203,7 +204,7 @@ export function apply3DWorldState(map: maplibregl.Map, opts: World3DOptions): vo
     try {
       map.setTerrain({
         source: TERRAIN_DEM_SOURCE_ID,
-        exaggeration: Math.max(0.5, Math.min(3.0, exaggeration)),
+        exaggeration: safeExag,
       });
     } catch (err) {
       console.warn('[Baric 3D] Terrain activation warning:', err);

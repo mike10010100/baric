@@ -139,13 +139,29 @@ const VALID_MOMENTS = new Set<SingleSiteProduct>([
 
 const VALID_TDWR = new Set<TdwrProduct>(['bref1', 'bvel']);
 
+const MAX_URL_HASH_CHARS = 4096;
+
 function clamp(n: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, n));
 }
 
+function safeClamp(n: number, min: number, max: number, fallback: number): number {
+  return Number.isFinite(n) ? clamp(n, min, max) : fallback;
+}
+
+function parseFiniteParam(raw: string | null | undefined): number | null {
+  if (raw == null) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const n = Number(trimmed);
+  return Number.isFinite(n) ? n : null;
+}
+
 function parseBoolParam(raw: string | null): boolean | undefined {
-  if (raw === '1' || raw === 'true') return true;
-  if (raw === '0' || raw === 'false') return false;
+  if (raw === null) return undefined;
+  const norm = raw.trim().toLowerCase();
+  if (norm === '1' || norm === 'true') return true;
+  if (norm === '0' || norm === 'false') return false;
   return undefined;
 }
 
@@ -154,7 +170,11 @@ function parseBoolParam(raw: string | null): boolean | undefined {
  * Strictly validates and clamps every field so malformed URLs degrade safely.
  */
 export function parseUrlHash(hash: string): ParsedUrlState {
-  const cleaned = hash.startsWith('#') ? hash.slice(1) : hash;
+  if (typeof hash !== 'string') {
+    return { hasAnyParam: false, hasCameraOverride: false };
+  }
+  const stripped = hash.startsWith('#') ? hash.slice(1) : hash;
+  const cleaned = stripped.slice(0, MAX_URL_HASH_CHARS);
   if (!cleaned.trim()) {
     return { hasAnyParam: false, hasCameraOverride: false };
   }
@@ -169,10 +189,10 @@ export function parseUrlHash(hash: string): ParsedUrlState {
   if (mapRaw) {
     const parts = mapRaw.split('/');
     if (parts.length === 3) {
-      const z = Number(parts[0]);
-      const lat = Number(parts[1]);
-      const lon = Number(parts[2]);
-      if (Number.isFinite(z) && Number.isFinite(lat) && Number.isFinite(lon)) {
+      const z = parseFiniteParam(parts[0]);
+      const lat = parseFiniteParam(parts[1]);
+      const lon = parseFiniteParam(parts[2]);
+      if (z !== null && lat !== null && lon !== null) {
         out.map = {
           zoom: clamp(z, 2, 14),
           center: [clamp(lon, -180, 180), clamp(lat, -85, 85)],
@@ -195,42 +215,34 @@ export function parseUrlHash(hash: string): ParsedUrlState {
     out.hasAnyParam = true;
   }
 
-  const pitchRaw = params.get('p');
-  if (pitchRaw !== null) {
-    const p = Number(pitchRaw);
-    if (Number.isFinite(p)) {
-      const clampedP = Math.round(clamp(p, 0, 75));
-      if (!out.map) {
-        out.map = { center: [-96.5, 42.5], zoom: 3.7, pitch: clampedP };
-      } else {
-        out.map.pitch = clampedP;
-      }
-      if (clampedP >= 5 && out.view3D === undefined) {
-        out.view3D = true;
-      }
-      out.hasAnyParam = true;
+  const p = parseFiniteParam(params.get('p'));
+  if (p !== null) {
+    const clampedP = Math.round(clamp(p, 0, 75));
+    if (!out.map) {
+      out.map = { center: [-96.5, 42.5], zoom: 3.7, pitch: clampedP };
+    } else {
+      out.map.pitch = clampedP;
     }
+    if (clampedP >= 5 && out.view3D === undefined) {
+      out.view3D = true;
+    }
+    out.hasAnyParam = true;
   }
 
-  const bearingRaw = params.get('b');
-  if (bearingRaw !== null) {
-    const b = Number(bearingRaw);
-    if (Number.isFinite(b)) {
-      const normB = Math.round((((b + 180) % 360) + 360) % 360 - 180);
-      if (out.map) {
-        out.map.bearing = normB;
-      }
-      out.hasAnyParam = true;
+  const b = parseFiniteParam(params.get('b'));
+  if (b !== null) {
+    const rawNorm = Math.round((((b + 180) % 360) + 360) % 360 - 180);
+    const normB = rawNorm === 0 ? 0 : rawNorm;
+    if (out.map) {
+      out.map.bearing = normB;
     }
+    out.hasAnyParam = true;
   }
 
-  const exagRaw = params.get('exag');
-  if (exagRaw !== null) {
-    const ex = Number(exagRaw);
-    if (Number.isFinite(ex)) {
-      out.terrainExaggeration = Math.round(clamp(ex, 0.5, 3) * 100) / 100;
-      out.hasAnyParam = true;
-    }
+  const ex = parseFiniteParam(params.get('exag'));
+  if (ex !== null) {
+    out.terrainExaggeration = Math.round(clamp(ex, 0.5, 3) * 100) / 100;
+    out.hasAnyParam = true;
   }
 
   const bldgVal = parseBoolParam(params.get('bldg'));
@@ -356,13 +368,10 @@ export function parseUrlHash(hash: string): ParsedUrlState {
     out.hasAnyParam = true;
   }
 
-  const dbzRaw = params.get('dbz');
-  if (dbzRaw !== null) {
-    const n = Number(dbzRaw);
-    if (Number.isFinite(n)) {
-      out.minDbz = Math.round(clamp(n, 0, 50) / 5) * 5;
-      out.hasAnyParam = true;
-    }
+  const dbzVal = parseFiniteParam(params.get('dbz'));
+  if (dbzVal !== null) {
+    out.minDbz = Math.round(clamp(dbzVal, 0, 50) / 5) * 5;
+    out.hasAnyParam = true;
   }
 
   const bloomVal = parseBoolParam(params.get('bloom'));
@@ -391,13 +400,10 @@ export function parseUrlHash(hash: string): ParsedUrlState {
     out.hasAnyParam = true;
   }
 
-  const tiltRaw = params.get('t');
-  if (tiltRaw !== null) {
-    const deg = Number(tiltRaw);
-    if (Number.isFinite(deg) && deg >= 0.1 && deg <= 25) {
-      out.tiltDeg = Math.round(deg * 10) / 10;
-      out.hasAnyParam = true;
-    }
+  const tiltDeg = parseFiniteParam(params.get('t'));
+  if (tiltDeg !== null && tiltDeg >= 0.1 && tiltDeg <= 25) {
+    out.tiltDeg = Math.round(tiltDeg * 10) / 10;
+    out.hasAnyParam = true;
   }
 
   const splitVal = parseBoolParam(params.get('split'));
@@ -423,31 +429,22 @@ export function parseUrlHash(hash: string): ParsedUrlState {
     out.hasAnyParam = true;
   }
 
-  const vDbzRaw = params.get('vdbz');
-  if (vDbzRaw !== null) {
-    const n = Number(vDbzRaw);
-    if (Number.isFinite(n)) {
-      out.volCutoffDbz = Math.round(clamp(n, 5, 45));
-      out.hasAnyParam = true;
-    }
+  const vDbz = parseFiniteParam(params.get('vdbz'));
+  if (vDbz !== null) {
+    out.volCutoffDbz = Math.round(clamp(vDbz, 5, 45));
+    out.hasAnyParam = true;
   }
 
-  const vExagRaw = params.get('vexag');
-  if (vExagRaw !== null) {
-    const n = Number(vExagRaw);
-    if (Number.isFinite(n)) {
-      out.volExaggeration = Math.round(clamp(n, 1, 4) * 10) / 10;
-      out.hasAnyParam = true;
-    }
+  const vExag = parseFiniteParam(params.get('vexag'));
+  if (vExag !== null) {
+    out.volExaggeration = Math.round(clamp(vExag, 1, 4) * 10) / 10;
+    out.hasAnyParam = true;
   }
 
-  const vDensRaw = params.get('vdens');
-  if (vDensRaw !== null) {
-    const n = Number(vDensRaw);
-    if (Number.isFinite(n)) {
-      out.volDensity = Math.round(clamp(n, 0.4, 1.6) * 100) / 100;
-      out.hasAnyParam = true;
-    }
+  const vDens = parseFiniteParam(params.get('vdens'));
+  if (vDens !== null) {
+    out.volDensity = Math.round(clamp(vDens, 0.4, 1.6) * 100) / 100;
+    out.hasAnyParam = true;
   }
 
   const tdwrRaw = params.get('tm')?.trim().toLowerCase();
@@ -460,9 +457,9 @@ export function parseUrlHash(hash: string): ParsedUrlState {
   if (pinRaw) {
     const parts = pinRaw.split(',');
     if (parts.length === 2) {
-      const lat = Number(parts[0]);
-      const lon = Number(parts[1]);
-      if (Number.isFinite(lat) && Number.isFinite(lon)) {
+      const lat = parseFiniteParam(parts[0]);
+      const lon = parseFiniteParam(parts[1]);
+      if (lat !== null && lon !== null) {
         out.pin = {
           lat: clamp(lat, -85, 85),
           lon: clamp(lon, -180, 180),
@@ -481,20 +478,22 @@ export function parseUrlHash(hash: string): ParsedUrlState {
  */
 export function serializeUrlHash(state: ShareableAppState): string {
   const parts: string[] = [];
-  const z = clamp(state.camera.zoom, 2, 14);
+  const z = safeClamp(state.camera.zoom, 2, 14, 3.7);
   const precision = z >= 8 ? 4 : 3;
-  const lat = clamp(state.camera.center[1], -85, 85).toFixed(precision);
-  const lon = clamp(state.camera.center[0], -180, 180).toFixed(precision);
+  const lat = safeClamp(state.camera.center[1], -85, 85, 42.5).toFixed(precision);
+  const lon = safeClamp(state.camera.center[0], -180, 180, -96.5).toFixed(precision);
   parts.push(`map=${z.toFixed(2)}/${lat}/${lon}`);
 
   if (state.basemap !== 'vector') parts.push(`base=${state.basemap}`);
   if (state.view3D) parts.push('3d=1');
-  const pitch = Math.round(clamp(state.camera.pitch ?? 0, 0, 75));
+  const pitch = Math.round(safeClamp(state.camera.pitch ?? 0, 0, 75, 0));
   if (state.view3D && pitch >= 2) parts.push(`p=${pitch}`);
-  const bearing = Math.round(state.camera.bearing ?? 0);
+  const rawBearing = Number.isFinite(state.camera.bearing) ? state.camera.bearing! : 0;
+  const bearing = Math.round(rawBearing);
   if (Math.abs(bearing) >= 2) parts.push(`b=${bearing}`);
-  if (state.view3D && Math.abs(state.terrainExaggeration - 1.35) > 0.05) {
-    parts.push(`exag=${state.terrainExaggeration.toFixed(2)}`);
+  const exag = safeClamp(state.terrainExaggeration, 0.5, 3, 1.35);
+  if (state.view3D && Math.abs(exag - 1.35) > 0.05) {
+    parts.push(`exag=${exag.toFixed(2)}`);
   }
   if (state.view3D && !state.buildings3D) parts.push('bldg=0');
   if (state.view3D && !state.stormRelief3D) parts.push('relief=0');
@@ -515,7 +514,8 @@ export function serializeUrlHash(state: ShareableAppState): string {
   if (state.compositeMode !== 'unified') parts.push(`mode=${state.compositeMode}`);
   if (!state.winterPrecip) parts.push('winter=0');
   if (state.palette !== 'atmospheric') parts.push(`pal=${state.palette}`);
-  if (state.minDbz > 0) parts.push(`dbz=${state.minDbz}`);
+  const minDbz = safeClamp(state.minDbz, 0, 50, 0);
+  if (minDbz > 0) parts.push(`dbz=${Math.round(minDbz)}`);
   if (state.stormBloom) parts.push('bloom=1');
   if (!state.liquidFlow) parts.push('flow=0');
 
@@ -525,7 +525,7 @@ export function serializeUrlHash(state: ShareableAppState): string {
       if (state.tdwrProduct !== 'bref1') parts.push(`tm=${state.tdwrProduct}`);
     } else {
       if (state.selectedMoment !== 'REF') parts.push(`m=${state.selectedMoment}`);
-      const tiltRounded = Math.round(state.selectedElevationDeg * 10) / 10;
+      const tiltRounded = Math.round(safeClamp(state.selectedElevationDeg, 0.1, 25, 0.5) * 10) / 10;
       if (Math.abs(tiltRounded - 0.5) > 0.05) {
         parts.push(`t=${tiltRounded.toFixed(1)}`);
       }
@@ -537,22 +537,29 @@ export function serializeUrlHash(state: ShareableAppState): string {
       }
       if (state.volumetric3D) {
         parts.push('vol=1');
-        if (Math.abs(state.volCutoffDbz - 15) >= 1) {
-          parts.push(`vdbz=${Math.round(state.volCutoffDbz)}`);
+        const vDbz = safeClamp(state.volCutoffDbz, 5, 45, 15);
+        if (Math.abs(vDbz - 15) >= 1) {
+          parts.push(`vdbz=${Math.round(vDbz)}`);
         }
-        if (Math.abs(state.volExaggeration - 2.2) >= 0.1) {
-          parts.push(`vexag=${state.volExaggeration.toFixed(1)}`);
+        const vExag = safeClamp(state.volExaggeration, 1, 4, 2.2);
+        if (Math.abs(vExag - 2.2) >= 0.1) {
+          parts.push(`vexag=${vExag.toFixed(1)}`);
         }
-        if (Math.abs(state.volDensity - 1.1) >= 0.04) {
-          parts.push(`vdens=${state.volDensity.toFixed(2)}`);
+        const vDens = safeClamp(state.volDensity, 0.4, 1.6, 1.1);
+        if (Math.abs(vDens - 1.1) >= 0.04) {
+          parts.push(`vdens=${vDens.toFixed(2)}`);
         }
       }
     }
   }
 
-  if (state.selectedPin) {
+  if (
+    state.selectedPin &&
+    Number.isFinite(state.selectedPin.lat) &&
+    Number.isFinite(state.selectedPin.lon)
+  ) {
     parts.push(
-      `pin=${state.selectedPin.lat.toFixed(4)},${state.selectedPin.lon.toFixed(4)}`,
+      `pin=${clamp(state.selectedPin.lat, -85, 85).toFixed(4)},${clamp(state.selectedPin.lon, -180, 180).toFixed(4)}`,
     );
   }
 
@@ -560,6 +567,7 @@ export function serializeUrlHash(state: ShareableAppState): string {
 }
 
 function legacyCopy(text: string): boolean {
+  if (typeof document === 'undefined') return false;
   const previousFocus = document.activeElement as HTMLElement | null;
   const field = Object.assign(document.createElement('textarea'), { value: text });
   field.setAttribute('readonly', '');
@@ -582,9 +590,12 @@ function legacyCopy(text: string): boolean {
 export async function copyTextToClipboard(text: string): Promise<boolean> {
   if (!text) return false;
   try {
-    await navigator.clipboard.writeText(text);
-    return true;
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
   } catch {
-    return legacyCopy(text);
+    // Fall through to legacy execCommand copy
   }
+  return legacyCopy(text);
 }

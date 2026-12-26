@@ -45,9 +45,12 @@ export function buildLut(
   maxVal: number,
 ): Uint8Array {
   const lut = new Uint8Array(256 * 4);
-  const span = maxVal - minVal || 1;
+  if (!stops.length) return lut;
+  const safeMin = Number.isFinite(minVal) ? minVal : 0;
+  const safeMax = Number.isFinite(maxVal) ? maxVal : safeMin + 1;
+  const span = safeMax - safeMin || 1;
   for (let i = 0; i < 256; i++) {
-    const val = minVal + (i / 255) * span;
+    const val = safeMin + (i / 255) * span;
     const rgba = sampleStops(stops, val);
     const o = i * 4;
     lut[o] = rgba[0];
@@ -62,7 +65,8 @@ export function sampleStops(
   stops: ColorStop[],
   value: number,
 ): [number, number, number, number] {
-  if (value <= stops[0].value) return stops[0].rgba;
+  if (!stops.length) return [0, 0, 0, 0];
+  if (!Number.isFinite(value) || value <= stops[0].value) return stops[0].rgba;
   const last = stops[stops.length - 1];
   if (value >= last.value) return last.rgba;
 
@@ -327,7 +331,7 @@ export function getMomentColorSpec(
         label: 'Base Reflectivity',
         shortLabel: 'REF',
         description: 'Precipitation intensity (super-res 250m)',
-        stops: RADAR_PALETTES[paletteId].rainStops,
+        stops: (RADAR_PALETTES[paletteId] ?? RADAR_PALETTES.atmospheric).rainStops,
         ticks: [
           { label: '5', pct: 7 },
           { label: '20', pct: 27 },
@@ -438,9 +442,12 @@ export function getMomentColorSpec(
 }
 
 export function buildGradientCss(stops: ColorStop[], minVal: number, maxVal: number): string {
-  const span = maxVal - minVal || 1;
+  if (!stops.length) return 'transparent';
+  const safeMin = Number.isFinite(minVal) ? minVal : 0;
+  const safeMax = Number.isFinite(maxVal) ? maxVal : safeMin + 1;
+  const span = safeMax - safeMin || 1;
   const parts = stops.map((s) => {
-    const pct = Math.max(0, Math.min(100, ((s.value - minVal) / span) * 100));
+    const pct = Math.max(0, Math.min(100, ((s.value - safeMin) / span) * 100));
     const [r, g, b, a] = s.rgba;
     const alpha = Math.max(0.25, a / 255);
     return `rgba(${r},${g},${b},${alpha.toFixed(2)}) ${pct.toFixed(1)}%`;
@@ -762,7 +769,7 @@ export function getAgencyDecoderLut(kind: AgencyDecoderKind): Uint8Array {
   let lut = decoderLutCache.get(scalarKind);
   if (lut) return lut;
   lut = new Uint8Array(32 * 32 * 32);
-  const table = DECODER_TABLES[scalarKind];
+  const table = DECODER_TABLES[scalarKind] ?? OPENGEO_BREF_TABLE;
   let idx = 0;
   for (let ri = 0; ri < 32; ri++) {
     const r = (ri << 3) + 4;
@@ -836,9 +843,16 @@ export function decodeAgencyPixel(
   a: number,
   kind: AgencyDecoderKind,
 ): number {
-  if (a < 18) return 0;
-  if (r < 12 && g < 12 && b < 12) return 0;
+  if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b) || !Number.isFinite(a)) {
+    return 0;
+  }
+  const cr = Math.max(0, Math.min(255, r | 0));
+  const cg = Math.max(0, Math.min(255, g | 0));
+  const cb = Math.max(0, Math.min(255, b | 0));
+  const ca = Math.max(0, Math.min(255, a));
+  if (ca < 18) return 0;
+  if (cr < 12 && cg < 12 && cb < 12) return 0;
   const lut = getAgencyDecoderLut(kind);
-  const intensity = lut[((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3)] / 255;
-  return a < 220 ? intensity * (a / 220) : intensity;
+  const intensity = lut[((cr >> 3) << 10) | ((cg >> 3) << 5) | (cb >> 3)] / 255;
+  return ca < 220 ? intensity * (ca / 220) : intensity;
 }

@@ -51,6 +51,8 @@ class BitReader {
   }
 
   readBits(n: number): number {
+    if (n <= 0) return 0;
+    if (n > 24) throw new Error(`Invalid bzip2 bit read width: ${n}`);
     while (this.bitCount < n) {
       if (this.bytePos >= this.bytes.length) {
         throw new Error('Unexpected EOF in bzip2 stream');
@@ -88,8 +90,14 @@ function buildHuffmanTable(lengths: Uint8Array, alphaSize: number): HuffmanTable
   let maxLen = 0;
   for (let i = 0; i < alphaSize; i++) {
     const len = lengths[i];
+    if (len < 1 || len > 20) {
+      throw new Error(`Invalid bzip2 Huffman code length: ${len}`);
+    }
     if (len > maxLen) maxLen = len;
     if (len < minLen) minLen = len;
+  }
+  if (minLen > maxLen || minLen < 1 || maxLen > 20) {
+    throw new Error('Invalid bzip2 Huffman table bounds');
   }
 
   const perm = new Int32Array(alphaSize);
@@ -125,7 +133,13 @@ function buildHuffmanTable(lengths: Uint8Array, alphaSize: number): HuffmanTable
   return { minLen, maxLen, limit, base, perm };
 }
 
-export function decompressBzip2(input: Uint8Array): Uint8Array {
+const DEFAULT_MAX_OUTPUT_BYTES = 64 * 1024 * 1024; // 64 MB safety cap against corrupt streams
+const MAX_BZIP2_SELECTORS = 32767;
+
+export function decompressBzip2(
+  input: Uint8Array,
+  maxOutputBytes = DEFAULT_MAX_OUTPUT_BYTES,
+): Uint8Array {
   if (input.length < 10 || input[0] !== 0x42 || input[1] !== 0x5a || input[2] !== 0x68) {
     throw new Error('Not a valid bzip2 stream (missing BZh header)');
   }
@@ -133,6 +147,7 @@ export function decompressBzip2(input: Uint8Array): Uint8Array {
   if (blockSize100k < 1 || blockSize100k > 9) {
     throw new Error(`Invalid bzip2 block size digit: ${input[3]}`);
   }
+  const safeMaxOutput = Math.max(1, Math.floor(maxOutputBytes));
 
   const reader = new BitReader(input.subarray(4));
   const maxBlockBytes = blockSize100k * 100000;
@@ -185,16 +200,31 @@ export function decompressBzip2(input: Uint8Array): Uint8Array {
       }
     }
 
+    if (nInUse < 1 || nInUse > 256) {
+      throw new Error(`Invalid bzip2 symbol count: ${nInUse}`);
+    }
+
     const alphaSize = nInUse + 2;
     const eob = nInUse + 1;
     const nGroups = reader.readBits(3);
+    if (nGroups < 2 || nGroups > 6) {
+      throw new Error(`Invalid bzip2 Huffman group count: ${nGroups}`);
+    }
     const nSelectors = reader.readBits(15);
+    if (nSelectors < 1 || nSelectors > MAX_BZIP2_SELECTORS) {
+      throw new Error(`Invalid bzip2 selector count: ${nSelectors}`);
+    }
 
     // Selector MTF values
     const selectorMtf = new Uint8Array(nSelectors);
     for (let i = 0; i < nSelectors; i++) {
       let j = 0;
-      while (reader.readBit() === 1) j++;
+      while (reader.readBit() === 1) {
+        j++;
+        if (j >= nGroups) {
+          throw new Error('Invalid bzip2 selector MTF index');
+        }
+      }
       selectorMtf[i] = j;
     }
 
@@ -218,9 +248,15 @@ export function decompressBzip2(input: Uint8Array): Uint8Array {
     for (let t = 0; t < nGroups; t++) {
       const len = new Uint8Array(alphaSize);
       let curr = reader.readBits(5);
+      if (curr < 1 || curr > 20) {
+        throw new Error(`Invalid bzip2 initial Huffman length: ${curr}`);
+      }
       for (let i = 0; i < alphaSize; i++) {
         while (reader.readBit() === 1) {
           curr += reader.readBit() === 0 ? 1 : -1;
+          if (curr < 1 || curr > 20) {
+            throw new Error(`Invalid bzip2 Huffman length delta: ${curr}`);
+          }
         }
         len[i] = curr;
       }
@@ -239,6 +275,9 @@ export function decompressBzip2(input: Uint8Array): Uint8Array {
     const decodeSymbol = (): number => {
       if (groupPos === 0) {
         groupNo++;
+        if (groupNo >= nSelectors) {
+          throw new Error('Exceeded bzip2 selector count');
+        }
         groupPos = 50;
         curTable = tables[selector[groupNo]];
       }
@@ -247,9 +286,16 @@ export function decompressBzip2(input: Uint8Array): Uint8Array {
       let zvec = reader.readBits(zn);
       while (zvec > curTable.limit[zn]) {
         zn++;
+        if (zn > curTable.maxLen) {
+          throw new Error('Invalid bzip2 Huffman codeword');
+        }
         zvec = (zvec << 1) | reader.readBit();
       }
-      return curTable.perm[zvec - curTable.base[zn]];
+      const permIdx = zvec - curTable.base[zn];
+      if (permIdx < 0 || permIdx >= curTable.perm.length) {
+        throw new Error('Out-of-range bzip2 Huffman symbol');
+      }
+      return curTable.perm[permIdx];
     };
 
     let nblock = 0;
@@ -261,8 +307,12 @@ export function decompressBzip2(input: Uint8Array): Uint8Array {
         let runLen = 0;
         let power = 1;
         while (nextSym === 0 || nextSym === 1) {
-          runLen += (nextSym + 1) * power;
-          power <<= 1;
+          const add = (nextSym + 1) * power;
+          if (!Number.isFinite(add) || runLen + add > maxBlockBytes - nblock) {
+            throw new Error('BZip2 RLE2 run exceeds block capacity');
+          }
+          runLen += add;
+          power *= 2;
           nextSym = decodeSymbol();
         }
         const uc = seqToUnseq[mtf[0]];
@@ -272,6 +322,9 @@ export function decompressBzip2(input: Uint8Array): Uint8Array {
         }
       } else {
         const idx = nextSym - 1;
+        if (idx < 1 || idx >= nInUse || nblock >= maxBlockBytes) {
+          throw new Error('BZip2 MTF symbol or block overflow');
+        }
         const mtfVal = mtf[idx];
         // Move to front
         for (let k = idx; k > 0; k--) {
@@ -294,6 +347,9 @@ export function decompressBzip2(input: Uint8Array): Uint8Array {
     for (let i = 1; i <= 256; i++) {
       cftab[i] = cftab[i - 1] + unzftab[i - 1];
     }
+    if (cftab[256] !== nblock) {
+      throw new Error('Corrupt bzip2 frequency table');
+    }
 
     for (let i = 0; i < nblock; i++) {
       const uc = tt[i] & 0xff;
@@ -302,16 +358,23 @@ export function decompressBzip2(input: Uint8Array): Uint8Array {
     }
 
     // Walk inverse BWT + undo RLE1 (runs of 4 identical bytes followed by count byte)
-    let outCap = Math.max(nblock + 1024, 4096);
+    let outCap = Math.min(safeMaxOutput - totalOutBytes, Math.max(nblock + 1024, 4096));
+    if (outCap < 1) {
+      throw new Error('BZip2 output exceeds safety limit');
+    }
     let outBuf = new Uint8Array(outCap);
     let outLen = 0;
 
     const pushByte = (b: number) => {
+      if (totalOutBytes + outLen >= safeMaxOutput) {
+        throw new Error('BZip2 output exceeds safety limit');
+      }
       if (outLen >= outCap) {
-        const next = new Uint8Array(outCap * 2);
+        const nextCap = Math.min(safeMaxOutput - totalOutBytes, outCap * 2);
+        const next = new Uint8Array(nextCap);
         next.set(outBuf);
         outBuf = next;
-        outCap *= 2;
+        outCap = nextCap;
       }
       outBuf[outLen++] = b;
     };

@@ -4,8 +4,10 @@ import {
   buildProjectionVertexSource,
   buildUnitGridMesh,
   getProjectionUniformLocations,
-  linkProgramStrict,
+  resetCustomLayerGlState,
+  safeLinkProgram,
   uploadProjectionUniforms,
+  withSavedSetupGlState,
   type ProjectionUniformLocations,
 } from '../map/projectionUniforms';
 import type {
@@ -133,6 +135,7 @@ void main() {
 
 interface PolarProgramBundle {
   program: WebGLProgram;
+  vao: WebGLVertexArrayObject | null;
   aUv: number;
   projLocs: ProjectionUniformLocations;
   uDomeRect: WebGLUniformLocation | null;
@@ -152,11 +155,26 @@ function buildPolarProgramBundle(
   gl: WebGL2RenderingContext,
   vertexSource: string,
   label: string,
-): PolarProgramBundle {
-  const program = linkProgramStrict(gl, vertexSource, FRAGMENT_SHADER_300, label);
+  meshBuf: WebGLBuffer,
+): PolarProgramBundle | null {
+  const program = safeLinkProgram(gl, vertexSource, FRAGMENT_SHADER_300, label);
+  if (!program) return null;
+  const aUv = gl.getAttribLocation(program, 'a_uv');
+  const vao = gl.createVertexArray();
+  if (vao) {
+    gl.bindVertexArray(vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, meshBuf);
+    if (aUv >= 0) {
+      gl.enableVertexAttribArray(aUv);
+      gl.vertexAttribPointer(aUv, 2, gl.FLOAT, false, 0, 0);
+    }
+    gl.bindVertexArray(null);
+    gl.bindBuffer(gl.ARRAY_BUFFER, null);
+  }
   return {
     program,
-    aUv: gl.getAttribLocation(program, 'a_uv'),
+    vao,
+    aUv,
     projLocs: getProjectionUniformLocations(gl, program),
     uDomeRect: gl.getUniformLocation(program, 'u_domeRect'),
     uTerrainRect: gl.getUniformLocation(program, 'u_terrainRect'),
@@ -199,9 +217,9 @@ interface PolarTexEntry {
 }
 
 /**
- * Custom MapLibre GL WebGL Layer that renders raw NEXRAD Level II polar sweeps
+ * Custom MapLibre GL WebGL2 Layer that renders raw NEXRAD Level II polar sweeps
  * directly in spherical polar coordinates on the GPU — with a bounded LRU ring
- * buffer of 1-byte LUMINANCE textures for zero-stutter 60 FPS animated loops,
+ * buffer of 1-byte R8 polar textures for zero-stutter 60 FPS animated loops,
  * instant moment/tilt switching, and mobile-safe VRAM footprint (~15 MB max).
  */
 export class PolarRadarLayer implements maplibregl.CustomLayerInterface {
@@ -256,7 +274,7 @@ export class PolarRadarLayer implements maplibregl.CustomLayerInterface {
    * Immediately frees all cached GPU polar textures (called when exiting a dome or switching stations).
    */
   clearTextureCache(): void {
-    if (this.gl) {
+    if (this.gl && !this.gl.isContextLost()) {
       for (const entry of this.texCache.values()) {
         this.gl.deleteTexture(entry.tex);
       }
@@ -265,72 +283,114 @@ export class PolarRadarLayer implements maplibregl.CustomLayerInterface {
     this.cachedRectKey = '';
   }
 
-  onAdd(map: maplibregl.Map, gl: WebGL2RenderingContext): void {
-    this.map = map;
-    this.gl = gl;
+  private disposeGlResources(gl: WebGL2RenderingContext): void {
+    if (!gl.isContextLost()) {
+      for (const entry of this.texCache.values()) {
+        gl.deleteTexture(entry.tex);
+      }
+      for (const bundle of this.programs.values()) {
+        if (bundle.vao) gl.deleteVertexArray(bundle.vao);
+        gl.deleteProgram(bundle.program);
+      }
+      if (this.terrainProgram) {
+        if (this.terrainProgram.vao) gl.deleteVertexArray(this.terrainProgram.vao);
+        gl.deleteProgram(this.terrainProgram.program);
+      }
+      if (this.domeGridBuf) gl.deleteBuffer(this.domeGridBuf);
+      if (this.terrainQuadBuf) gl.deleteBuffer(this.terrainQuadBuf);
+      if (this.lutTex) gl.deleteTexture(this.lutTex);
+    }
+    this.texCache.clear();
     this.programs.clear();
     this.terrainProgram = null;
-
-    const domeMesh = buildUnitGridMesh(DOME_GRID_DIVS, DOME_GRID_DIVS);
-    this.domeGridVertCount = domeMesh.length / 2;
-    this.domeGridBuf = gl.createBuffer();
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.domeGridBuf);
-    gl.bufferData(gl.ARRAY_BUFFER, domeMesh, gl.STATIC_DRAW);
-
-    const quadMesh = buildUnitGridMesh(1, 1);
-    this.terrainQuadBuf = gl.createBuffer();
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.terrainQuadBuf);
-    gl.bufferData(gl.ARRAY_BUFFER, quadMesh, gl.STATIC_DRAW);
-
-    this.lutTex = gl.createTexture();
-    this.texCache.clear();
+    this.domeGridBuf = null;
+    this.terrainQuadBuf = null;
+    this.lutTex = null;
     this.cachedLutKey = '';
     this.cachedRectKey = '';
   }
 
+  onAdd(map: maplibregl.Map, gl: WebGL2RenderingContext): void {
+    if (this.gl === gl) {
+      this.disposeGlResources(gl);
+    } else {
+      this.texCache.clear();
+      this.programs.clear();
+      this.terrainProgram = null;
+      this.domeGridBuf = null;
+      this.terrainQuadBuf = null;
+      this.lutTex = null;
+      this.cachedLutKey = '';
+      this.cachedRectKey = '';
+    }
+    this.map = map;
+    this.gl = gl;
+
+    if (gl.isContextLost()) return;
+
+    withSavedSetupGlState(gl, () => {
+      const domeMesh = buildUnitGridMesh(DOME_GRID_DIVS, DOME_GRID_DIVS);
+      this.domeGridVertCount = domeMesh.length / 2;
+      const domeGridBuf = gl.createBuffer();
+      const terrainQuadBuf = gl.createBuffer();
+      const lutTex = gl.createTexture();
+      if (!domeGridBuf || !terrainQuadBuf || !lutTex) {
+        if (domeGridBuf) gl.deleteBuffer(domeGridBuf);
+        if (terrainQuadBuf) gl.deleteBuffer(terrainQuadBuf);
+        if (lutTex) gl.deleteTexture(lutTex);
+        return;
+      }
+
+      this.domeGridBuf = domeGridBuf;
+      gl.bindBuffer(gl.ARRAY_BUFFER, domeGridBuf);
+      gl.bufferData(gl.ARRAY_BUFFER, domeMesh, gl.STATIC_DRAW);
+
+      const quadMesh = buildUnitGridMesh(1, 1);
+      this.terrainQuadBuf = terrainQuadBuf;
+      gl.bindBuffer(gl.ARRAY_BUFFER, terrainQuadBuf);
+      gl.bufferData(gl.ARRAY_BUFFER, quadMesh, gl.STATIC_DRAW);
+
+      this.lutTex = lutTex;
+    });
+  }
+
   onRemove(_map: maplibregl.Map, gl: WebGL2RenderingContext): void {
-    for (const entry of this.texCache.values()) {
-      gl.deleteTexture(entry.tex);
-    }
-    this.texCache.clear();
-    for (const bundle of this.programs.values()) {
-      gl.deleteProgram(bundle.program);
-    }
-    this.programs.clear();
-    if (this.terrainProgram) gl.deleteProgram(this.terrainProgram.program);
-    this.terrainProgram = null;
-    if (this.domeGridBuf) gl.deleteBuffer(this.domeGridBuf);
-    if (this.terrainQuadBuf) gl.deleteBuffer(this.terrainQuadBuf);
-    if (this.lutTex) gl.deleteTexture(this.lutTex);
-    this.domeGridBuf = null;
-    this.terrainQuadBuf = null;
-    this.lutTex = null;
+    this.disposeGlResources(gl);
     this.gl = null;
     this.map = null;
-    this.cachedLutKey = '';
-    this.cachedRectKey = '';
   }
 
   private getOrCompileProjectionProgram(
     gl: WebGL2RenderingContext,
     shaderData: maplibregl.CustomRenderMethodInput['shaderData'],
-  ): PolarProgramBundle {
+  ): PolarProgramBundle | null {
+    if (!this.domeGridBuf) return null;
     const existing = this.programs.get(shaderData.variantName);
     if (existing) return existing;
     const vs = buildProjectionVertexSource(shaderData, PROJECTION_VERTEX_BODY);
-    const bundle = buildPolarProgramBundle(gl, vs, `PolarRadar:${shaderData.variantName}`);
+    const bundle = buildPolarProgramBundle(
+      gl,
+      vs,
+      `PolarRadar:${shaderData.variantName}`,
+      this.domeGridBuf,
+    );
+    if (!bundle) return null;
     this.programs.set(shaderData.variantName, bundle);
     return bundle;
   }
 
-  private getOrCompileTerrainProgram(gl: WebGL2RenderingContext): PolarProgramBundle {
+  private getOrCompileTerrainProgram(gl: WebGL2RenderingContext): PolarProgramBundle | null {
     if (this.terrainProgram) return this.terrainProgram;
-    this.terrainProgram = buildPolarProgramBundle(
+    if (!this.terrainQuadBuf) return null;
+    const bundle = buildPolarProgramBundle(
       gl,
       TERRAIN_TILE_VERTEX_SOURCE,
       'PolarRadar:terrain-tile',
+      this.terrainQuadBuf,
     );
-    return this.terrainProgram;
+    if (!bundle) return null;
+    this.terrainProgram = bundle;
+    return bundle;
   }
 
   private applyTextureFilter(
@@ -348,6 +408,9 @@ export class PolarRadarLayer implements maplibregl.CustomLayerInterface {
   }
 
   private computeDomeRect(input: PolarLoopFrameInput): [number, number, number, number] {
+    if (!Number.isFinite(input.stationLat) || !Number.isFinite(input.stationLon)) {
+      return [0, 0, 0, 0];
+    }
     const rangeA =
       input.sweepA.slice.firstGateM +
       input.sweepA.slice.gateCount * input.sweepA.slice.gateSizeM;
@@ -355,7 +418,8 @@ export class PolarRadarLayer implements maplibregl.CustomLayerInterface {
       ? input.sweepB.slice.firstGateM +
         input.sweepB.slice.gateCount * input.sweepB.slice.gateSizeM
       : rangeA;
-    const maxRangeM = Math.max(rangeA, rangeB);
+    const maxRangeM = Math.max(0, Number.isFinite(rangeA) ? rangeA : 0, Number.isFinite(rangeB) ? rangeB : 0);
+    if (maxRangeM <= 0) return [0, 0, 0, 0];
     const rectKey = `${input.stationLat.toFixed(4)}|${input.stationLon.toFixed(4)}|${Math.round(maxRangeM)}`;
     if (rectKey === this.cachedRectKey) return this.cachedDomeRect;
 
@@ -400,20 +464,29 @@ export class PolarRadarLayer implements maplibregl.CustomLayerInterface {
       return existing;
     }
 
+    if (gl.isContextLost()) return null;
+
+    const { tilt, slice } = sweep;
+    const az = tilt.azimuths;
+    const rCount = Math.min(tilt.radialCount, az.length);
+    if (slice.gateCount <= 0 || slice.gateSizeM <= 0 || rCount <= 0) {
+      return null;
+    }
+
+    const maxTexSize = gl.getParameter(gl.MAX_TEXTURE_SIZE) as number | null;
+    if (!maxTexSize || maxTexSize <= 0) return null;
+    const width = Math.min(slice.gateCount, maxTexSize);
+    if (width <= 0) return null;
+
     const tex = gl.createTexture();
     if (!tex) return null;
 
-    const { tilt, slice } = sweep;
     const span = spec.maxVal - spec.minVal || 1;
-    const invScale = slice.scale !== 0 ? 1 / slice.scale : 1;
-    const maxTexSize = gl.getParameter(gl.MAX_TEXTURE_SIZE) as number;
-    const width = Math.min(slice.gateCount, maxTexSize);
+    const invScale = Number.isFinite(slice.scale) && slice.scale !== 0 ? 1 / slice.scale : 1;
     const height = AZIMUTH_BINS;
 
-    // Compact 1-byte LUMINANCE polar texture (4x less VRAM & faster upload than RGBA)
+    // Compact 1-byte R8 polar texture (4x less VRAM & faster upload than RGBA)
     const packed = new Uint8Array(width * height);
-    const az = tilt.azimuths;
-    const rCount = tilt.radialCount;
 
     // Precompute nearest radial index for each uniform 0.5° azimuth row
     const binToRadial = new Int32Array(height);
@@ -442,16 +515,18 @@ export class PolarRadarLayer implements maplibregl.CustomLayerInterface {
 
       for (let bin = 0; bin < height; bin++) {
         const srcRow = binToRadial[bin] * slice.gateCount;
+        const safeWidth = Math.min(width, Math.max(0, raw.length - srcRow));
         const dstRow = bin * width;
-        for (let g = 0; g < width; g++) {
+        for (let g = 0; g < safeWidth; g++) {
           packed[dstRow + g] = codeToEncoded[raw[srcRow + g]];
         }
       }
     } else {
       for (let bin = 0; bin < height; bin++) {
         const srcRow = binToRadial[bin] * slice.gateCount;
+        const safeWidth = Math.min(width, Math.max(0, raw.length - srcRow));
         const dstRow = bin * width;
-        for (let g = 0; g < width; g++) {
+        for (let g = 0; g < safeWidth; g++) {
           const code = raw[srcRow + g];
           if (code <= 1) continue;
           const val = (code - slice.offset) * invScale;
@@ -477,6 +552,7 @@ export class PolarRadarLayer implements maplibregl.CustomLayerInterface {
       gl.UNSIGNED_BYTE,
       packed,
     );
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
     this.applyTextureFilter(gl, tex, smooth);
 
     const entry: PolarTexEntry = { tex, width, smooth };
@@ -520,6 +596,7 @@ export class PolarRadarLayer implements maplibregl.CustomLayerInterface {
       gl.UNSIGNED_BYTE,
       lut,
     );
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
@@ -602,7 +679,13 @@ export class PolarRadarLayer implements maplibregl.CustomLayerInterface {
     gl: WebGL2RenderingContext,
     args: maplibregl.CustomRenderMethodInput,
   ): void {
-    if (!this.visible || !this.currentInput || !this.domeGridBuf) {
+    if (
+      !this.visible ||
+      !this.currentInput ||
+      !this.domeGridBuf ||
+      !this.lutTex ||
+      gl.isContextLost()
+    ) {
       return;
     }
 
@@ -611,27 +694,41 @@ export class PolarRadarLayer implements maplibregl.CustomLayerInterface {
 
     const input = this.currentInput;
     const domeRect = this.computeDomeRect(input);
+    if (domeRect[2] <= 0 || domeRect[3] <= 0) return;
+
     const bundle = this.getOrCompileProjectionProgram(gl, args.shaderData);
+    if (!bundle) return;
 
-    gl.useProgram(bundle.program);
-    gl.disable(gl.DEPTH_TEST);
-    gl.disable(gl.STENCIL_TEST);
-    gl.enable(gl.BLEND);
-    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    try {
+      gl.useProgram(bundle.program);
+      gl.disable(gl.DEPTH_TEST);
+      gl.disable(gl.STENCIL_TEST);
+      gl.disable(gl.CULL_FACE);
+      gl.colorMask(true, true, true, true);
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
 
-    if (!this.bindPolarUniformsAndTextures(gl, bundle, input)) return;
+      if (!this.bindPolarUniformsAndTextures(gl, bundle, input)) return;
 
-    uploadProjectionUniforms(gl, bundle.projLocs, proj);
-    gl.uniform4f(bundle.uDomeRect, domeRect[0], domeRect[1], domeRect[2], domeRect[3]);
+      uploadProjectionUniforms(gl, bundle.projLocs, proj);
+      gl.uniform4f(bundle.uDomeRect, domeRect[0], domeRect[1], domeRect[2], domeRect[3]);
 
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.domeGridBuf);
-    gl.enableVertexAttribArray(bundle.aUv);
-    gl.vertexAttribPointer(bundle.aUv, 2, gl.FLOAT, false, 0, 0);
+      if (bundle.vao) {
+        gl.bindVertexArray(bundle.vao);
+      } else if (bundle.aUv >= 0) {
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.domeGridBuf);
+        gl.enableVertexAttribArray(bundle.aUv);
+        gl.vertexAttribPointer(bundle.aUv, 2, gl.FLOAT, false, 0, 0);
+      }
 
-    gl.drawArrays(gl.TRIANGLES, 0, this.domeGridVertCount);
+      gl.drawArrays(gl.TRIANGLES, 0, this.domeGridVertCount);
 
-    gl.activeTexture(gl.TEXTURE0);
-    gl.disableVertexAttribArray(bundle.aUv);
+      if (!bundle.vao && bundle.aUv >= 0) {
+        gl.disableVertexAttribArray(bundle.aUv);
+      }
+    } finally {
+      resetCustomLayerGlState(gl);
+    }
   }
 
   /**
@@ -642,12 +739,20 @@ export class PolarRadarLayer implements maplibregl.CustomLayerInterface {
     gl: WebGL2RenderingContext,
     options: maplibregl.CustomTerrainRenderInput,
   ): void {
-    if (!this.visible || !this.currentInput || !this.terrainQuadBuf) {
+    if (
+      !this.visible ||
+      !this.currentInput ||
+      !this.terrainQuadBuf ||
+      !this.lutTex ||
+      gl.isContextLost()
+    ) {
       return;
     }
 
     const input = this.currentInput;
     const domeRect = this.computeDomeRect(input);
+    if (domeRect[2] <= 0 || domeRect[3] <= 0) return;
+
     const { z: tz, x: tx, y: ty } = options.tileID.canonical;
     const tSpan = 1 / 2 ** tz;
     const tMx0 = tx * tSpan;
@@ -666,19 +771,37 @@ export class PolarRadarLayer implements maplibregl.CustomLayerInterface {
     }
 
     const bundle = this.getOrCompileTerrainProgram(gl);
-    gl.useProgram(bundle.program);
-    if (!this.bindPolarUniformsAndTextures(gl, bundle, input)) return;
+    if (!bundle) return;
 
-    gl.uniform4f(bundle.uTerrainRect, tMx0, tMy0, tSpan, tSpan);
+    try {
+      gl.useProgram(bundle.program);
+      gl.disable(gl.DEPTH_TEST);
+      gl.disable(gl.STENCIL_TEST);
+      gl.disable(gl.CULL_FACE);
+      gl.colorMask(true, true, true, true);
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
 
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.terrainQuadBuf);
-    gl.enableVertexAttribArray(bundle.aUv);
-    gl.vertexAttribPointer(bundle.aUv, 2, gl.FLOAT, false, 0, 0);
+      if (!this.bindPolarUniformsAndTextures(gl, bundle, input)) return;
 
-    gl.drawArrays(gl.TRIANGLES, 0, 6);
+      gl.uniform4f(bundle.uTerrainRect, tMx0, tMy0, tSpan, tSpan);
 
-    gl.activeTexture(gl.TEXTURE0);
-    gl.disableVertexAttribArray(bundle.aUv);
+      if (bundle.vao) {
+        gl.bindVertexArray(bundle.vao);
+      } else if (bundle.aUv >= 0) {
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.terrainQuadBuf);
+        gl.enableVertexAttribArray(bundle.aUv);
+        gl.vertexAttribPointer(bundle.aUv, 2, gl.FLOAT, false, 0, 0);
+      }
+
+      gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+      if (!bundle.vao && bundle.aUv >= 0) {
+        gl.disableVertexAttribArray(bundle.aUv);
+      }
+    } finally {
+      resetCustomLayerGlState(gl);
+    }
   }
 }
 

@@ -2,7 +2,7 @@
  * Seamless Cross-Tile Optical Flow Estimator & Advection Engine.
  *
  * Key invariant — ZERO tile-boundary seams:
- * Every tile (z, x, y) is stitched with a `PAD_PX` (64 px at 256 px res) halo copied from
+ * Every tile (z, x, y) is stitched with a `PAD_RATIO` (80 px at 256 px res) halo copied from
  * its 8 surrounding neighbor tiles (x±1, y±1). Optical flow is evaluated on a world-aligned
  * 9×9 vertex grid (0/8..8/8 of the tile) using symmetric patches inside the padded halo, so
  * the motion vector at the right edge of tile (x, y) is BIT-FOR-BIT IDENTICAL to the motion
@@ -54,23 +54,30 @@ export function buildPaddedField(
   resPx: number,
   padPx: number,
 ): PaddedField {
-  const size = resPx + padPx * 2;
+  const safeRes = Number.isInteger(resPx) && resPx > 0 ? resPx : 0;
+  const safePad =
+    Number.isInteger(padPx) && padPx >= 0 ? Math.min(padPx, safeRes) : 0;
+  const size = safeRes + safePad * 2;
   const out = new Uint8Array(size * size);
+  if (safeRes === 0) {
+    return { data: out, size: 0, resPx: 0, padPx: 0 };
+  }
+  const minTileLen = safeRes * safeRes;
 
   for (let dy = -1; dy <= 1; dy++) {
-    const dstY0 = dy === -1 ? 0 : dy === 0 ? padPx : padPx + resPx;
-    const dstH = dy === 0 ? resPx : padPx;
-    const srcY0 = dy === -1 ? resPx - padPx : 0;
+    const dstY0 = dy === -1 ? 0 : dy === 0 ? safePad : safePad + safeRes;
+    const dstH = dy === 0 ? safeRes : safePad;
+    const srcY0 = dy === -1 ? safeRes - safePad : 0;
 
     for (let dx = -1; dx <= 1; dx++) {
-      const dstX0 = dx === -1 ? 0 : dx === 0 ? padPx : padPx + resPx;
-      const dstW = dx === 0 ? resPx : padPx;
-      const srcX0 = dx === -1 ? resPx - padPx : 0;
+      const dstX0 = dx === -1 ? 0 : dx === 0 ? safePad : safePad + safeRes;
+      const dstW = dx === 0 ? safeRes : safePad;
+      const srcX0 = dx === -1 ? safeRes - safePad : 0;
 
       const tile = neighbors[(dy + 1) * 3 + (dx + 1)];
-      if (tile) {
+      if (tile && tile.length >= minTileLen && dstW > 0 && dstH > 0) {
         for (let row = 0; row < dstH; row++) {
-          const srcOff = (srcY0 + row) * resPx + srcX0;
+          const srcOff = (srcY0 + row) * safeRes + srcX0;
           const dstOff = (dstY0 + row) * size + dstX0;
           out.set(tile.subarray(srcOff, srcOff + dstW), dstOff);
         }
@@ -79,7 +86,7 @@ export function buildPaddedField(
     }
   }
 
-  return { data: out, size, resPx, padPx };
+  return { data: out, size, resPx: safeRes, padPx: safePad };
 }
 
 const WORK_CENTER = 64;
@@ -88,6 +95,9 @@ const WORK_SIZE = WORK_CENTER + WORK_PAD * 2; // 104
 
 function downsamplePaddedIntensity(padded: PaddedField): Uint8Array {
   const out = new Uint8Array(WORK_SIZE * WORK_SIZE);
+  if (!padded || padded.size <= 0 || padded.data.length < padded.size * padded.size) {
+    return out;
+  }
   const step = padded.size / WORK_SIZE;
   for (let y = 0; y < WORK_SIZE; y++) {
     const sy0 = Math.floor(y * step);
@@ -159,7 +169,12 @@ export function estimatePaddedOpticalFlow(
   const priorDyArr = new Float32Array(RING_N * RING_N);
   const priorValidMask = new Uint8Array(RING_N * RING_N);
 
-  if (prior && (prior.dim === RING_N || prior.dim === FLOW_VERTS)) {
+  if (
+    prior &&
+    (prior.dim === RING_N || prior.dim === FLOW_VERTS) &&
+    prior.du.length >= prior.dim * prior.dim &&
+    prior.dv.length >= prior.dim * prior.dim
+  ) {
     for (let ry = 0; ry < RING_N; ry++) {
       const py = prior.dim === RING_N ? ry : Math.max(0, Math.min(FLOW_VERTS - 1, ry - 1));
       for (let rx = 0; rx < RING_N; rx++) {
@@ -465,16 +480,38 @@ export function advectPaddedNowcastField(
   options?: NowcastAdvectOptions,
 ): Uint8Array {
   const { data, size, resPx, padPx } = currPadded;
+  if (
+    !Number.isInteger(resPx) ||
+    resPx <= 0 ||
+    !Number.isInteger(size) ||
+    size <= 1 ||
+    data.length < size * size ||
+    !flow ||
+    flow.dim < 2 ||
+    flow.du.length < flow.dim * flow.dim ||
+    flow.dv.length < flow.dim * flow.dim
+  ) {
+    return new Uint8Array(resPx > 0 ? resPx * resPx : 0);
+  }
   const out = new Uint8Array(resPx * resPx);
   const dim = flow.dim; // 9 (vertices 0..8 spanning 0..resPx)
   const maxPadded = size - 1;
+  const safeScale = Number.isFinite(scale) ? scale : 0;
+  const safeDecay = Number.isFinite(confidenceDecay)
+    ? Math.max(0, Math.min(1, confidenceDecay))
+    : 0.94;
+  const maxShift = Math.max(0, padPx - 1);
 
-  const echoPad = options?.echoTopPadded ?? null;
+  const rawEchoPad = options?.echoTopPadded ?? null;
+  const echoPad =
+    rawEchoPad && rawEchoPad.size > 0 && rawEchoPad.data.length >= rawEchoPad.size * rawEchoPad.size
+      ? rawEchoPad
+      : null;
   const echoData = echoPad ? echoPad.data : null;
   const echoSize = echoPad ? echoPad.size : 0;
   const echoScale = echoPad ? echoSize / size : 0;
   // Approximate number of 15-min steps (typical base-prev dt is ~12 min -> scale 1.25 ≈ 1 step)
-  const steps15 = Math.max(0.5, Math.min(4.5, scale * 0.8));
+  const steps15 = Math.max(0.5, Math.min(4.5, safeScale * 0.8));
 
   for (let y = 0; y < resPx; y++) {
     // Map pixel center (y + 0.5) / resPx smoothly across [0..dim-1]
@@ -499,8 +536,14 @@ export function advectPaddedNowcastField(
       const dv1 = flow.dv[i01] + (flow.dv[i11] - flow.dv[i01]) * tx;
 
       // Clamp displacement strictly within padPx so we always stay inside the real stitched halo
-      const shiftX = Math.max(-padPx + 1, Math.min(padPx - 1, (du0 + (du1 - du0) * ty) * resPx * scale));
-      const shiftY = Math.max(-padPx + 1, Math.min(padPx - 1, (dv0 + (dv1 - dv0) * ty) * resPx * scale));
+      const rawShiftX = (du0 + (du1 - du0) * ty) * resPx * safeScale;
+      const rawShiftY = (dv0 + (dv1 - dv0) * ty) * resPx * safeScale;
+      const shiftX = Number.isFinite(rawShiftX)
+        ? Math.max(-maxShift, Math.min(maxShift, rawShiftX))
+        : 0;
+      const shiftY = Number.isFinite(rawShiftY)
+        ? Math.max(-maxShift, Math.min(maxShift, rawShiftY))
+        : 0;
 
       const sx = padPx + x - shiftX;
       const sy = padPx + y - shiftY;
@@ -525,7 +568,7 @@ export function advectPaddedNowcastField(
 
       const vTop = v00 + (v10 - v00) * fx;
       const vBot = v01 + (v11 - v01) * fx;
-      let pixelDecay = confidenceDecay;
+      let pixelDecay = safeDecay;
       if (echoData) {
         const ex = Math.min(echoSize - 1, Math.max(0, Math.round(sx * echoScale)));
         const ey = Math.min(echoSize - 1, Math.max(0, Math.round(sy * echoScale)));
@@ -615,6 +658,7 @@ export function blendNowcastWithHrrr(
   fadeToClear = false,
   tileBounds?: HrrrBlendBounds | null,
 ): Uint8Array {
+  if (!Number.isFinite(hrrrWeight) || flowField.length === 0) return flowField;
   const w = Math.max(0, Math.min(1, hrrrWeight));
   if (w <= 0.001) return flowField;
   const usableHrrr = hrrrField && hrrrField.length === flowField.length ? hrrrField : null;
@@ -627,7 +671,15 @@ export function blendNowcastWithHrrr(
   // skip per-pixel domain masking entirely!
   let colMask: Float32Array | null = null;
   let rowMask: Float32Array | null = null;
-  if (tileBounds && resPx * resPx === len) {
+  const validBounds =
+    tileBounds &&
+    Number.isFinite(tileBounds.west) &&
+    Number.isFinite(tileBounds.east) &&
+    Number.isFinite(tileBounds.south) &&
+    Number.isFinite(tileBounds.north) &&
+    tileBounds.east > tileBounds.west &&
+    tileBounds.north > tileBounds.south;
+  if (validBounds && tileBounds && resPx * resPx === len) {
     const coreMinLon = HRRR_EDGE_WEST + HRRR_EDGE_PAD_DEG + HRRR_FEATHER_DEG;
     const coreMaxLon = HRRR_EDGE_EAST - HRRR_EDGE_PAD_DEG - HRRR_FEATHER_DEG;
     const coreMinLat = HRRR_EDGE_SOUTH + HRRR_EDGE_PAD_DEG + HRRR_FEATHER_DEG;
@@ -729,11 +781,14 @@ export function blendNowcastWithHrrr(
  * G = dv mapped [-MAX_FLOW_UV, +MAX_FLOW_UV] -> [0, 255] (128 = 0)
  */
 export function encodeFlowToRgba(flow: OpticalFlowField): Uint8Array {
+  if (!flow || !Number.isInteger(flow.dim) || flow.dim <= 0) return new Uint8Array(0);
   const n = flow.dim * flow.dim;
   const rgba = new Uint8Array(n * 4);
   for (let i = 0; i < n; i++) {
-    const r = Math.max(0, Math.min(255, Math.round(128 + (flow.du[i] / MAX_FLOW_UV) * 127)));
-    const g = Math.max(0, Math.min(255, Math.round(128 + (flow.dv[i] / MAX_FLOW_UV) * 127)));
+    const u = i < flow.du.length && Number.isFinite(flow.du[i]) ? flow.du[i] : 0;
+    const v = i < flow.dv.length && Number.isFinite(flow.dv[i]) ? flow.dv[i] : 0;
+    const r = Math.max(0, Math.min(255, Math.round(128 + (u / MAX_FLOW_UV) * 127)));
+    const g = Math.max(0, Math.min(255, Math.round(128 + (v / MAX_FLOW_UV) * 127)));
     const o = i * 4;
     rgba[o] = r;
     rgba[o + 1] = g;

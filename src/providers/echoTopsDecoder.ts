@@ -19,7 +19,7 @@ export const KFT_TO_M = 304.8;
 export const KFT_TO_KM = 0.3048;
 
 function clamp01(v: number): number {
-  return v < 0 ? 0 : v > 1 ? 1 : v;
+  return !Number.isFinite(v) || v <= 0 ? 0 : v >= 1 ? 1 : v;
 }
 
 /**
@@ -86,13 +86,13 @@ export function decodeNoaaEchoTopKft(r: number, g: number, b: number, a: number)
 }
 
 export function encodeEchoTopKftByte(kft: number): number {
-  if (kft <= 0.5) return 0;
+  if (!Number.isFinite(kft) || kft <= 0.5) return 0;
   return Math.max(1, Math.min(255, Math.round((kft / ECHO_TOP_MAX_KFT) * 255)));
 }
 
 export function decodeEchoTopByteToKft(byteVal: number): number {
-  if (byteVal <= 0) return 0;
-  return (byteVal / 255) * ECHO_TOP_MAX_KFT;
+  if (!Number.isFinite(byteVal) || byteVal <= 0) return 0;
+  return (Math.min(255, byteVal) / 255) * ECHO_TOP_MAX_KFT;
 }
 
 /**
@@ -102,7 +102,9 @@ export function decodeEchoTopByteToKft(byteVal: number): number {
  * space so 3D storm domes look smoothly sculpted without jagged pyramid spikes.
  */
 export function smoothEchoTopField(raw: Uint8Array, size: number): Uint8Array {
+  if (!Number.isInteger(size) || size <= 0) return new Uint8Array(0);
   const pixelCount = size * size;
+  if (raw.length < pixelCount) return new Uint8Array(pixelCount);
   const despiked = new Uint8Array(pixelCount);
 
   // Pass 0: 3x3 outlier despiker (10 kft jump tolerance above 2nd-highest of 8 neighbors)

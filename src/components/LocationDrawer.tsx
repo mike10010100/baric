@@ -129,6 +129,7 @@ export function LocationDrawer(props: LocationDrawerProps) {
             type="button"
             className="drawer-action-btn drawer-expand-btn"
             onClick={() => setExpanded((v) => !v)}
+            aria-expanded={expanded}
             aria-label={expanded ? 'Shrink weather sheet' : 'Expand weather sheet'}
             title={expanded ? 'Compact view' : 'Expand details'}
           >
@@ -149,14 +150,14 @@ export function LocationDrawer(props: LocationDrawerProps) {
 
       {loading && (
         <div className="drawer-loading">
-          <Loader2 size={18} className="spin" />
+          <Loader2 size={18} className="spin" aria-hidden="true" />
           <span>Fetching live observations &amp; hourly forecast…</span>
         </div>
       )}
 
       {error && !loading && (
         <div className="decode-error" role="alert">
-          <AlertTriangle size={15} />
+          <AlertTriangle size={15} aria-hidden="true" />
           <span>{error}</span>
         </div>
       )}
@@ -177,6 +178,7 @@ export function LocationDrawer(props: LocationDrawerProps) {
                   <AlertTriangle
                     size={15}
                     style={{ color: alert.categoryColor, flexShrink: 0 }}
+                    aria-hidden="true"
                   />
                   <span>
                     <strong>{alert.event}</strong>
@@ -236,7 +238,7 @@ export function LocationDrawer(props: LocationDrawerProps) {
           {/* Metrics Row */}
           <div className="metrics-grid">
             <div className="metric-card">
-              <Wind size={14} className="metric-icon" />
+              <Wind size={14} className="metric-icon" aria-hidden="true" />
               <span className="metric-label">Wind</span>
               <span className="metric-val">
                 {fmtWind(weather.windSpeedKmh, units)}{' '}
@@ -249,7 +251,7 @@ export function LocationDrawer(props: LocationDrawerProps) {
               )}
             </div>
             <div className="metric-card">
-              <Droplets size={14} className="metric-icon" />
+              <Droplets size={14} className="metric-icon" aria-hidden="true" />
               <span className="metric-label">Humidity</span>
               <span className="metric-val">{weather.humidityPct}%</span>
               <span className="metric-sub">
@@ -261,7 +263,7 @@ export function LocationDrawer(props: LocationDrawerProps) {
             {weather.pressureHpa != null && (
               <div className="metric-card is-wide">
                 <div className="metric-wide-left">
-                  <Gauge size={14} className="metric-icon" />
+                  <Gauge size={14} className="metric-icon" aria-hidden="true" />
                   <span className="metric-label">Pressure</span>
                 </div>
                 <div className="metric-wide-right">
@@ -289,20 +291,30 @@ export function LocationDrawer(props: LocationDrawerProps) {
               <div className="hourly-bars">
                 {weather.hourly.slice(0, 10).map((h) => {
                   const hr = new Date(h.time).getHours();
-                  const lbl =
-                    hr === 0 ? '12a' : hr < 12 ? `${hr}a` : hr === 12 ? '12p' : `${hr - 12}p`;
+                  const lbl = !Number.isFinite(hr)
+                    ? '—'
+                    : hr === 0
+                      ? '12a'
+                      : hr < 12
+                        ? `${hr}a`
+                        : hr === 12
+                          ? '12p'
+                          : `${hr - 12}p`;
+                  const prob = Number.isFinite(h.precipProb)
+                    ? Math.max(0, Math.min(100, Math.round(h.precipProb)))
+                    : 0;
                   return (
                     <div key={h.time} className="hour-col">
                       <span className="hour-temp">{fmtTemp(h.tempC, units)}</span>
                       <div className="hour-bar-track">
                         <div
                           className="hour-bar-fill"
-                          style={{ height: `${Math.max(4, h.precipProb)}%` }}
-                          title={`${h.precipProb}% precip chance`}
+                          style={{ height: `${Math.max(4, prob)}%` }}
+                          title={`${prob}% precip chance`}
                         />
                       </div>
                       <span className="hour-prob">
-                        {h.precipProb > 0 ? `${h.precipProb}%` : '·'}
+                        {prob > 0 ? `${prob}%` : '·'}
                       </span>
                       <span className="hour-lbl">{lbl}</span>
                     </div>
@@ -324,7 +336,7 @@ export function LocationDrawer(props: LocationDrawerProps) {
           {weather.nearestStation && weather.nearestStation.distanceKm < 450 && (
             <div className="nearest-dome-card">
               <div className="nearest-dome-info">
-                <Radio size={15} className="accent" />
+                <Radio size={15} className="accent" aria-hidden="true" />
                 <div>
                   <div className="nearest-dome-title">
                     {weather.nearestStation.station.id} ·{' '}

@@ -144,6 +144,8 @@ function readSavedLocation(): { lat: number; lon: number } | null {
     if (
       typeof parsed.lat === 'number' &&
       typeof parsed.lon === 'number' &&
+      Number.isFinite(parsed.lat) &&
+      Number.isFinite(parsed.lon) &&
       Math.abs(parsed.lat) <= 85 &&
       Math.abs(parsed.lon) <= 180
     ) {
@@ -465,6 +467,8 @@ export function App() {
 
   const workerRef = useRef<Worker | null>(null);
   const requestIdRef = useRef(0);
+  const pointWeatherReqIdRef = useRef(0);
+  const mountedRef = useRef(true);
   const level2InitialScanKeyRef = useRef<string | undefined>(undefined);
   const level2ScansRef = useRef<Level2ScanRef[]>([]);
   level2ScansRef.current = level2Scans;
@@ -555,9 +559,17 @@ export function App() {
   }, [installPromptEvent]);
 
   useEffect(() => {
-    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      pointWeatherReqIdRef.current++;
+    };
+  }, []);
+
+  useEffect(() => {
+    const mq = window.matchMedia?.('(prefers-color-scheme: dark)');
     const onMqChange = (e: MediaQueryListEvent) => setSystemDark(e.matches);
-    mq.addEventListener('change', onMqChange);
+    mq?.addEventListener('change', onMqChange);
 
     const onStorage = (e: StorageEvent) => {
       if (e.key === SCHEME_KEY) {
@@ -570,7 +582,7 @@ export function App() {
     };
     window.addEventListener('storage', onStorage);
     return () => {
-      mq.removeEventListener('change', onMqChange);
+      mq?.removeEventListener('change', onMqChange);
       window.removeEventListener('storage', onStorage);
     };
   }, []);
@@ -620,32 +632,46 @@ export function App() {
     }
     try {
       const nextFrames = await fetchRadarTimeline(10);
+      if (!mountedRef.current) return;
       setObservedFrames(nextFrames);
       setActiveFrameIndex((prev) =>
         clearCache ? nextFrames.length - 1 : Math.min(prev, nextFrames.length - 1),
       );
       if (futureEnabledRef.current) {
-        fetchHrrrMetadata().then((m) => m && setHrrrMeta(m)).catch(() => {});
+        fetchHrrrMetadata()
+          .then((m) => {
+            if (mountedRef.current && m) setHrrrMeta(m);
+          })
+          .catch(() => {});
       }
+    } catch {
+      // Keep current timeline frames if refresh temporarily fails
     } finally {
-      if (clearCache) setTimelineLoading(false);
+      if (clearCache && mountedRef.current) setTimelineLoading(false);
     }
     fetchAllActiveAlerts()
       .then((bundle) => {
+        if (!mountedRef.current) return;
         setAlertsList(bundle.alerts);
         setAlertsGeoJson(bundle.geojson);
       })
       .catch(() => {
         // Silently degrade if alert feeds are temporarily unavailable
       });
-    void fetchJmaTargetTimes(clearCache);
+    void fetchJmaTargetTimes(clearCache).catch(() => {});
   }, []);
 
   useEffect(() => {
+    let cancelled = false;
     // Load multi-agency alerts (US NWS + Canada ECCC + MET Norway) & stations in parallel
-    loadRadarStations().then(setStations);
+    loadRadarStations()
+      .then((next) => {
+        if (!cancelled) setStations(next);
+      })
+      .catch(() => {});
     fetchAllActiveAlerts()
       .then((bundle) => {
+        if (cancelled) return;
         setAlertsList(bundle.alerts);
         setAlertsGeoJson(bundle.geojson);
       })
@@ -654,7 +680,7 @@ export function App() {
     // Sync exact NOAA OpenGeo timestamps (~145ms over HTTP/2!)
     fetchRadarTimeline(10)
       .then((nextFrames) => {
-        setObservedFrames(nextFrames);
+        if (!cancelled) setObservedFrames(nextFrames);
       })
       .catch(() => {});
 
@@ -663,8 +689,14 @@ export function App() {
       setLocating(true);
       navigator.geolocation.getCurrentPosition(
         (pos) => {
+          if (cancelled) return;
           setLocating(false);
-          const loc = { lat: pos.coords.latitude, lon: pos.coords.longitude };
+          const lat = pos.coords.latitude;
+          const lon = pos.coords.longitude;
+          if (!Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 85 || Math.abs(lon) > 180) {
+            return;
+          }
+          const loc = { lat, lon };
           setUserLocation(loc);
           try {
             localStorage.setItem(LOCATION_KEY, JSON.stringify(loc));
@@ -681,7 +713,7 @@ export function App() {
           }
         },
         () => {
-          setLocating(false);
+          if (!cancelled) setLocating(false);
         },
         { enableHighAccuracy: false, maximumAge: 300000, timeout: 8000 },
       );
@@ -692,21 +724,29 @@ export function App() {
     const scheduleRefresh = () => {
       const jitterMs = Math.floor(Math.random() * 60_000);
       refreshTimer = window.setTimeout(() => {
-        if (pageVisibleRef.current) refreshLiveFeeds(false);
+        if (pageVisibleRef.current) void refreshLiveFeeds(false);
         scheduleRefresh();
       }, 5 * 60 * 1000 + jitterMs);
     };
     scheduleRefresh();
     return () => {
+      cancelled = true;
       if (refreshTimer !== null) window.clearTimeout(refreshTimer);
     };
   }, [refreshLiveFeeds]);
 
   // Fetch HRRR model init timestamp lazily whenever Future Radar is turned on
   useEffect(() => {
-    if (futureEnabled && !hrrrMeta) {
-      fetchHrrrMetadata().then((m) => m && setHrrrMeta(m)).catch(() => {});
-    }
+    if (!futureEnabled || hrrrMeta) return;
+    let cancelled = false;
+    fetchHrrrMetadata()
+      .then((m) => {
+        if (!cancelled && m) setHrrrMeta(m);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
   }, [futureEnabled, hrrrMeta]);
 
   const handleToggleFuture = useCallback(() => {
@@ -782,15 +822,29 @@ export function App() {
 
   // On-demand fetch for Pro overlays (SPC Day 1 & Local Storm Reports)
   useEffect(() => {
-    if (proMode && overlays.spcOutlook && !spcGeoJson) {
-      fetchSpcDay1Outlook().then(setSpcGeoJson).catch(() => {});
-    }
+    if (!proMode || !overlays.spcOutlook || spcGeoJson) return;
+    let cancelled = false;
+    fetchSpcDay1Outlook()
+      .then((gj) => {
+        if (!cancelled) setSpcGeoJson(gj);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
   }, [proMode, overlays.spcOutlook, spcGeoJson]);
 
   useEffect(() => {
-    if (proMode && overlays.stormReports && !lsrGeoJson) {
-      fetchLocalStormReports().then(setLsrGeoJson).catch(() => {});
-    }
+    if (!proMode || !overlays.stormReports || lsrGeoJson) return;
+    let cancelled = false;
+    fetchLocalStormReports()
+      .then((gj) => {
+        if (!cancelled) setLsrGeoJson(gj);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
   }, [proMode, overlays.stormReports, lsrGeoJson]);
 
   // On-demand fetch & 3-minute visibility-aware refresh for live IEM NEXRAD Storm Tracks
@@ -904,6 +958,16 @@ export function App() {
         setLevel2LoadingScanKey(null);
         setLevel2Error(msg.message);
       }
+    };
+    worker.onerror = () => {
+      setLevel2Status(null);
+      setLevel2LoadingScanKey(null);
+      setLevel2Error('NEXRAD Level II decoder worker encountered an error.');
+    };
+    worker.onmessageerror = () => {
+      setLevel2Status(null);
+      setLevel2LoadingScanKey(null);
+      setLevel2Error('Unable to receive decoded NEXRAD Level II volume from worker.');
     };
     workerRef.current = worker;
     return () => {
@@ -1122,10 +1186,54 @@ export function App() {
   // Global keyboard shortcuts (Space = play/pause, Arrows = step, P = Pro, Esc = dismiss drawer)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement | null)?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      const targetEl = e.target as HTMLElement | null;
+      const tag = targetEl?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || targetEl?.isContentEditable) {
+        return;
+      }
+
+      if (e.key === 'Escape') {
+        if (activeAlert) {
+          setActiveAlert(null);
+          return;
+        }
+        if (alertCenterOpen) {
+          setAlertCenterOpen(false);
+          return;
+        }
+        if (rhiMode) {
+          setRhiMode(false);
+          setRhiPoints([]);
+          setRhiPreview(null);
+          setRhiBaseline(null);
+          setRhiHoverCoord(null);
+          return;
+        }
+        if (measureMode) {
+          setMeasureMode(false);
+          setMeasurePoints([]);
+          setMeasurePreview(null);
+          return;
+        }
+        if (proMode && proPanelOpen && isCompactViewport()) {
+          setProPanelOpen(false);
+          return;
+        }
+        pointWeatherReqIdRef.current++;
+        setWeatherLoading(false);
+        setSelectedStormCell(null);
+        setPointWeather(null);
+        setSelectedPin(null);
+        setWeatherError(null);
+        return;
+      }
+
+      // Do not intercept map shortcuts while a modal dialog or Alert Center drawer is open
+      if (activeAlert || alertCenterOpen) return;
 
       if (e.code === 'Space') {
+        // Preserve native keyboard activation when focus is on a button, link, or disclosure summary
+        if (tag === 'BUTTON' || tag === 'A' || tag === 'SUMMARY') return;
         e.preventDefault();
         if (!isSingleWsr) {
           setLoopPrimed(true);
@@ -1178,68 +1286,50 @@ export function App() {
           setCanadaLoopPrimed(true);
           setActiveFrameIndex((idx) => (idx >= frames.length - 1 ? 0 : idx + 1));
         }
-      } else if (e.key === '3' && !e.metaKey && !e.ctrlKey && !e.altKey) {
-        setView3D((v) => !v);
-      } else if (e.key.toLowerCase() === 'b' && !e.metaKey && !e.ctrlKey && !e.altKey) {
-        handleCycleBasemap();
-      } else if (e.key.toLowerCase() === 'p' && !e.metaKey && !e.ctrlKey) {
-        handleTogglePro();
-      } else if (e.key.toLowerCase() === 'w' && !e.metaKey && !e.ctrlKey) {
-        setWindEnabled((v) => !v);
-      } else if (e.key.toLowerCase() === 'c' && !e.metaKey && !e.ctrlKey) {
-        handleToggleClouds();
-      } else if (e.key.toLowerCase() === 'a' && !e.metaKey && !e.ctrlKey && !e.altKey) {
-        setAlertCenterOpen((v) => !v);
-      } else if (e.key.toLowerCase() === 'i' && !e.metaKey && !e.ctrlKey) {
-        setIsobarsEnabled((v) => !v);
-      } else if (e.key.toLowerCase() === 'm' && !e.metaKey && !e.ctrlKey) {
-        setMeasureMode((v) => {
-          if (v) {
-            setMeasurePoints([]);
-            setMeasurePreview(null);
-          }
-          return !v;
-        });
-      } else if (e.key.toLowerCase() === 'f' && !e.metaKey && !e.ctrlKey) {
-        handleToggleFuture();
-      } else if (e.key.toLowerCase() === 't' && !e.metaKey && !e.ctrlKey) {
-        setOverlays((o) => ({ ...o, stormTracks: !o.stormTracks }));
-      } else if (e.key.toLowerCase() === 'l' && !e.metaKey && !e.ctrlKey) {
-        setOverlays((o) => ({ ...o, lightning: !o.lightning }));
-      } else if (e.key.toLowerCase() === 'x' && !e.metaKey && !e.ctrlKey && isSingleWsr) {
-        handleToggleRhi();
-      } else if (e.key.toLowerCase() === 's' && !e.metaKey && !e.ctrlKey && isSingleWsr) {
-        handleToggleSplitView();
-      } else if (e.key.toLowerCase() === 'v' && !e.metaKey && !e.ctrlKey && isSingleWsr) {
-        handleToggleVolumetric3D();
-      } else if (e.key === 'Escape') {
-        if (rhiMode) {
-          setRhiMode(false);
-          setRhiPoints([]);
-          setRhiPreview(null);
-          setRhiBaseline(null);
-          setRhiHoverCoord(null);
-          return;
+      } else if (!e.metaKey && !e.ctrlKey && !e.altKey) {
+        const key = e.key.toLowerCase();
+        if (key === '3') {
+          setView3D((v) => !v);
+        } else if (key === 'b') {
+          handleCycleBasemap();
+        } else if (key === 'p') {
+          handleTogglePro();
+        } else if (key === 'w') {
+          setWindEnabled((v) => !v);
+        } else if (key === 'c') {
+          handleToggleClouds();
+        } else if (key === 'a') {
+          setAlertCenterOpen((v) => !v);
+        } else if (key === 'i') {
+          setIsobarsEnabled((v) => !v);
+        } else if (key === 'm') {
+          setMeasureMode((v) => {
+            if (v) {
+              setMeasurePoints([]);
+              setMeasurePreview(null);
+            }
+            return !v;
+          });
+        } else if (key === 'f') {
+          handleToggleFuture();
+        } else if (key === 't') {
+          setOverlays((o) => ({ ...o, stormTracks: !o.stormTracks }));
+        } else if (key === 'l') {
+          setOverlays((o) => ({ ...o, lightning: !o.lightning }));
+        } else if (key === 'x' && isSingleWsr) {
+          handleToggleRhi();
+        } else if (key === 's' && isSingleWsr) {
+          handleToggleSplitView();
+        } else if (key === 'v' && isSingleWsr) {
+          handleToggleVolumetric3D();
         }
-        if (measureMode) {
-          setMeasureMode(false);
-          setMeasurePoints([]);
-          setMeasurePreview(null);
-          return;
-        }
-        if (proMode && proPanelOpen && isCompactViewport()) {
-          setProPanelOpen(false);
-          return;
-        }
-        setSelectedStormCell(null);
-        setPointWeather(null);
-        setSelectedPin(null);
-        setWeatherError(null);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
+    activeAlert,
+    alertCenterOpen,
     frames.length,
     handleCycleBasemap,
     handleToggleClouds,
@@ -1323,9 +1413,6 @@ export function App() {
         setRhiPreview(null);
         setRhiBaseline(null);
         setRhiHoverCoord(null);
-        setStormMotion((prev) =>
-          prev.source === 'manual' ? prev : { fromDeg: 245, speedKt: 30, source: 'default' },
-        );
         setLevel2Volumes({});
         setLevel2Scans([]);
         setLevel2ActiveIndex(0);
@@ -1358,6 +1445,10 @@ export function App() {
 
   const inspectPoint = useCallback(
     (lat: number, lon: number, labelOverride?: string) => {
+      if (!Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 85 || Math.abs(lon) > 180) {
+        return;
+      }
+      const reqId = ++pointWeatherReqIdRef.current;
       urlDirtyRef.current = true;
       setSelectedStormCell(null);
       setSelectedPin({ lat, lon });
@@ -1365,10 +1456,12 @@ export function App() {
       setWeatherError(null);
       fetchPointWeather(lat, lon, stations, labelOverride)
         .then((w) => {
+          if (reqId !== pointWeatherReqIdRef.current) return;
           setPointWeather(w);
           setWeatherLoading(false);
         })
         .catch((err) => {
+          if (reqId !== pointWeatherReqIdRef.current) return;
           setWeatherLoading(false);
           setWeatherError(err instanceof Error ? err.message : 'Unable to fetch forecast');
         });
@@ -1618,8 +1711,14 @@ export function App() {
     setLocating(true);
     navigator.geolocation.getCurrentPosition(
       (pos) => {
+        if (!mountedRef.current) return;
         setLocating(false);
-        const loc = { lat: pos.coords.latitude, lon: pos.coords.longitude };
+        const lat = pos.coords.latitude;
+        const lon = pos.coords.longitude;
+        if (!Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 85 || Math.abs(lon) > 180) {
+          return;
+        }
+        const loc = { lat, lon };
         setUserLocation(loc);
         try {
           localStorage.setItem(LOCATION_KEY, JSON.stringify(loc));
@@ -1634,7 +1733,7 @@ export function App() {
         inspectPoint(loc.lat, loc.lon);
       },
       () => {
-        setLocating(false);
+        if (mountedRef.current) setLocating(false);
       },
       { enableHighAccuracy: false, maximumAge: 60000, timeout: 8000 },
     );
@@ -1769,7 +1868,11 @@ export function App() {
       if (
         msg?.type === 'BARIC_FOCUS_ALERT' &&
         typeof msg.lat === 'number' &&
-        typeof msg.lon === 'number'
+        typeof msg.lon === 'number' &&
+        Number.isFinite(msg.lat) &&
+        Number.isFinite(msg.lon) &&
+        Math.abs(msg.lat) <= 85 &&
+        Math.abs(msg.lon) <= 180
       ) {
         userInteractedCameraRef.current = true;
         setCameraCommand({
@@ -1820,6 +1923,8 @@ export function App() {
             return merged;
           });
         }
+      } catch {
+        // Silently degrade if background watchdog evaluation fails transiently
       } finally {
         if (active) setWatchdogChecking(false);
       }
@@ -1858,6 +1963,10 @@ export function App() {
     () => pickHeadlineAlert(watchedStatuses),
     [watchedStatuses],
   );
+
+  const handleCloseAlertCenter = useCallback(() => {
+    setAlertCenterOpen(false);
+  }, []);
 
   const handleFlyToWatchedPlace = useCallback(
     (lat: number, lon: number, name: string) => {
@@ -2071,6 +2180,8 @@ export function App() {
           onSelectStormCell={(cell) => {
             setSelectedStormCell(cell);
             if (cell) {
+              pointWeatherReqIdRef.current++;
+              setWeatherLoading(false);
               setPointWeather(null);
               setSelectedPin(null);
               setWeatherError(null);
@@ -2394,6 +2505,8 @@ export function App() {
         onOpenAlertCenter={() => setAlertCenterOpen(true)}
         units={units}
         onClose={() => {
+          pointWeatherReqIdRef.current++;
+          setWeatherLoading(false);
           setPointWeather(null);
           setSelectedPin(null);
           setWeatherError(null);
@@ -2484,7 +2597,7 @@ export function App() {
 
       <AlertCenterPanel
         open={alertCenterOpen}
-        onClose={() => setAlertCenterOpen(false)}
+        onClose={handleCloseAlertCenter}
         rules={alertRules}
         onUpdateRules={handleUpdateAlertRules}
         onToggleMutePlace={handleToggleMutePlace}

@@ -32,6 +32,7 @@ import {
 } from './registry';
 import { buildTileFlowPrior } from './steeringFlow';
 import type { TileWorkerRequest, TileWorkerResponse } from './tileWorker';
+import { fetchWithTimeout, isAbortError } from '../utils/fetchWithTimeout';
 
 const SAMPLE_GRID = 32;
 let emptyImageData: ImageData | null = null;
@@ -70,9 +71,10 @@ class LruCache<K, V> {
   set(key: K, value: V): void {
     if (this.map.has(key)) this.map.delete(key);
     this.map.set(key, value);
-    if (this.map.size > this.maxSize) {
+    while (this.map.size > this.maxSize) {
       const oldest = this.map.keys().next().value;
-      if (oldest !== undefined) this.map.delete(oldest);
+      if (oldest === undefined) break;
+      this.map.delete(oldest);
     }
   }
 
@@ -101,11 +103,16 @@ const inflightFlows = new Set<string>();
 
 const fieldListeners = new Set<() => void>();
 let fieldCacheVersion = 0;
+let cacheGeneration = 0;
 
 function notifyFieldListeners(): void {
   fieldCacheVersion++;
   for (const fn of fieldListeners) {
-    fn();
+    try {
+      fn();
+    } catch {
+      // Isolate subscriber exceptions
+    }
   }
 }
 
@@ -332,44 +339,187 @@ export function requestFlowRgbaAsync(
 }
 
 // 4-Worker parallel tile decoding & harmonizing pool (true multi-core off-main-thread!)
-interface PendingJob {
+interface PendingEntry {
+  workerIdx: number;
   resolve: (res: TileWorkerResponse) => void;
   reject: (err: unknown) => void;
+  timer: ReturnType<typeof setTimeout>;
+  cleanupAbort?: () => void;
 }
 
+const MAX_WORKER_RESPAWNS = 3;
+const NETWORK_JOB_TIMEOUT_MS = 25_000;
+const CPU_JOB_TIMEOUT_MS = 15_000;
+
 class TileWorkerPool {
-  private workers: Worker[] = [];
-  private pending = new Map<number, { workerIdx: number; job: PendingJob }>();
+  private workers: Array<Worker | null> = [];
+  private crashCounts: number[] = [];
+  private pending = new Map<number, PendingEntry>();
   private nextId = 1;
   private rrIdx = 0;
 
   constructor(poolSize: number) {
     for (let i = 0; i < poolSize; i++) {
+      this.crashCounts.push(0);
+      this.workers.push(this.spawnWorker(i));
+    }
+  }
+
+  private spawnWorker(idx: number): Worker | null {
+    try {
       const worker = new Worker(new URL('./tileWorker.ts', import.meta.url), {
         type: 'module',
       });
       worker.onmessage = (ev: MessageEvent<TileWorkerResponse>) => {
         const msg = ev.data;
+        if (!msg || typeof msg !== 'object' || typeof msg.id !== 'number') return;
         const entry = this.pending.get(msg.id);
-        if (!entry) return;
+        if (!entry) {
+          // Close orphaned ImageBitmap if the job already aborted or timed out
+          if (msg.type === 'done' && !msg.empty) {
+            msg.bitmap.close();
+          }
+          return;
+        }
         this.pending.delete(msg.id);
+        clearTimeout(entry.timer);
+        entry.cleanupAbort?.();
         if (msg.type === 'aborted') {
-          entry.job.reject(new DOMException('Aborted', 'AbortError'));
+          entry.reject(new DOMException('Aborted', 'AbortError'));
+        } else if (msg.type === 'error') {
+          entry.reject(new Error(msg.message || 'Tile worker error'));
         } else {
-          entry.job.resolve(msg);
+          entry.resolve(msg);
         }
       };
-      worker.onerror = () => {
-        // Reject any jobs waiting on this worker so MapLibre retries cleanly
-        for (const [id, entry] of this.pending.entries()) {
-          if (entry.workerIdx === i) {
-            this.pending.delete(id);
-            entry.job.resolve({ type: 'done', id, empty: true, cacheable: false });
+      const onFault = (reason: string) => {
+        this.handleWorkerFault(idx, worker, reason);
+      };
+      worker.onerror = () => onFault('Tile worker crashed');
+      worker.onmessageerror = () => onFault('Tile worker message deserialization failed');
+      return worker;
+    } catch {
+      return null;
+    }
+  }
+
+  private handleWorkerFault(workerIdx: number, faultedWorker: Worker, reason: string): void {
+    // Reject every job waiting on this worker so callers clean up state and never hang
+    for (const [id, entry] of this.pending.entries()) {
+      if (entry.workerIdx === workerIdx) {
+        this.pending.delete(id);
+        clearTimeout(entry.timer);
+        entry.cleanupAbort?.();
+        entry.reject(new Error(reason));
+      }
+    }
+    if (this.workers[workerIdx] === faultedWorker) {
+      try {
+        faultedWorker.terminate();
+      } catch {
+        // Ignore terminate error
+      }
+      this.workers[workerIdx] = null;
+      this.crashCounts[workerIdx] = (this.crashCounts[workerIdx] ?? 0) + 1;
+    }
+  }
+
+  hasHealthyWorker(): boolean {
+    for (let i = 0; i < this.workers.length; i++) {
+      if (this.workers[i] !== null || (this.crashCounts[i] ?? 0) <= MAX_WORKER_RESPAWNS) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private pickWorker(): { workerIdx: number; worker: Worker } | null {
+    const count = this.workers.length;
+    for (let attempt = 0; attempt < count; attempt++) {
+      const workerIdx = this.rrIdx++ % count;
+      let worker = this.workers[workerIdx];
+      if (!worker && (this.crashCounts[workerIdx] ?? 0) <= MAX_WORKER_RESPAWNS) {
+        worker = this.spawnWorker(workerIdx);
+        this.workers[workerIdx] = worker;
+      }
+      if (worker) return { workerIdx, worker };
+    }
+    return null;
+  }
+
+  private dispatch(
+    buildRequest: (id: number) => TileWorkerRequest,
+    timeoutMs: number,
+    signal?: AbortSignal,
+    sendAbortOnCancel = false,
+  ): Promise<TileWorkerResponse> {
+    if (signal?.aborted) {
+      return Promise.reject(new DOMException('Aborted', 'AbortError'));
+    }
+    const picked = this.pickWorker();
+    if (!picked) {
+      return Promise.reject(new Error('No healthy tile workers available'));
+    }
+    const { workerIdx, worker } = picked;
+    const id = this.nextId++;
+
+    return new Promise((resolve, reject) => {
+      const cleanupAbort = signal
+        ? () => signal.removeEventListener('abort', onAbort)
+        : undefined;
+
+      const onAbort = () => {
+        const entry = this.pending.get(id);
+        if (!entry) return;
+        this.pending.delete(id);
+        clearTimeout(entry.timer);
+        if (sendAbortOnCancel) {
+          try {
+            worker.postMessage({ type: 'abort', id } satisfies TileWorkerRequest);
+          } catch {
+            // Worker already closed
           }
         }
+        reject(new DOMException('Aborted', 'AbortError'));
       };
-      this.workers.push(worker);
-    }
+
+      const timer = setTimeout(() => {
+        const entry = this.pending.get(id);
+        if (!entry) return;
+        this.pending.delete(id);
+        entry.cleanupAbort?.();
+        if (sendAbortOnCancel) {
+          try {
+            worker.postMessage({ type: 'abort', id } satisfies TileWorkerRequest);
+          } catch {
+            // Worker already closed
+          }
+        }
+        reject(new DOMException(`Worker job timed out after ${timeoutMs}ms`, 'TimeoutError'));
+      }, timeoutMs);
+
+      signal?.addEventListener('abort', onAbort, { once: true });
+
+      this.pending.set(id, {
+        workerIdx,
+        resolve,
+        reject,
+        timer,
+        cleanupAbort,
+      });
+
+      try {
+        worker.postMessage(buildRequest(id));
+      } catch (err) {
+        const entry = this.pending.get(id);
+        if (entry) {
+          this.pending.delete(id);
+          clearTimeout(entry.timer);
+          entry.cleanupAbort?.();
+        }
+        reject(err);
+      }
+    });
   }
 
   runRender(
@@ -379,47 +529,19 @@ class TileWorkerPool {
     paletteId: PaletteId,
     signal: AbortSignal,
   ): Promise<TileWorkerResponse> {
-    if (signal.aborted) {
-      return Promise.reject(new DOMException('Aborted', 'AbortError'));
-    }
-    const id = this.nextId++;
-    const workerIdx = this.rrIdx++ % this.workers.length;
-    const worker = this.workers[workerIdx];
-
-    return new Promise((resolve, reject) => {
-      const onAbort = () => {
-        const entry = this.pending.get(id);
-        if (entry) {
-          this.pending.delete(id);
-          worker.postMessage({ type: 'abort', id } satisfies TileWorkerRequest);
-          reject(new DOMException('Aborted', 'AbortError'));
-        }
-      };
-      signal.addEventListener('abort', onAbort, { once: true });
-
-      this.pending.set(id, {
-        workerIdx,
-        job: {
-          resolve: (r) => {
-            signal.removeEventListener('abort', onAbort);
-            resolve(r);
-          },
-          reject: (e) => {
-            signal.removeEventListener('abort', onAbort);
-            reject(e);
-          },
-        },
-      });
-
-      worker.postMessage({
+    return this.dispatch(
+      (id) => ({
         type: 'render',
         id,
         tasks,
         bbox,
         resPx,
         paletteId,
-      } satisfies TileWorkerRequest);
-    });
+      }),
+      NETWORK_JOB_TIMEOUT_MS,
+      signal,
+      true,
+    );
   }
 
   runNowcast(
@@ -440,38 +562,8 @@ class TileWorkerPool {
       tileBounds?: HrrrBlendBounds;
     },
   ): Promise<TileWorkerResponse> {
-    if (signal.aborted) {
-      return Promise.reject(new DOMException('Aborted', 'AbortError'));
-    }
-    const id = this.nextId++;
-    const workerIdx = this.rrIdx++ % this.workers.length;
-    const worker = this.workers[workerIdx];
-
-    return new Promise((resolve, reject) => {
-      const onAbort = () => {
-        const entry = this.pending.get(id);
-        if (entry) {
-          this.pending.delete(id);
-          reject(new DOMException('Aborted', 'AbortError'));
-        }
-      };
-      signal.addEventListener('abort', onAbort, { once: true });
-
-      this.pending.set(id, {
-        workerIdx,
-        job: {
-          resolve: (r) => {
-            signal.removeEventListener('abort', onAbort);
-            resolve(r);
-          },
-          reject: (e) => {
-            signal.removeEventListener('abort', onAbort);
-            reject(e);
-          },
-        },
-      });
-
-      worker.postMessage({
+    return this.dispatch(
+      (id) => ({
         type: 'nowcast',
         id,
         currRing,
@@ -487,8 +579,11 @@ class TileWorkerPool {
         hrrrWeight: extras?.hrrrWeight,
         hrrrFadeToClear: extras?.hrrrFadeToClear,
         tileBounds: extras?.tileBounds,
-      } satisfies TileWorkerRequest);
-    });
+      }),
+      CPU_JOB_TIMEOUT_MS,
+      signal,
+      false,
+    );
   }
 
   runFlow(
@@ -497,24 +592,17 @@ class TileWorkerPool {
     resPx: number,
     prior?: OpticalFlowPrior | null,
   ): Promise<TileWorkerResponse> {
-    const id = this.nextId++;
-    const workerIdx = this.rrIdx++ % this.workers.length;
-    const worker = this.workers[workerIdx];
-
-    return new Promise((resolve, reject) => {
-      this.pending.set(id, {
-        workerIdx,
-        job: { resolve, reject },
-      });
-      worker.postMessage({
+    return this.dispatch(
+      (id) => ({
         type: 'flow',
         id,
         ringA,
         ringB,
         resPx,
         prior: prior ?? undefined,
-      } satisfies TileWorkerRequest);
-    });
+      }),
+      CPU_JOB_TIMEOUT_MS,
+    );
   }
 
   runEchoTops(
@@ -522,44 +610,17 @@ class TileWorkerPool {
     resPx: number,
     signal?: AbortSignal,
   ): Promise<TileWorkerResponse> {
-    if (signal?.aborted) {
-      return Promise.reject(new DOMException('Aborted', 'AbortError'));
-    }
-    const id = this.nextId++;
-    const workerIdx = this.rrIdx++ % this.workers.length;
-    const worker = this.workers[workerIdx];
-
-    return new Promise((resolve, reject) => {
-      const onAbort = () => {
-        const entry = this.pending.get(id);
-        if (entry) {
-          this.pending.delete(id);
-          worker.postMessage({ type: 'abort', id } satisfies TileWorkerRequest);
-          reject(new DOMException('Aborted', 'AbortError'));
-        }
-      };
-      signal?.addEventListener('abort', onAbort, { once: true });
-
-      this.pending.set(id, {
-        workerIdx,
-        job: {
-          resolve: (r) => {
-            signal?.removeEventListener('abort', onAbort);
-            resolve(r);
-          },
-          reject: (e) => {
-            signal?.removeEventListener('abort', onAbort);
-            reject(e);
-          },
-        },
-      });
-      worker.postMessage({
+    return this.dispatch(
+      (id) => ({
         type: 'echo-tops',
         id,
         urls,
         resPx,
-      } satisfies TileWorkerRequest);
-    });
+      }),
+      NETWORK_JOB_TIMEOUT_MS,
+      signal,
+      true,
+    );
   }
 }
 
@@ -572,7 +633,7 @@ function getWorkerPool(): TileWorkerPool | null {
     const cores = typeof navigator !== 'undefined' ? navigator.hardwareConcurrency || 4 : 4;
     workerPool = new TileWorkerPool(Math.min(4, Math.max(2, cores)));
   }
-  return workerPool;
+  return workerPool.hasHealthyWorker() ? workerPool : null;
 }
 
 // Fast local LUT recolor helper for instant cached field -> ImageBitmap (< 0.8 ms!)
@@ -604,6 +665,9 @@ async function recolorCachedField(
   resPx: number,
   paletteId: PaletteId,
 ): Promise<ImageBitmap> {
+  if (!Number.isInteger(resPx) || resPx <= 0 || packedField.length < resPx * resPx) {
+    return createEmptyBitmap();
+  }
   const { rainLut, snowLut, mixLut, iceLut } = getLuts(paletteId);
   const luts = [rainLut, snowLut, mixLut, iceLut];
   const pixelCount = resPx * resPx;
@@ -631,13 +695,24 @@ async function renderOnMainThread(
   resPx: number,
   paletteId: PaletteId,
   signal: AbortSignal,
-): Promise<{ bitmap: ImageBitmap | null; packedField?: Uint8Array; telemetry?: Uint8Array }> {
+): Promise<{
+  bitmap: ImageBitmap | null;
+  cacheable: boolean;
+  packedField?: Uint8Array;
+  telemetry?: Uint8Array;
+}> {
   if (tasks.length === 1 && tasks[0].passthrough) {
-    const res = await fetch(tasks[0].url, { mode: 'cors', signal });
-    if (!res.ok) return { bitmap: null };
-    const blob = await res.blob();
-    if (blob.size < 80) return { bitmap: null };
-    return { bitmap: await createImageBitmap(blob) };
+    try {
+      const res = await fetchWithTimeout(tasks[0].url, { mode: 'cors', signal }, 12_000);
+      if (!res.ok) return { bitmap: null, cacheable: false };
+      const blob = await res.blob();
+      if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+      if (blob.size < 80) return { bitmap: null, cacheable: true };
+      return { bitmap: await createImageBitmap(blob), cacheable: true };
+    } catch (err) {
+      if (signal.aborted || isAbortError(err)) throw err;
+      return { bitmap: null, cacheable: false };
+    }
   }
 
   const pixelCount = resPx * resPx;
@@ -646,75 +721,80 @@ async function renderOnMainThread(
   const maskClassField = new Uint8Array(pixelCount);
   const maskFloorField = new Uint8Array(pixelCount);
   let anyData = false;
+  let anyPrimaryOk = false;
+  let anyPrimaryFailed = false;
 
-  await Promise.all(
-    tasks.map(async (task) => {
+  const taskResults = await Promise.all(
+    tasks.map(async (task): Promise<{ buf: Uint8ClampedArray | null; ok: boolean }> => {
       try {
-        const res = await fetch(task.url, { mode: 'cors', signal });
-        if (!res.ok) return;
+        const res = await fetchWithTimeout(task.url, { mode: 'cors', signal }, 12_000);
+        if (!res.ok) return { buf: null, ok: false };
         const blob = await res.blob();
-        if (blob.size < 80) return;
+        if (signal.aborted) return { buf: null, ok: false };
+        if (blob.size < 80) return { buf: null, ok: true };
         const bmp = await createImageBitmap(blob);
-        const c = document.createElement('canvas');
-        c.width = resPx;
-        c.height = resPx;
-        const ctx = c.getContext('2d', { willReadFrequently: true })!;
-        ctx.imageSmoothingEnabled = !(task.isPrecipMask || task.isMultiClass);
-        ctx.drawImage(bmp, 0, 0, resPx, resPx);
-        bmp.close();
-        const buf = ctx.getImageData(0, 0, resPx, resPx).data;
+        try {
+          const c = document.createElement('canvas');
+          c.width = resPx;
+          c.height = resPx;
+          const ctx = c.getContext('2d', { willReadFrequently: true });
+          if (!ctx) return { buf: null, ok: false };
+          ctx.imageSmoothingEnabled = !(task.isPrecipMask || task.isMultiClass);
+          ctx.drawImage(bmp, 0, 0, resPx, resPx);
+          return { buf: ctx.getImageData(0, 0, resPx, resPx).data, ok: true };
+        } finally {
+          bmp.close();
+        }
+      } catch {
+        return { buf: null, ok: false };
+      }
+    }),
+  );
 
-        if (task.isPrecipMask) {
-          const packedLut = getPackedDecoderLut(task.decoder as PackedDecoderKind);
-          const allowFloor = task.decoder === 'eccc-sfcptype-mask';
-          for (let p = 0; p < pixelCount; p++) {
-            const o = p * 4;
-            if (buf[o + 3] < 40) continue;
-            const r = buf[o];
-            const g = buf[o + 1];
-            const b = buf[o + 2];
-            if (r < 12 && g < 12 && b < 12) continue;
-            const decoded = packedLut[((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3)];
-            const cls = (decoded >> PRECIP_CLASS_SHIFT) & 3;
-            if (cls > 0) {
-              maskClassField[p] = cls;
-              if (allowFloor) {
-                const fl = decoded & PRECIP_INTENSITY_MASK;
-                if (fl > maskFloorField[p]) {
-                  maskFloorField[p] = fl;
-                  anyData = true;
-                }
+  if (signal.aborted) {
+    throw new DOMException('Aborted', 'AbortError');
+  }
+
+  for (const fallbackPass of [false, true]) {
+    for (let tIdx = 0; tIdx < tasks.length; tIdx++) {
+      const task = tasks[tIdx];
+      if (Boolean(task.isFallback) !== fallbackPass) continue;
+      const entry = taskResults[tIdx];
+      if (!task.isPrecipMask && !task.isFallback) {
+        if (entry.ok) anyPrimaryOk = true;
+        else anyPrimaryFailed = true;
+      }
+      const buf = entry.buf;
+      if (!buf) continue;
+
+      if (task.isPrecipMask) {
+        const packedLut = getPackedDecoderLut(task.decoder as PackedDecoderKind);
+        const allowFloor = task.decoder === 'eccc-sfcptype-mask';
+        for (let p = 0; p < pixelCount; p++) {
+          const o = p * 4;
+          if (buf[o + 3] < 40) continue;
+          const r = buf[o];
+          const g = buf[o + 1];
+          const b = buf[o + 2];
+          if (r < 12 && g < 12 && b < 12) continue;
+          const decoded = packedLut[((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3)];
+          const cls = (decoded >> PRECIP_CLASS_SHIFT) & 3;
+          if (cls > 0) {
+            maskClassField[p] = cls;
+            if (allowFloor) {
+              const fl = decoded & PRECIP_INTENSITY_MASK;
+              if (fl > maskFloorField[p]) {
+                maskFloorField[p] = fl;
+                anyData = true;
               }
             }
           }
-          return;
         }
+        continue;
+      }
 
-        if (task.isMultiClass) {
-          const packedLut = getPackedDecoderLut(task.decoder as PackedDecoderKind);
-          for (let p = 0; p < pixelCount; p++) {
-            const o = p * 4;
-            const a = buf[o + 3];
-            if (a < 18) continue;
-            const r = buf[o];
-            const g = buf[o + 1];
-            const b = buf[o + 2];
-            if (r < 12 && g < 12 && b < 12) continue;
-            const decoded = packedLut[((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3)];
-            let v63 = decoded & PRECIP_INTENSITY_MASK;
-            if (v63 === 0) continue;
-            if (a < 220) v63 = Math.round((v63 * a) / 220);
-            if (v63 > intensityField[p]) {
-              intensityField[p] = v63;
-              classField[p] = (decoded >> PRECIP_CLASS_SHIFT) & 3;
-              anyData = true;
-            }
-          }
-          return;
-        }
-
-        const lut = getAgencyDecoderLut(task.decoder);
-        const taskClass = task.isSnow ? PRECIP_SNOW : PRECIP_RAIN;
+      if (task.isMultiClass) {
+        const packedLut = getPackedDecoderLut(task.decoder as PackedDecoderKind);
         for (let p = 0; p < pixelCount; p++) {
           const o = p * 4;
           const a = buf[o + 3];
@@ -723,24 +803,47 @@ async function renderOnMainThread(
           const g = buf[o + 1];
           const b = buf[o + 2];
           if (r < 12 && g < 12 && b < 12) continue;
-          let v255 = lut[((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3)];
-          if (v255 === 0) continue;
-          if (a < 220) v255 = Math.round((v255 * a) / 220);
-          const v63 = Math.min(63, Math.round((v255 / 255) * 63));
+          const decoded = packedLut[((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3)];
+          let v63 = decoded & PRECIP_INTENSITY_MASK;
+          if (v63 === 0) continue;
+          if (a < 220) v63 = Math.round((v63 * a) / 220);
           if (v63 > intensityField[p]) {
             intensityField[p] = v63;
-            classField[p] = taskClass;
+            classField[p] = (decoded >> PRECIP_CLASS_SHIFT) & 3;
             anyData = true;
           }
         }
-      } catch {
-        // Ignore single upstream error
+        continue;
       }
-    }),
-  );
 
-  if (!anyData) return { bitmap: null };
+      const lut = getAgencyDecoderLut(task.decoder);
+      const taskClass = task.isSnow ? PRECIP_SNOW : PRECIP_RAIN;
+      for (let p = 0; p < pixelCount; p++) {
+        if (fallbackPass && intensityField[p] > 0) continue;
+        const o = p * 4;
+        const a = buf[o + 3];
+        if (a < 18) continue;
+        const r = buf[o];
+        const g = buf[o + 1];
+        const b = buf[o + 2];
+        if (r < 12 && g < 12 && b < 12) continue;
+        let v255 = lut[((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3)];
+        if (v255 === 0) continue;
+        if (a < 220) v255 = Math.round((v255 * a) / 220);
+        const v63 = Math.min(63, Math.round((v255 / 255) * 63));
+        if (v63 > intensityField[p]) {
+          intensityField[p] = v63;
+          classField[p] = taskClass;
+          anyData = true;
+        }
+      }
+    }
+  }
+
+  const cacheable = !(anyPrimaryFailed && !anyPrimaryOk);
+  if (!anyData) return { bitmap: null, cacheable };
   const packedField = new Uint8Array(pixelCount);
+  let anyPacked = false;
   for (let p = 0; p < pixelCount; p++) {
     let v = intensityField[p];
     let cls = classField[p];
@@ -752,10 +855,23 @@ async function renderOnMainThread(
         cls = mCls;
       }
     }
-    if (v > 1) packedField[p] = (cls << PRECIP_CLASS_SHIFT) | Math.min(63, v);
+    if (v > 1) {
+      packedField[p] = (cls << PRECIP_CLASS_SHIFT) | Math.min(63, v);
+      anyPacked = true;
+    }
   }
+  if (!anyPacked) return { bitmap: null, cacheable };
+  const telemetry = buildTelemetryGrid(packedField, resPx);
   const bitmap = await recolorCachedField(packedField, resPx, paletteId);
-  return { bitmap, packedField };
+  return { bitmap, cacheable: true, packedField, telemetry };
+}
+
+function safeDecodeComponent(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
 }
 
 let protocolRegistered = false;
@@ -783,12 +899,26 @@ export function registerBaricTileProtocol(): void {
     const paletteId = (parts[1] as PaletteId) || 'atmospheric';
     const resPx = Math.min(512, Math.max(128, parseInt(parts[2], 10) || 512));
     const winterPrecip = parts[3] !== 'w0';
-    const timeIso = decodeURIComponent(parts[4] === 'live' ? '' : parts[4]);
-    const iemOffset = decodeURIComponent(parts[5] === 'now' ? '' : parts[5]);
+    const timeIso = safeDecodeComponent(parts[4] === 'live' ? '' : parts[4]);
+    const iemOffset = safeDecodeComponent(parts[5] === 'now' ? '' : parts[5]);
     const z = parseInt(parts[6], 10);
     const x = parseInt(parts[7], 10);
     const y = parseInt(parts[8], 10);
+    if (
+      !Number.isInteger(z) ||
+      !Number.isInteger(x) ||
+      !Number.isInteger(y) ||
+      z < 0 ||
+      z > 14 ||
+      x < 0 ||
+      x >= 2 ** z ||
+      y < 0 ||
+      y >= 2 ** z
+    ) {
+      return { data: await createEmptyBitmap() };
+    }
     const wTag = winterPrecip ? 'w1' : 'w0';
+    const reqGen = cacheGeneration;
 
     // Palette-independent cache key: switching palettes or re-looping hits RAM with 0 network!
     const fieldKey = buildFieldCacheKey(
@@ -865,6 +995,8 @@ export function registerBaricTileProtocol(): void {
                   if (entry && !entry.empty && entry.packedField) {
                     ring[idx] = entry.packedField;
                   }
+                }).catch((err) => {
+                  if (abortController.signal.aborted || isAbortError(err)) throw err;
                 }),
               );
             } else {
@@ -898,7 +1030,10 @@ export function registerBaricTileProtocol(): void {
               winterPrecip,
               abortController.signal,
               false,
-            )
+            ).catch((err) => {
+              if (abortController.signal.aborted || isAbortError(err)) throw err;
+              return null;
+            })
           : Promise.resolve(null),
       ]);
 
@@ -914,8 +1049,10 @@ export function registerBaricTileProtocol(): void {
       // (so brand-new HRRR convective initiation still fades in cleanly at +30m/+45m/+60m!)
       const hasAnyCurr = currRing.some(Boolean);
       if (!hasAnyCurr && !hrrrField) {
-        fieldCache.set(fieldKey, { empty: true, resPx: nowRes });
-        notifyFieldListeners();
+        if (reqGen === cacheGeneration) {
+          fieldCache.set(fieldKey, { empty: true, resPx: nowRes });
+          notifyFieldListeners();
+        }
         return { data: await createEmptyBitmap() };
       }
 
@@ -928,42 +1065,52 @@ export function registerBaricTileProtocol(): void {
       const pool = getWorkerPool();
 
       if (pool) {
-        const resp = await pool.runNowcast(
-          currRing,
-          prevRing,
-          nowRes,
-          scale,
-          decay,
-          paletteId,
-          abortController.signal,
-          prior,
-          {
-            echoTopRing: echoTopInfo?.ring,
-            echoTopResPx: echoTopInfo?.resPx,
-            hrrrField,
-            hrrrWeight: effectiveHrrrWeight,
-            hrrrFadeToClear,
-            tileBounds,
-          },
-        );
-        if (resp.type !== 'done' || resp.empty) {
-          fieldCache.set(fieldKey, { empty: true, resPx: nowRes });
-          notifyFieldListeners();
-          return { data: await createEmptyBitmap() };
+        let resp: TileWorkerResponse | null = null;
+        try {
+          resp = await pool.runNowcast(
+            currRing,
+            prevRing,
+            nowRes,
+            scale,
+            decay,
+            paletteId,
+            abortController.signal,
+            prior,
+            {
+              echoTopRing: echoTopInfo?.ring,
+              echoTopResPx: echoTopInfo?.resPx,
+              hrrrField,
+              hrrrWeight: effectiveHrrrWeight,
+              hrrrFadeToClear,
+              tileBounds,
+            },
+          );
+        } catch (err) {
+          if (abortController.signal.aborted || isAbortError(err)) throw err;
+          resp = null;
         }
-        if (resp.packedField) {
-          fieldCache.set(fieldKey, {
-            empty: false,
-            resPx: nowRes,
-            packedField: resp.packedField,
-            telemetry: resp.telemetry,
-          });
-          if (resp.telemetry) {
-            telemetryByCoord.set(`${wTag}/${timeIso}/${z}/${x}/${y}`, resp.telemetry);
+        if (resp) {
+          if (resp.type !== 'done' || resp.empty) {
+            if (resp.type === 'done' && resp.empty && resp.cacheable !== false && reqGen === cacheGeneration) {
+              fieldCache.set(fieldKey, { empty: true, resPx: nowRes });
+              notifyFieldListeners();
+            }
+            return { data: await createEmptyBitmap() };
           }
-          notifyFieldListeners();
+          if (resp.packedField && reqGen === cacheGeneration) {
+            fieldCache.set(fieldKey, {
+              empty: false,
+              resPx: nowRes,
+              packedField: resp.packedField,
+              telemetry: resp.telemetry,
+            });
+            if (resp.telemetry) {
+              telemetryByCoord.set(`${wTag}/${timeIso}/${z}/${x}/${y}`, resp.telemetry);
+            }
+            notifyFieldListeners();
+          }
+          return { data: resp.bitmap };
         }
-        return { data: resp.bitmap };
       }
 
       // Main-thread fallback only when Workers/OffscreenCanvas are unavailable
@@ -1012,20 +1159,24 @@ export function registerBaricTileProtocol(): void {
         }
       }
       if (!anyEcho) {
-        fieldCache.set(fieldKey, { empty: true, resPx: nowRes });
-        notifyFieldListeners();
+        if (reqGen === cacheGeneration) {
+          fieldCache.set(fieldKey, { empty: true, resPx: nowRes });
+          notifyFieldListeners();
+        }
         return { data: await createEmptyBitmap() };
       }
 
       const telemetry = buildTelemetryGrid(advected, nowRes);
-      fieldCache.set(fieldKey, {
-        empty: false,
-        resPx: nowRes,
-        packedField: advected,
-        telemetry,
-      });
-      telemetryByCoord.set(`${wTag}/${timeIso}/${z}/${x}/${y}`, telemetry);
-      notifyFieldListeners();
+      if (reqGen === cacheGeneration) {
+        fieldCache.set(fieldKey, {
+          empty: false,
+          resPx: nowRes,
+          packedField: advected,
+          telemetry,
+        });
+        telemetryByCoord.set(`${wTag}/${timeIso}/${z}/${x}/${y}`, telemetry);
+        notifyFieldListeners();
+      }
       const bitmap = await recolorCachedField(advected, nowRes, paletteId);
       return { data: bitmap };
     }
@@ -1073,7 +1224,61 @@ interface EnsuredFieldResult extends CachedField {
   directBitmap?: ImageBitmap;
 }
 
-const inflightFetches = new Map<string, Promise<EnsuredFieldResult | null>>();
+interface InflightFetchEntry {
+  promise: Promise<EnsuredFieldResult | null>;
+  controller: AbortController;
+  waiters: number;
+  initiatorAborted: boolean;
+}
+
+const inflightFetches = new Map<string, InflightFetchEntry>();
+
+function awaitWithCallerAbort(
+  promise: Promise<EnsuredFieldResult | null>,
+  entry: InflightFetchEntry,
+  signal: AbortSignal,
+  isInitiator: boolean,
+): Promise<EnsuredFieldResult | null> {
+  if (signal.aborted) {
+    return Promise.reject(new DOMException('Aborted', 'AbortError'));
+  }
+  return new Promise<EnsuredFieldResult | null>((resolve, reject) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      if (isInitiator) entry.initiatorAborted = true;
+      entry.waiters = Math.max(0, entry.waiters - 1);
+      if (entry.waiters === 0) {
+        entry.controller.abort();
+      }
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+
+    promise.then(
+      (val) => {
+        signal.removeEventListener('abort', onAbort);
+        if (settled) {
+          if (isInitiator) {
+            val?.directBitmap?.close();
+          }
+          return;
+        }
+        settled = true;
+        entry.waiters = Math.max(0, entry.waiters - 1);
+        resolve(val);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        if (settled) return;
+        settled = true;
+        entry.waiters = Math.max(0, entry.waiters - 1);
+        reject(err);
+      },
+    );
+  });
+}
 
 async function ensureFieldCached(
   mode: CompositeMode,
@@ -1088,6 +1293,9 @@ async function ensureFieldCached(
   signal: AbortSignal,
   wantDirectBitmap = true,
 ): Promise<EnsuredFieldResult | null> {
+  if (signal.aborted) {
+    throw new DOMException('Aborted', 'AbortError');
+  }
   const fieldKey = buildFieldCacheKey(
     mode,
     resPx,
@@ -1103,8 +1311,9 @@ async function ensureFieldCached(
   if (cached) return cached;
 
   const existing = inflightFetches.get(fieldKey);
-  if (existing) {
-    const shared = await existing;
+  if (existing && !existing.controller.signal.aborted) {
+    existing.waiters++;
+    const shared = await awaitWithCallerAbort(existing.promise, existing, signal, false);
     if (!shared) return null;
     // Never share a single-owner ImageBitmap across two concurrent callers
     return {
@@ -1115,91 +1324,128 @@ async function ensureFieldCached(
     };
   }
 
+  const reqGen = cacheGeneration;
+  const sharedController = new AbortController();
+  const sharedSignal = sharedController.signal;
+
+  const entryRef: InflightFetchEntry = {
+    promise: null as unknown as Promise<EnsuredFieldResult | null>,
+    controller: sharedController,
+    waiters: 1,
+    initiatorAborted: false,
+  };
+
   const promise = (async (): Promise<EnsuredFieldResult | null> => {
-    const tasks = resolveUpstreamTasks(
-      mode,
-      z,
-      x,
-      y,
-      timeIso,
-      iemOffset,
-      resPx,
-      winterPrecip,
-    );
-    if (tasks.length === 0) {
-      const emptyEntry: CachedField = { empty: true, resPx };
-      fieldCache.set(fieldKey, emptyEntry);
-      notifyFieldListeners();
-      return emptyEntry;
-    }
+    try {
+      const tasks = resolveUpstreamTasks(
+        mode,
+        z,
+        x,
+        y,
+        timeIso,
+        iemOffset,
+        resPx,
+        winterPrecip,
+      );
+      if (tasks.length === 0) {
+        const emptyEntry: CachedField = { empty: true, resPx };
+        if (reqGen === cacheGeneration) {
+          fieldCache.set(fieldKey, emptyEntry);
+          notifyFieldListeners();
+        }
+        return emptyEntry;
+      }
 
-    const bbox = tileToMercatorBbox(z, x, y);
-    const pool = getWorkerPool();
+      const bbox = tileToMercatorBbox(z, x, y);
+      const pool = getWorkerPool();
 
-    if (pool) {
-      const resp = await pool.runRender(tasks, bbox, resPx, paletteId, signal);
-      if (resp.type !== 'done' || resp.empty) {
-        if (resp.type === 'done' && resp.empty && resp.cacheable !== false) {
+      if (pool) {
+        try {
+          const resp = await pool.runRender(tasks, bbox, resPx, paletteId, sharedSignal);
+          if (resp.type !== 'done' || resp.empty) {
+            if (resp.type === 'done' && resp.empty && resp.cacheable !== false && reqGen === cacheGeneration) {
+              fieldCache.set(fieldKey, { empty: true, resPx });
+              notifyFieldListeners();
+            }
+            return { empty: true, resPx };
+          }
+          if (resp.packedField) {
+            const entry: CachedField = {
+              empty: false,
+              resPx,
+              packedField: resp.packedField,
+              telemetry: resp.telemetry,
+            };
+            if (reqGen === cacheGeneration) {
+              fieldCache.set(fieldKey, entry);
+              if (resp.telemetry) {
+                telemetryByCoord.set(`${wTag}/${timeIso || 'live'}/${z}/${x}/${y}`, resp.telemetry);
+              }
+              notifyFieldListeners();
+            }
+            if (!wantDirectBitmap || entryRef.initiatorAborted) {
+              resp.bitmap.close();
+              return entry;
+            }
+            return { ...entry, directBitmap: resp.bitmap };
+          }
+          // Passthrough tile (e.g. NOAA Precip Type categorical PNG)
+          if (!wantDirectBitmap || entryRef.initiatorAborted) {
+            resp.bitmap.close();
+            return { empty: false, resPx };
+          }
+          return { empty: false, resPx, directBitmap: resp.bitmap };
+        } catch (err) {
+          if (sharedSignal.aborted || isAbortError(err)) throw err;
+          // Worker crashed or timed out -> degrade to empty uncached result cleanly
+          return { empty: true, resPx };
+        }
+      }
+
+      const fallback = await renderOnMainThread(tasks, resPx, paletteId, sharedSignal);
+      if (!fallback.bitmap) {
+        if (fallback.cacheable && reqGen === cacheGeneration) {
           fieldCache.set(fieldKey, { empty: true, resPx });
           notifyFieldListeners();
         }
         return { empty: true, resPx };
       }
-      if (resp.packedField) {
+      if (fallback.packedField) {
         const entry: CachedField = {
           empty: false,
           resPx,
-          packedField: resp.packedField,
-          telemetry: resp.telemetry,
+          packedField: fallback.packedField,
+          telemetry: fallback.telemetry,
         };
-        fieldCache.set(fieldKey, entry);
-        if (resp.telemetry) {
-          telemetryByCoord.set(`${wTag}/${timeIso || 'live'}/${z}/${x}/${y}`, resp.telemetry);
+        if (reqGen === cacheGeneration) {
+          fieldCache.set(fieldKey, entry);
+          if (fallback.telemetry) {
+            telemetryByCoord.set(`${wTag}/${timeIso || 'live'}/${z}/${x}/${y}`, fallback.telemetry);
+          }
+          notifyFieldListeners();
         }
-        notifyFieldListeners();
-        if (!wantDirectBitmap) {
-          resp.bitmap.close();
+        if (!wantDirectBitmap || entryRef.initiatorAborted) {
+          fallback.bitmap.close();
           return entry;
         }
-        return { ...entry, directBitmap: resp.bitmap };
+        return { ...entry, directBitmap: fallback.bitmap };
       }
-      // Passthrough tile (e.g. NOAA Precip Type categorical PNG)
-      if (!wantDirectBitmap) {
-        resp.bitmap.close();
+      if (!wantDirectBitmap || entryRef.initiatorAborted) {
+        fallback.bitmap.close();
         return { empty: false, resPx };
       }
-      return { empty: false, resPx, directBitmap: resp.bitmap };
-    }
-
-    const fallback = await renderOnMainThread(tasks, resPx, paletteId, signal);
-    if (!fallback.bitmap) {
-      fieldCache.set(fieldKey, { empty: true, resPx });
-      notifyFieldListeners();
-      return { empty: true, resPx };
-    }
-    if (fallback.packedField) {
-      const entry: CachedField = { empty: false, resPx, packedField: fallback.packedField };
-      fieldCache.set(fieldKey, entry);
-      notifyFieldListeners();
-      if (!wantDirectBitmap) {
-        fallback.bitmap.close();
-        return entry;
+      return { empty: false, resPx, directBitmap: fallback.bitmap };
+    } finally {
+      if (inflightFetches.get(fieldKey) === entryRef) {
+        inflightFetches.delete(fieldKey);
       }
-      return { ...entry, directBitmap: fallback.bitmap };
     }
-    if (!wantDirectBitmap) {
-      fallback.bitmap.close();
-      return { empty: false, resPx };
-    }
-    return { empty: false, resPx, directBitmap: fallback.bitmap };
   })();
 
-  inflightFetches.set(fieldKey, promise);
-  try {
-    return await promise;
-  } finally {
-    inflightFetches.delete(fieldKey);
-  }
+  entryRef.promise = promise;
+  inflightFetches.set(fieldKey, entryRef);
+
+  return awaitWithCallerAbort(promise, entryRef, signal, true);
 }
 
 export function buildBaricTileUrl(
@@ -1234,14 +1480,21 @@ export function sampleLiveFieldFineAt(
   zoom: number,
   winterPrecip = true,
 ): FineRadarSample {
-  if (Math.abs(lat) > 84) return { covered: false, dbz: 0, precipType: 'rain' };
+  if (
+    !Number.isFinite(lat) ||
+    !Number.isFinite(lon) ||
+    !Number.isFinite(zoom) ||
+    Math.abs(lat) > 84
+  ) {
+    return { covered: false, dbz: 0, precipType: 'rain' };
+  }
   const baseZ = Math.min(8, Math.max(2, Math.floor(zoom)));
   const zCandidates = Array.from(
     new Set([baseZ, Math.min(8, baseZ + 1), Math.max(2, baseZ - 1), 6, 5, 4, 3]),
   );
   const latRad = (lat * Math.PI) / 180;
   const mercY = (1 - Math.log(Math.tan(latRad) + 1 / Math.cos(latRad)) / Math.PI) / 2;
-  const mercX = (lon + 180) / 360;
+  const mercX = ((((lon + 180) % 360) + 360) % 360) / 360;
 
   const modes: CompositeMode[] = ['unified', 'canada-eccc', 'us-noaa', 'us-iem', 'europe-beta', 'japan-jma'];
   const resolutions = [512, 256];
@@ -1265,7 +1518,9 @@ export function sampleLiveFieldFineAt(
         );
         if (!entry) continue;
         anyCovered = true;
-        if (entry.empty || !entry.packedField) continue;
+        if (entry.empty || !entry.packedField || entry.resPx <= 0 || entry.packedField.length < entry.resPx * entry.resPx) {
+          continue;
+        }
         const px = Math.min(entry.resPx - 1, Math.max(0, Math.floor((xFloat - x) * entry.resPx)));
         const py = Math.min(entry.resPx - 1, Math.max(0, Math.floor((yFloat - y) * entry.resPx)));
         const packed = entry.packedField[py * entry.resPx + px];
@@ -1300,26 +1555,38 @@ export function sampleCompositeAt(
   timeIso: string,
   winterPrecip = true,
 ): { dbz: number; precipType: PrecipType } | null {
-  const zCandidates = [
-    Math.min(8, Math.max(1, Math.floor(zoom) - 1)),
-    Math.min(8, Math.max(1, Math.floor(zoom))),
-    Math.min(8, Math.max(1, Math.ceil(zoom))),
-    3,
-    4,
-    2,
-  ];
+  if (
+    !Number.isFinite(lat) ||
+    !Number.isFinite(lon) ||
+    !Number.isFinite(zoom) ||
+    Math.abs(lat) > 85
+  ) {
+    return null;
+  }
+  const zCandidates = Array.from(
+    new Set([
+      Math.min(8, Math.max(1, Math.floor(zoom) - 1)),
+      Math.min(8, Math.max(1, Math.floor(zoom))),
+      Math.min(8, Math.max(1, Math.ceil(zoom))),
+      3,
+      4,
+      2,
+    ]),
+  );
   const wTag = winterPrecip ? 'w1' : 'w0';
   const tKey = timeIso || 'live';
+  const latRad = (lat * Math.PI) / 180;
+  const mercY = (1 - Math.log(Math.tan(latRad) + 1 / Math.cos(latRad)) / Math.PI) / 2;
+  const mercX = ((((lon + 180) % 360) + 360) % 360) / 360;
 
   for (const z of zCandidates) {
     const n = 2 ** z;
-    const xFloat = ((lon + 180) / 360) * n;
-    const latRad = (lat * Math.PI) / 180;
-    const yFloat =
-      ((1 - Math.log(Math.tan(latRad) + 1 / Math.cos(latRad)) / Math.PI) / 2) * n;
+    const xFloat = mercX * n;
+    const yFloat = mercY * n;
 
     const x = Math.floor(xFloat);
     const y = Math.floor(yFloat);
+    if (x < 0 || x >= n || y < 0 || y >= n) continue;
     const grid = telemetryByCoord.get(`${wTag}/${tKey}/${z}/${x}/${y}`);
     if (!grid) continue;
 
@@ -1348,7 +1615,9 @@ export function runEchoTopsWorkerJob(
 }
 
 export function clearBaricTileCache(): void {
+  cacheGeneration++;
   fieldCache.clear();
+  telemetryByCoord.clear();
   flowRgbaCache.clear();
   notifyFieldListeners();
 }

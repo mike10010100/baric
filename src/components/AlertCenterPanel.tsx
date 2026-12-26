@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Bell,
@@ -90,6 +90,7 @@ function fmtDist(km: number, units: UnitsSystem): string {
 }
 
 function fmtRelativeTime(tsMs: number): string {
+  if (!Number.isFinite(tsMs)) return 'Just now';
   const diffMin = Math.max(0, Math.round((Date.now() - tsMs) / 60_000));
   if (diffMin < 1) return 'Just now';
   if (diffMin < 60) return `${diffMin}m ago`;
@@ -135,19 +136,46 @@ export function AlertCenterPanel(props: AlertCenterPanelProps) {
   const [pushBusy, setPushBusy] = useState(false);
   const [pushError, setPushError] = useState<string | null>(null);
   const [pushTestState, setPushTestState] = useState<'idle' | 'sending' | 'sent' | 'failed'>('idle');
+  const panelRef = useRef<HTMLElement | null>(null);
+  const prevFocusedRef = useRef<HTMLElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const mountedRef = useRef(true);
+  const testTimerRef = useRef<number | null>(null);
+  const pushTestTimerRef = useRef<number | null>(null);
 
   const pushCap = getBackgroundPushCapability();
 
   useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (testTimerRef.current !== null) window.clearTimeout(testTimerRef.current);
+      if (pushTestTimerRef.current !== null) window.clearTimeout(pushTestTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
     if (!open) return;
+    prevFocusedRef.current = document.activeElement as HTMLElement | null;
     setPermState(getNotificationSupportState());
     setPushError(null);
+    const focusRaf = requestAnimationFrame(() => {
+      panelRef.current?.focus();
+    });
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape') onCloseRef.current();
     };
     window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, onClose]);
+    return () => {
+      cancelAnimationFrame(focusRaf);
+      window.removeEventListener('keydown', onKey);
+      const prev = prevFocusedRef.current;
+      if (prev && prev.isConnected && typeof prev.focus === 'function') {
+        prev.focus();
+      }
+    };
+  }, [open]);
 
   if (!open) return null;
 
@@ -159,10 +187,15 @@ export function AlertCenterPanel(props: AlertCenterPanelProps) {
       onUpdateRules({ browserNotifications: !rules.browserNotifications });
       return;
     }
-    const next = await requestBrowserNotificationPermission();
-    setPermState(next);
-    if (next === 'granted') {
-      onUpdateRules({ enabled: true, browserNotifications: true });
+    try {
+      const next = await requestBrowserNotificationPermission();
+      if (!mountedRef.current) return;
+      setPermState(next);
+      if (next === 'granted') {
+        onUpdateRules({ enabled: true, browserNotifications: true });
+      }
+    } catch {
+      if (mountedRef.current) setPermState(getNotificationSupportState());
     }
   };
 
@@ -170,56 +203,93 @@ export function AlertCenterPanel(props: AlertCenterPanelProps) {
     setPushError(null);
     if (rules.backgroundPush) {
       setPushBusy(true);
-      await unsubscribeBackgroundPush();
-      onUpdateRules({ backgroundPush: false });
-      setPushBusy(false);
+      try {
+        await unsubscribeBackgroundPush();
+        if (!mountedRef.current) return;
+        onUpdateRules({ backgroundPush: false });
+      } catch {
+        if (mountedRef.current) {
+          setPushError('Could not disable background push cleanly.');
+        }
+      } finally {
+        if (mountedRef.current) setPushBusy(false);
+      }
       return;
     }
 
     setPushBusy(true);
-    const nextRules: AlertWatchdogRules = {
-      ...rules,
-      enabled: true,
-      browserNotifications: true,
-      backgroundPush: true,
-    };
-    const res = await subscribeBackgroundPush(watchedPlaces, nextRules, units);
-    setPermState(getNotificationSupportState());
-    setPushBusy(false);
-    if (res.ok) {
-      onUpdateRules({ enabled: true, browserNotifications: true, backgroundPush: true });
-    } else {
-      setPushError(res.error ?? 'Could not enable background push.');
+    try {
+      const nextRules: AlertWatchdogRules = {
+        ...rules,
+        enabled: true,
+        browserNotifications: true,
+        backgroundPush: true,
+      };
+      const res = await subscribeBackgroundPush(watchedPlaces, nextRules, units);
+      if (!mountedRef.current) return;
+      setPermState(getNotificationSupportState());
+      if (res.ok) {
+        onUpdateRules({ enabled: true, browserNotifications: true, backgroundPush: true });
+      } else {
+        setPushError(res.error ?? 'Could not enable background push.');
+      }
+    } catch {
+      if (mountedRef.current) {
+        setPushError('Could not enable background push.');
+      }
+    } finally {
+      if (mountedRef.current) setPushBusy(false);
     }
   };
 
   const handleTestNotification = async () => {
     const primary = statuses[0];
-    const ok = await sendTestWatchdogNotification(
-      primary?.name ?? 'Your Location',
-      primary?.lat ?? 40.713,
-      primary?.lon ?? -74.006,
-    );
+    let ok = false;
+    try {
+      ok = await sendTestWatchdogNotification(
+        primary?.name ?? 'Your Location',
+        primary?.lat ?? 40.713,
+        primary?.lon ?? -74.006,
+      );
+    } catch {
+      ok = false;
+    }
+    if (!mountedRef.current) return;
     setTestSent(ok ? 'sent' : 'failed');
-    window.setTimeout(() => setTestSent('idle'), 3000);
+    if (testTimerRef.current !== null) window.clearTimeout(testTimerRef.current);
+    testTimerRef.current = window.setTimeout(() => {
+      testTimerRef.current = null;
+      if (mountedRef.current) setTestSent('idle');
+    }, 3000);
   };
 
   const handleRealPushTest = async () => {
     const primary = statuses[0] ?? watchedPlaces[0];
     setPushError(null);
     setPushTestState('sending');
-    const res = await sendRealBackgroundPushTest(
-      primary?.name ?? 'Baric',
-      primary?.lat ?? 40.713,
-      primary?.lon ?? -74.006,
-    );
-    if (res.ok) {
-      setPushTestState('sent');
-    } else {
+    try {
+      const res = await sendRealBackgroundPushTest(
+        primary?.name ?? 'Baric',
+        primary?.lat ?? 40.713,
+        primary?.lon ?? -74.006,
+      );
+      if (!mountedRef.current) return;
+      if (res.ok) {
+        setPushTestState('sent');
+      } else {
+        setPushTestState('failed');
+        setPushError(res.error ?? 'Push test failed.');
+      }
+    } catch {
+      if (!mountedRef.current) return;
       setPushTestState('failed');
-      setPushError(res.error ?? 'Push test failed.');
+      setPushError('Push test failed.');
     }
-    window.setTimeout(() => setPushTestState('idle'), 3500);
+    if (pushTestTimerRef.current !== null) window.clearTimeout(pushTestTimerRef.current);
+    pushTestTimerRef.current = window.setTimeout(() => {
+      pushTestTimerRef.current = null;
+      if (mountedRef.current) setPushTestState('idle');
+    }, 3500);
   };
 
   const windOptions: Array<{ val: number | null; label: string }> = [
@@ -254,9 +324,12 @@ export function AlertCenterPanel(props: AlertCenterPanelProps) {
       }}
     >
       <aside
+        ref={panelRef}
+        tabIndex={-1}
         className="alert-center-panel glass-surface"
         role="dialog"
-        aria-label="Personal Dark Sky weather alerts and notification rules"
+        aria-modal="true"
+        aria-labelledby="alert-center-title"
       >
         <div className="alert-center-header">
           <div className="alert-center-title-group">
@@ -268,7 +341,9 @@ export function AlertCenterPanel(props: AlertCenterPanelProps) {
               )}
             </span>
             <div>
-              <h2 className="alert-center-title">My Weather Alerts</h2>
+              <h2 id="alert-center-title" className="alert-center-title">
+                My Weather Alerts
+              </h2>
               <p className="alert-center-sub">
                 Hyperlocal rain onset, lightning &amp; severe warnings
               </p>

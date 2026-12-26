@@ -1,5 +1,6 @@
 import * as maplibregl from 'maplibre-gl';
 import type { ResolvedTheme } from '../types/radar';
+import { fetchWithTimeout } from '../utils/fetchWithTimeout';
 import { tileToGeoBounds, type GeoBounds } from './registry';
 
 const REALEARTH_BASE = 'https://realearth.ssec.wisc.edu/tiles';
@@ -22,7 +23,13 @@ const glmFlashesByTile = new Map<string, GlmFlashPoint[]>();
 const glmFlashListeners = new Set<() => void>();
 
 function notifyGlmFlashListeners(): void {
-  for (const fn of glmFlashListeners) fn();
+  for (const fn of glmFlashListeners) {
+    try {
+      fn();
+    } catch {
+      // Isolate subscriber exceptions
+    }
+  }
 }
 
 export function onGlmFlashesUpdated(listener: () => void): () => void {
@@ -104,12 +111,15 @@ const EMPTY_PNG_BYTES = Uint8Array.from(
 
 const tileCache = new Map<string, ArrayBuffer>();
 let protocolRegistered = false;
+let cacheGeneration = 0;
 
 function intersects(a: GeoBounds, b: GeoBounds): boolean {
   return a.west < b.east && a.east > b.west && a.south < b.north && a.north > b.south;
 }
 
-function evictCacheIfNeeded(): void {
+function cacheSetTile(key: string, data: ArrayBuffer): void {
+  if (tileCache.has(key)) tileCache.delete(key);
+  tileCache.set(key, data);
   while (tileCache.size > MAX_CACHE_ENTRIES) {
     const oldest = tileCache.keys().next().value;
     if (!oldest) break;
@@ -208,33 +218,37 @@ function mapGlmColor(
 async function fetchTilePixels(
   url: string,
   signal?: AbortSignal,
-): Promise<Uint8ClampedArray | null> {
+): Promise<{ pixels: Uint8ClampedArray | null; ok: boolean }> {
   try {
-    const res = await fetch(url, { mode: 'cors', signal });
-    if (!res.ok) return null;
-    const blob = await res.blob();
-    if (blob.size < 120) return null; // RealEarth empty tile is 102 bytes
-    const bmp = await createImageBitmap(blob);
-    const canvas =
-      typeof OffscreenCanvas !== 'undefined'
-        ? new OffscreenCanvas(TILE_PX, TILE_PX)
-        : Object.assign(document.createElement('canvas'), {
-            width: TILE_PX,
-            height: TILE_PX,
-          });
-    const ctx = canvas.getContext('2d') as
-      | OffscreenCanvasRenderingContext2D
-      | CanvasRenderingContext2D
-      | null;
-    if (!ctx) {
-      bmp.close();
-      return null;
+    const res = await fetchWithTimeout(url, { mode: 'cors', signal }, 10_000);
+    if (!res.ok) {
+      return { pixels: null, ok: res.status === 404 };
     }
-    ctx.drawImage(bmp, 0, 0, TILE_PX, TILE_PX);
-    bmp.close();
-    return ctx.getImageData(0, 0, TILE_PX, TILE_PX).data;
+    const blob = await res.blob();
+    if (blob.size < 120) return { pixels: null, ok: true }; // RealEarth empty tile is 102 bytes
+    const bmp = await createImageBitmap(blob);
+    try {
+      const canvas =
+        typeof OffscreenCanvas !== 'undefined'
+          ? new OffscreenCanvas(TILE_PX, TILE_PX)
+          : Object.assign(document.createElement('canvas'), {
+              width: TILE_PX,
+              height: TILE_PX,
+            });
+      const ctx = canvas.getContext('2d') as
+        | OffscreenCanvasRenderingContext2D
+        | CanvasRenderingContext2D
+        | null;
+      if (!ctx) {
+        return { pixels: null, ok: false };
+      }
+      ctx.drawImage(bmp, 0, 0, TILE_PX, TILE_PX);
+      return { pixels: ctx.getImageData(0, 0, TILE_PX, TILE_PX).data, ok: true };
+    } finally {
+      bmp.close();
+    }
   } catch {
-    return null;
+    return { pixels: null, ok: false };
   }
 }
 
@@ -292,10 +306,18 @@ export function registerBaricGlmProtocol(): void {
       const z = Number(match[3]);
       const x = Number(match[4]);
       const y = Number(match[5]);
+      if (z > 14) return { data: EMPTY_PNG_BYTES.slice(0) };
+      const maxCoord = 2 ** z;
+      if (x >= maxCoord || y >= maxCoord) return { data: EMPTY_PNG_BYTES.slice(0) };
 
       const cacheKey = `${theme}/${bucket}/${z}/${x}/${y}`;
       const hit = tileCache.get(cacheKey);
-      if (hit) return { data: hit.slice(0) };
+      if (hit) {
+        // Refresh LRU order on cache hit
+        tileCache.delete(cacheKey);
+        tileCache.set(cacheKey, hit);
+        return { data: hit.slice(0) };
+      }
 
       const bounds = tileToGeoBounds(z, x, y);
       const wantEast = intersects(bounds, GOES_EAST_BOUNDS);
@@ -305,15 +327,27 @@ export function registerBaricGlmProtocol(): void {
       }
 
       const signal = abortController.signal;
+      if (signal.aborted) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
+      const reqGen = cacheGeneration;
       const urls: string[] = [];
       if (wantEast) urls.push(`${REALEARTH_BASE}/${GOES_EAST_PRODUCT}/${z}/${x}/${y}.png`);
       if (wantWest) urls.push(`${REALEARTH_BASE}/${GOES_WEST_PRODUCT}/${z}/${x}/${y}.png`);
 
-      const layers = await Promise.all(urls.map((u) => fetchTilePixels(u, signal)));
-      const valid = layers.filter((d): d is Uint8ClampedArray => d !== null);
+      const results = await Promise.all(urls.map((u) => fetchTilePixels(u, signal)));
+      if (signal.aborted) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
+      const allOk = results.every((r) => r.ok);
+      const valid = results
+        .map((r) => r.pixels)
+        .filter((d): d is Uint8ClampedArray => d !== null);
       if (valid.length === 0) {
-        tileCache.set(cacheKey, EMPTY_PNG_BYTES.slice(0));
-        evictCacheIfNeeded();
+        // Only cache verified-empty responses; transient network/5xx errors remain retryable
+        if (allOk && reqGen === cacheGeneration) {
+          cacheSetTile(cacheKey, EMPTY_PNG_BYTES.slice(0));
+        }
         return { data: EMPTY_PNG_BYTES.slice(0) };
       }
 
@@ -332,15 +366,17 @@ export function registerBaricGlmProtocol(): void {
       }
 
       if (!anyFlash) {
-        tileCache.set(cacheKey, EMPTY_PNG_BYTES.slice(0));
-        evictCacheIfNeeded();
+        if (allOk && reqGen === cacheGeneration) {
+          cacheSetTile(cacheKey, EMPTY_PNG_BYTES.slice(0));
+        }
         return { data: EMPTY_PNG_BYTES.slice(0) };
       }
 
       // Extract elevated 3D flash centroids for StormColumns3DLayer (zero extra fetches!)
       const peaks = extractTileFlashPeaks(field, z, x, y);
-      if (peaks.length > 0) {
+      if (peaks.length > 0 && reqGen === cacheGeneration) {
         const flashKey = `${bucket}/${z}/${x}/${y}`;
+        if (glmFlashesByTile.has(flashKey)) glmFlashesByTile.delete(flashKey);
         glmFlashesByTile.set(flashKey, peaks);
         while (glmFlashesByTile.size > MAX_CACHE_ENTRIES) {
           const oldest = glmFlashesByTile.keys().next().value;
@@ -389,14 +425,16 @@ export function registerBaricGlmProtocol(): void {
       }
 
       const png = await encodeRgbaToPng(out);
-      tileCache.set(cacheKey, png);
-      evictCacheIfNeeded();
+      if (reqGen === cacheGeneration) {
+        cacheSetTile(cacheKey, png);
+      }
       return { data: png.slice(0) };
     },
   );
 }
 
 export function clearBaricGlmCache(): void {
+  cacheGeneration++;
   tileCache.clear();
   glmFlashesByTile.clear();
   notifyGlmFlashListeners();

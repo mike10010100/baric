@@ -1,3 +1,4 @@
+import { fetchWithTimeout } from '../utils/fetchWithTimeout';
 import {
   KFT_TO_KM,
   decodeEchoTopByteToKft,
@@ -156,8 +157,29 @@ interface QueuedEchoTopJob {
   priority: 'high' | 'low';
 }
 
+const MAX_RETRY_ENTRIES = 512;
 const queuedEchoTops = new Map<string, QueuedEchoTopJob>();
-const failedRetryUntil = new Map<string, number>();
+const failedRetryUntil = new Map<string, { untilMs: number; attempts: number }>();
+let cacheGeneration = 0;
+
+function recordEchoTopFailure(key: string): void {
+  const prev = failedRetryUntil.get(key);
+  const attempts = (prev?.attempts ?? 0) + 1;
+  const delayMs = Math.min(15_000, 3_000 * 2 ** Math.min(3, attempts - 1));
+  if (failedRetryUntil.has(key)) failedRetryUntil.delete(key);
+  failedRetryUntil.set(key, { untilMs: Date.now() + delayMs, attempts });
+  if (failedRetryUntil.size > MAX_RETRY_ENTRIES) {
+    const now = Date.now();
+    for (const [k, entry] of failedRetryUntil.entries()) {
+      if (entry.untilMs <= now) failedRetryUntil.delete(k);
+    }
+    while (failedRetryUntil.size > MAX_RETRY_ENTRIES) {
+      const oldest = failedRetryUntil.keys().next().value;
+      if (!oldest) break;
+      failedRetryUntil.delete(oldest);
+    }
+  }
+}
 
 function lruGet(key: string): CachedEchoTopTile | undefined {
   const v = echoTopCache.get(key);
@@ -171,15 +193,20 @@ function lruGet(key: string): CachedEchoTopTile | undefined {
 function lruSet(key: string, val: CachedEchoTopTile): void {
   if (echoTopCache.has(key)) echoTopCache.delete(key);
   echoTopCache.set(key, val);
-  if (echoTopCache.size > MAX_ECHO_TOP_TILES) {
+  while (echoTopCache.size > MAX_ECHO_TOP_TILES) {
     const oldest = echoTopCache.keys().next().value;
-    if (oldest !== undefined) echoTopCache.delete(oldest);
+    if (oldest === undefined) break;
+    echoTopCache.delete(oldest);
   }
 }
 
 function notifyEchoTopListeners(): void {
   for (const fn of echoTopListeners) {
-    fn();
+    try {
+      fn();
+    } catch {
+      // Isolate subscriber exceptions
+    }
   }
 }
 
@@ -319,7 +346,7 @@ async function decodeEchoTopsOnMainThread(
   await Promise.all(
     urls.map(async (url) => {
       try {
-        const res = await fetch(url, { mode: 'cors' });
+        const res = await fetchWithTimeout(url, { mode: 'cors' }, 10_000);
         if (!res.ok) {
           anyFailed = true;
           return;
@@ -328,23 +355,30 @@ async function decodeEchoTopsOnMainThread(
         const blob = await res.blob();
         if (blob.size < 80) return;
         const bmp = await createImageBitmap(blob);
-        const canvas = document.createElement('canvas');
-        canvas.width = size;
-        canvas.height = size;
-        const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
-        ctx.imageSmoothingEnabled = false;
-        ctx.drawImage(bmp, 0, 0, size, size);
-        bmp.close();
-        const px = ctx.getImageData(0, 0, size, size).data;
-        for (let p = 0; p < pixelCount; p++) {
-          const o = p * 4;
-          const kft = decodeNoaaEchoTopKft(px[o], px[o + 1], px[o + 2], px[o + 3]);
-          if (kft <= 0) continue;
-          const b = encodeEchoTopKftByte(kft);
-          if (b > rawHeights[p]) {
-            rawHeights[p] = b;
-            anyData = true;
+        try {
+          const canvas = document.createElement('canvas');
+          canvas.width = size;
+          canvas.height = size;
+          const ctx = canvas.getContext('2d', { willReadFrequently: true });
+          if (!ctx) {
+            anyFailed = true;
+            return;
           }
+          ctx.imageSmoothingEnabled = false;
+          ctx.drawImage(bmp, 0, 0, size, size);
+          const px = ctx.getImageData(0, 0, size, size).data;
+          for (let p = 0; p < pixelCount; p++) {
+            const o = p * 4;
+            const kft = decodeNoaaEchoTopKft(px[o], px[o + 1], px[o + 2], px[o + 3]);
+            if (kft <= 0) continue;
+            const b = encodeEchoTopKftByte(kft);
+            if (b > rawHeights[p]) {
+              rawHeights[p] = b;
+              anyData = true;
+            }
+          }
+        } finally {
+          bmp.close();
         }
       } catch {
         anyFailed = true;
@@ -376,9 +410,11 @@ function startEchoTopFetch(job: QueuedEchoTopJob): void {
     return;
   }
 
+  const jobGen = cacheGeneration;
   inflightEchoTops.add(key);
 
   const handleResult = (res: { empty: boolean; cacheable: boolean; heightField?: Uint8Array }) => {
+    if (jobGen !== cacheGeneration) return;
     if (!res.empty && res.heightField) {
       failedRetryUntil.delete(key);
       lruSet(key, {
@@ -392,13 +428,14 @@ function startEchoTopFetch(job: QueuedEchoTopJob): void {
       lruSet(key, { empty: true, resPx: ECHO_TOP_TILE_RES });
       notifyEchoTopListeners();
     } else {
-      // Transient error: brief backoff so we never hammer NOAA, but keep tile eligible for retry
-      failedRetryUntil.set(key, Date.now() + 2500);
+      // Transient error: progressive backoff so we never hammer NOAA, but keep tile eligible for retry
+      recordEchoTopFailure(key);
     }
   };
 
   runEchoTopsWorkerJob(urls, ECHO_TOP_TILE_RES)
     .then((workerResp) => {
+      if (jobGen !== cacheGeneration) return undefined;
       if (workerResp && workerResp.type === 'echo-tops-done') {
         handleResult({
           empty: workerResp.empty,
@@ -407,11 +444,16 @@ function startEchoTopFetch(job: QueuedEchoTopJob): void {
         });
       } else if (workerResp === null) {
         return decodeEchoTopsOnMainThread(urls, ECHO_TOP_TILE_RES).then(handleResult);
+      } else {
+        // Unexpected/error worker response -> polite backoff
+        recordEchoTopFailure(key);
       }
       return undefined;
     })
     .catch(() => {
-      failedRetryUntil.set(key, Date.now() + 2500);
+      if (jobGen === cacheGeneration) {
+        recordEchoTopFailure(key);
+      }
     })
     .finally(() => {
       inflightEchoTops.delete(key);
@@ -455,18 +497,22 @@ export function requestEchoTopTileAsync(
   y: number,
   priority: 'high' | 'low' = 'high',
 ): void {
+  if (!Number.isFinite(z) || !Number.isFinite(x) || !Number.isFinite(y)) return;
   const timeKey = resolveEchoTopsTimeKey(timeIso);
   if (!timeKey) return;
-  const clampedZ = Math.max(1, Math.min(7, z));
-  const scaleDiff = z - clampedZ;
-  const tx = scaleDiff > 0 ? x >> scaleDiff : x;
-  const ty = scaleDiff > 0 ? y >> scaleDiff : y;
+  const intZ = Math.floor(z);
+  const clampedZ = Math.max(1, Math.min(7, intZ));
+  const scaleDiff = intZ - clampedZ;
+  const tx = scaleDiff > 0 ? Math.floor(x) >> scaleDiff : Math.floor(x);
+  const ty = scaleDiff > 0 ? Math.floor(y) >> scaleDiff : Math.floor(y);
+  const n = 2 ** clampedZ;
+  if (tx < 0 || tx >= n || ty < 0 || ty >= n) return;
 
   const key = buildEchoTopCacheKey(timeKey, clampedZ, tx, ty);
   if (echoTopCache.has(key) || inflightEchoTops.has(key)) return;
 
-  const retryAfter = failedRetryUntil.get(key);
-  if (retryAfter !== undefined && Date.now() < retryAfter) return;
+  const retryEntry = failedRetryUntil.get(key);
+  if (retryEntry !== undefined && Date.now() < retryEntry.untilMs) return;
 
   const existingQueued = queuedEchoTops.get(key);
   if (existingQueued) {
@@ -511,6 +557,7 @@ export function sampleEchoTopAt(
   zoom: number,
   timeIso: string,
 ): { kft: number; km: number } | null {
+  if (!Number.isFinite(lat) || !Number.isFinite(lon) || !Number.isFinite(zoom)) return null;
   const timeKey = resolveEchoTopsTimeKey(timeIso);
   if (!timeKey || !isPointInNoaaEchoTops(lat, lon)) return null;
 
@@ -534,7 +581,9 @@ export function sampleEchoTopAt(
 
     const entry = lruGet(buildEchoTopCacheKey(timeKey, z, x, y));
     if (!entry) continue;
-    if (entry.empty || !entry.heightField) return null;
+    if (entry.empty || !entry.heightField || entry.resPx <= 0 || entry.heightField.length < entry.resPx * entry.resPx) {
+      return null;
+    }
 
     const res = entry.resPx;
     const fx = Math.max(0, Math.min(res - 1.001, (xFloat - x) * res - 0.5));
@@ -585,13 +634,14 @@ export function sampleEchoTopAt(
  * - Viewing HRRR future simulated radar frames in 3D mode (no real radar echo tops exist yet).
  */
 export function estimateEchoTopKftFromDbz(dbz: number): number {
-  if (dbz < 8) return 0;
+  if (!Number.isFinite(dbz) || dbz < 8) return 0;
   // Conservative stratiform-to-convective curve: 15 dBZ -> ~10 kft, 35 dBZ -> ~23 kft, 55 dBZ -> ~40 kft, 65+ dBZ -> ~50 kft
   const norm = Math.max(0, Math.min(1, (dbz - 8) / 62));
   return Math.round((6 + Math.pow(norm, 1.18) * 44) * 10) / 10;
 }
 
 export function clearEchoTopsCache(): void {
+  cacheGeneration++;
   echoTopCache.clear();
   queuedEchoTops.clear();
   failedRetryUntil.clear();

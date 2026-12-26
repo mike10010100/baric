@@ -46,7 +46,7 @@ function formatHailSize(inches: number, units: UnitsSystem): string {
   if (units === 'metric') {
     return `${(inches * 2.54).toFixed(1)} cm`;
   }
-  return `${inches.toFixed(inches >= 1 ? 2 : 2).replace(/0$/, '')}"`;
+  return `${inches.toFixed(2).replace(/0$/, '')}"`;
 }
 
 function formatStormSpeed(kt: number, units: UnitsSystem): string {
@@ -172,7 +172,7 @@ export function StormCellCard({
           onClick={onClose}
           aria-label="Close storm cell details"
         >
-          <X size={15} />
+          <X size={15} aria-hidden="true" />
         </button>
       </header>
 

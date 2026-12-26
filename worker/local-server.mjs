@@ -18,8 +18,13 @@ import { DatabaseSync } from 'node:sqlite';
 import worker from './dist/worker.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const PORT = Number(process.env.PORT ?? '8787');
+const parsedPort = Number(process.env.PORT ?? '8787');
+const PORT =
+  Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65535 ? parsedPort : 8787;
 const DB_PATH = process.env.BARIC_DB_PATH ?? path.join(__dirname, 'baric-ops.sqlite');
+// Slightly above Worker's 16 KB body limit so Worker can still return CORS-aware 413 responses
+// while protecting the Node failover server from large-body memory exhaustion.
+const MAX_LOCAL_BODY_BYTES = 32_768;
 
 // Open local SQLite DB and apply schema.sql idempotently
 const sqlite = new DatabaseSync(DB_PATH);
@@ -63,41 +68,175 @@ const env = {
   MAX_WEATHER_CELLS_PER_TICK: process.env.MAX_WEATHER_CELLS_PER_TICK ?? '200',
 };
 
-const ctx = {
-  waitUntil(promise) {
-    Promise.resolve(promise).catch((err) => {
-      console.error(JSON.stringify({ event: 'local_waitUntil_error', error: String(err) }));
-    });
-  },
-};
+function sendJsonError(res, status, message) {
+  if (res.headersSent) {
+    res.end();
+    return;
+  }
+  res.statusCode = status;
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'no-store');
+  res.end(JSON.stringify({ error: message }));
+}
+
+function buildSanitizedHeaders(rawHeaders) {
+  const headers = new Headers();
+  for (const [key, val] of Object.entries(rawHeaders)) {
+    if (val === undefined) continue;
+    try {
+      if (Array.isArray(val)) {
+        for (const item of val) headers.append(key, item);
+      } else {
+        headers.set(key, val);
+      }
+    } catch {
+      // Ignore malformed inbound headers
+    }
+  }
+  return headers;
+}
 
 const server = http.createServer(async (req, res) => {
   try {
-    const host = req.headers.host || `127.0.0.1:${PORT}`;
-    const url = `http://${host}${req.url || '/'}`;
-    const chunks = [];
-    for await (const chunk of req) chunks.push(chunk);
-    const body =
-      req.method === 'GET' || req.method === 'HEAD' || chunks.length === 0
-        ? undefined
-        : Buffer.concat(chunks);
+    const rawPath = typeof req.url === 'string' && req.url.startsWith('/') ? req.url : '/';
+    let url;
+    try {
+      url = new URL(rawPath, `http://127.0.0.1:${PORT}`).toString();
+    } catch {
+      sendJsonError(res, 400, 'Invalid request URL');
+      return;
+    }
+
+    const method = (req.method || 'GET').toUpperCase();
+    const hasBody = method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS';
+    let body;
+
+    if (hasBody) {
+      const clHeader = req.headers['content-length'];
+      if (clHeader !== undefined) {
+        const cl = Number(clHeader);
+        if (!Number.isFinite(cl) || cl < 0) {
+          sendJsonError(res, 400, 'Invalid Content-Length');
+          return;
+        }
+        if (cl > MAX_LOCAL_BODY_BYTES) {
+          res.setHeader('Connection', 'close');
+          sendJsonError(res, 413, 'Payload too large');
+          req.resume();
+          return;
+        }
+      }
+
+      const chunks = [];
+      let totalBytes = 0;
+      for await (const chunk of req) {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        totalBytes += buf.byteLength;
+        if (totalBytes > MAX_LOCAL_BODY_BYTES) {
+          res.setHeader('Connection', 'close');
+          sendJsonError(res, 413, 'Payload too large');
+          req.resume();
+          return;
+        }
+        chunks.push(buf);
+      }
+      if (chunks.length > 0) {
+        body = Buffer.concat(chunks);
+      }
+    }
 
     const request = new Request(url, {
-      method: req.method,
-      headers: req.headers,
+      method,
+      headers: buildSanitizedHeaders(req.headers),
       body,
     });
-    const response = await worker.fetch(request, env, ctx);
+
+    const pending = [];
+    const reqCtx = {
+      waitUntil(promise) {
+        pending.push(
+          Promise.resolve(promise).catch((err) => {
+            console.error(
+              JSON.stringify({
+                event: 'local_waitUntil_error',
+                error: err instanceof Error ? err.message : String(err),
+              }),
+            );
+          }),
+        );
+      },
+    };
+
+    const response = await worker.fetch(request, env, reqCtx);
     res.statusCode = response.status;
     response.headers.forEach((value, key) => res.setHeader(key, value));
     const buf = Buffer.from(await response.arrayBuffer());
     res.end(buf);
+    if (pending.length > 0) {
+      void Promise.allSettled(pending);
+    }
   } catch (err) {
-    console.error(JSON.stringify({ event: 'local_http_error', error: String(err) }));
-    res.statusCode = 500;
-    res.end(JSON.stringify({ error: 'Internal server error' }));
+    console.error(
+      JSON.stringify({
+        event: 'local_http_error',
+        error: err instanceof Error ? err.message : String(err),
+      }),
+    );
+    sendJsonError(res, 500, 'Internal server error');
   }
 });
+
+server.headersTimeout = 10_000;
+server.requestTimeout = 15_000;
+server.keepAliveTimeout = 5_000;
+
+server.on('error', (err) => {
+  console.error(
+    JSON.stringify({
+      event: 'local_server_error',
+      error: err instanceof Error ? err.message : String(err),
+    }),
+  );
+});
+
+let cronRunning = false;
+async function runScheduledTick() {
+  if (cronRunning) return;
+  cronRunning = true;
+  const pending = [];
+  const cronCtx = {
+    waitUntil(promise) {
+      pending.push(
+        Promise.resolve(promise).catch((err) => {
+          console.error(
+            JSON.stringify({
+              event: 'local_cron_task_error',
+              error: err instanceof Error ? err.message : String(err),
+            }),
+          );
+        }),
+      );
+    },
+  };
+  try {
+    await worker.scheduled({ scheduledTime: Date.now(), cron: '*/5 * * * *' }, env, cronCtx);
+    if (pending.length > 0) {
+      await Promise.allSettled(pending);
+    }
+  } catch (err) {
+    console.error(
+      JSON.stringify({
+        event: 'local_cron_error',
+        error: err instanceof Error ? err.message : String(err),
+      }),
+    );
+  } finally {
+    cronRunning = false;
+  }
+}
+
+let cronTimer = null;
 
 server.listen(PORT, '127.0.0.1', () => {
   console.log(
@@ -109,8 +248,28 @@ server.listen(PORT, '127.0.0.1', () => {
     }),
   );
   // Run initial health probe + cron tick on startup, then every 5 minutes
-  void worker.scheduled({ scheduledTime: Date.now(), cron: '*/5 * * * *' }, env, ctx);
-  setInterval(() => {
-    void worker.scheduled({ scheduledTime: Date.now(), cron: '*/5 * * * *' }, env, ctx);
+  void runScheduledTick();
+  cronTimer = setInterval(() => {
+    void runScheduledTick();
   }, 5 * 60 * 1000);
 });
+
+function shutdown(signal) {
+  console.log(JSON.stringify({ event: 'baric_local_server_shutdown', signal }));
+  if (cronTimer) {
+    clearInterval(cronTimer);
+    cronTimer = null;
+  }
+  server.close(() => {
+    try {
+      sqlite.close();
+    } catch {
+      // Ignore close errors on exit
+    }
+    process.exit(0);
+  });
+  setTimeout(() => process.exit(0), 5000).unref();
+}
+
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));

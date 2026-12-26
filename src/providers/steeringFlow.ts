@@ -89,14 +89,23 @@ export function getSteeringRevision(): number {
 /** O(1) zero-allocation check for whether steering data is resident in RAM for `hourFloat`. */
 export function hasSteeringData(hourFloat = 0): boolean {
   if (sharedWindGrid !== null) return true;
+  const safeHour = Number.isFinite(hourFloat) ? hourFloat : 0;
   return (
     sharedStormTracks !== null &&
     sharedStormTracks.cells.length > 0 &&
-    hourFloat <= 1.0
+    safeHour <= 1.0
   );
 }
 
 function fastDistKm(lat1: number, lon1: number, lat2: number, lon2: number): number {
+  if (
+    !Number.isFinite(lat1) ||
+    !Number.isFinite(lon1) ||
+    !Number.isFinite(lat2) ||
+    !Number.isFinite(lon2)
+  ) {
+    return Infinity;
+  }
   const cosLat = Math.cos(((lat1 + lat2) * 0.5) * DEG2RAD);
   const dLatKm = (lat2 - lat1) * 111.132;
   const dLonKm = (lon2 - lon1) * 111.32 * cosLat;
@@ -107,6 +116,9 @@ export function vectorFromSpeedAndFromDeg(
   speedMs: number,
   fromDeg: number,
 ): { uMs: number; vMs: number } {
+  if (!Number.isFinite(speedMs) || !Number.isFinite(fromDeg)) {
+    return { uMs: 0, vMs: 0 };
+  }
   const rad = fromDeg * DEG2RAD;
   return {
     uMs: -speedMs * Math.sin(rad),
@@ -120,8 +132,21 @@ export function buildSteeringVector(
   source: SteeringSource,
   sourceLabel: string,
 ): SteeringVector {
+  if (!Number.isFinite(uMs) || !Number.isFinite(vMs)) {
+    return {
+      uMs: 0,
+      vMs: 0,
+      speedKmh: 0,
+      speedKt: 0,
+      fromDeg: 0,
+      toDeg: 180,
+      source,
+      sourceLabel,
+    };
+  }
   const speedMs = Math.hypot(uMs, vMs);
-  const fromDeg = ((Math.atan2(-uMs, -vMs) * RAD2DEG) + 360) % 360;
+  const rawFrom = ((Math.atan2(-uMs, -vMs) * RAD2DEG) % 360 + 360) % 360;
+  const fromDeg = rawFrom === 0 ? 0 : rawFrom;
   const toDeg = (fromDeg + 180) % 360;
   return {
     uMs,
@@ -152,8 +177,15 @@ export function sampleSteeringVectorAt(
     maxCellRadiusKm?: number;
   } = {},
 ): SteeringVector | null {
-  const hourFloat = opts.hourFloat ?? 0;
-  const maxRadiusKm = opts.maxCellRadiusKm ?? 160;
+  if (!Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 90) return null;
+  const hourFloat =
+    typeof opts.hourFloat === 'number' && Number.isFinite(opts.hourFloat) ? opts.hourFloat : 0;
+  const maxRadiusKm =
+    typeof opts.maxCellRadiusKm === 'number' &&
+    Number.isFinite(opts.maxCellRadiusKm) &&
+    opts.maxCellRadiusKm > 0
+      ? opts.maxCellRadiusKm
+      : 160;
 
   // 1. Live NEXRAD Storm Cells (actual tracked storm motion, only for live/near-term hourFloat <= 1)
   if (sharedStormTracks && sharedStormTracks.cells.length > 0 && hourFloat <= 1.0) {
@@ -162,7 +194,15 @@ export function sampleSteeringVectorAt(
     const lonMargin = maxRadiusKm / (110 * Math.max(0.25, Math.cos(lat * DEG2RAD)));
 
     for (const c of sharedStormTracks.cells) {
-      if (c.speedKt < 5 || !Number.isFinite(c.motionFromDeg)) continue;
+      if (
+        !Number.isFinite(c.speedKt) ||
+        c.speedKt < 5 ||
+        !Number.isFinite(c.motionFromDeg) ||
+        !Number.isFinite(c.lat) ||
+        !Number.isFinite(c.lon)
+      ) {
+        continue;
+      }
       if (Math.abs(c.lat - lat) > latMargin || Math.abs(c.lon - lon) > lonMargin) continue;
       const d = fastDistKm(lat, lon, c.lat, c.lon);
       if (d > maxRadiusKm) continue;
@@ -237,6 +277,17 @@ export function computeBunkersRightMover(
   mid500: { u: number; v: number },
   lat = 40,
 ): { uMs: number; vMs: number; fromDeg: number; speedKt: number; shearKt: number } {
+  if (
+    !sfc ||
+    !mid500 ||
+    !Number.isFinite(sfc.u) ||
+    !Number.isFinite(sfc.v) ||
+    !Number.isFinite(mid500.u) ||
+    !Number.isFinite(mid500.v)
+  ) {
+    return { uMs: 0, vMs: 0, fromDeg: 0, speedKt: 4, shearKt: 0 };
+  }
+  const safeLat = Number.isFinite(lat) ? lat : 40;
   const meanU = 0.5 * (sfc.u + mid500.u);
   const meanV = 0.5 * (sfc.v + mid500.v);
   const shearU = mid500.u - sfc.u;
@@ -247,14 +298,14 @@ export function computeBunkersRightMover(
   let rmV = meanV;
   if (shearMag >= 2.5) {
     // 90° clockwise (right of shear vector) in NH: (shearV, -shearU); CCW in SH
-    const hemi = lat >= 0 ? 1 : -1;
+    const hemi = safeLat >= 0 ? 1 : -1;
     const devMs = 7.5;
     rmU = meanU + hemi * (shearV / shearMag) * devMs;
     rmV = meanV + hemi * (-shearU / shearMag) * devMs;
   }
 
   const speedMs = Math.hypot(rmU, rmV);
-  const fromDeg = ((Math.atan2(-rmU, -rmV) * RAD2DEG) + 360) % 360;
+  const fromDeg = ((Math.atan2(-rmU, -rmV) * RAD2DEG) % 360 + 360) % 360;
   return {
     uMs: rmU,
     vMs: rmV,
@@ -277,14 +328,29 @@ export function computeSrvStormMotionAt(
   lon: number,
   opts: { stationId?: string; hourFloat?: number; maxCellRadiusKm?: number } = {},
 ): StormMotionVector | null {
-  const hourFloat = opts.hourFloat ?? 0;
-  const maxRadiusKm = opts.maxCellRadiusKm ?? 220;
+  if (!Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 90) return null;
+  const hourFloat =
+    typeof opts.hourFloat === 'number' && Number.isFinite(opts.hourFloat) ? opts.hourFloat : 0;
+  const maxRadiusKm =
+    typeof opts.maxCellRadiusKm === 'number' &&
+    Number.isFinite(opts.maxCellRadiusKm) &&
+    opts.maxCellRadiusKm > 0
+      ? opts.maxCellRadiusKm
+      : 220;
 
   // 1. Live NEXRAD storm cells around the radar dome
   if (sharedStormTracks && sharedStormTracks.cells.length > 0 && hourFloat <= 1.0) {
     const nearby: Array<{ distKm: number; uMs: number; vMs: number }> = [];
     for (const c of sharedStormTracks.cells) {
-      if (c.speedKt < 5 || !Number.isFinite(c.motionFromDeg)) continue;
+      if (
+        !Number.isFinite(c.speedKt) ||
+        c.speedKt < 5 ||
+        !Number.isFinite(c.motionFromDeg) ||
+        !Number.isFinite(c.lat) ||
+        !Number.isFinite(c.lon)
+      ) {
+        continue;
+      }
       const distKm = fastDistKm(lat, lon, c.lat, c.lon);
       const matchesDome = Boolean(opts.stationId && c.stationId === opts.stationId);
       if (!matchesDome && distKm > maxRadiusKm) continue;
@@ -360,9 +426,20 @@ export function buildTileFlowPrior(
   dtSec: number,
   hourFloat = 0,
 ): TileFlowPrior | null {
-  if (!Number.isFinite(dtSec) || dtSec <= 0) return null;
+  if (
+    !Number.isInteger(z) ||
+    z < 0 ||
+    z > 22 ||
+    !Number.isFinite(x) ||
+    !Number.isFinite(y) ||
+    !Number.isFinite(dtSec) ||
+    dtSec <= 0
+  ) {
+    return null;
+  }
+  const safeHour = Number.isFinite(hourFloat) ? hourFloat : 0;
   const hasCells =
-    sharedStormTracks !== null && sharedStormTracks.cells.length > 0 && hourFloat <= 1.0;
+    sharedStormTracks !== null && sharedStormTracks.cells.length > 0 && safeHour <= 1.0;
   if (!sharedWindGrid && !hasCells) return null;
 
   const n = 2 ** z;
@@ -389,7 +466,7 @@ export function buildTileFlowPrior(
       const gx = rx - 1; // -1..9
       const wx = ((x * FLOW_GRID_STEPS + gx) % worldSubTotal + worldSubTotal) % worldSubTotal;
       const lon = (wx / worldSubTotal) * 360 - 180;
-      const vec = sampleSteeringVectorAt(lat, lon, { hourFloat });
+      const vec = sampleSteeringVectorAt(lat, lon, { hourFloat: safeHour });
       if (!vec) continue;
       du[rowOff + rx] = vec.uMs * invMetersPerTile;
       // Image / Web Mercator Y grows southward, while meteorological vMs grows northward

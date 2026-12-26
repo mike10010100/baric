@@ -4,6 +4,145 @@
  */
 
 const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
+
+export const MAX_PUSH_ENDPOINT_LENGTH = 1024;
+export const MAX_WEBPUSH_PLAINTEXT_BYTES = 3800;
+
+const ALLOWED_PUSH_HOST_EXACT = new Set([
+  'fcm.googleapis.com',
+  'android.googleapis.com',
+  'web.push.apple.com',
+  'push.apple.com',
+  'updates.push.services.mozilla.com',
+  'push.services.mozilla.com',
+  'notify.windows.com',
+]);
+
+const ALLOWED_PUSH_HOST_SUFFIXES = [
+  '.push.apple.com',
+  '.notify.windows.com',
+  '.push.services.mozilla.com',
+  '.push.samsungosp.com',
+] as const;
+
+const CONTROL_OR_SPACE_RE = /[\s\x00-\x1f\x7f]/;
+const BASE64URL_RE = /^[A-Za-z0-9_-]+={0,2}$/;
+const VALID_DOMAIN_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
+
+/**
+ * Defense-in-depth SSRF guard: returns true for localhost, private/loopback/link-local/CGNAT
+ * IP literals (IPv4 or IPv6), internal domain suffixes, or malformed hostnames.
+ */
+export function isPrivateOrForbiddenHost(rawHostname: string): boolean {
+  if (!rawHostname || CONTROL_OR_SPACE_RE.test(rawHostname)) return true;
+  const host = rawHostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host || host.endsWith('.')) return true;
+
+  // Reject all IPv6 literals (loopback ::1, ULA fc00::/7, link-local fe80::/10, IPv4-mapped ::ffff:...)
+  if (host.includes(':')) return true;
+
+  // Reject localhost and reserved internal/local DNS suffixes
+  if (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host.endsWith('.localdomain') ||
+    host.endsWith('.home.arpa') ||
+    host.endsWith('.lan')
+  ) {
+    return true;
+  }
+
+  // Reject single-label hostnames (no dot) and raw numeric / IPv4 literals (including octal/hex forms)
+  if (!host.includes('.')) return true;
+  if (/^(?:\d{1,3}\.){3}\d{1,3}$/.test(host)) return true;
+  if (/^(?:0x[0-9a-f]+|\d+)(?:\.(?:0x[0-9a-f]+|\d+))*$/.test(host)) return true;
+
+  // Require standard valid multi-label DNS hostname
+  if (!VALID_DOMAIN_RE.test(host)) return true;
+
+  return false;
+}
+
+/**
+ * Validates that a Web Push subscription endpoint is strictly HTTPS on port 443,
+ * carries no embedded credentials, passes SSRF/private-host checks, and targets a
+ * recognized browser Web Push service (FCM, Apple APNs, Mozilla Autopush, WNS, Samsung).
+ */
+export function isValidPushEndpoint(endpoint: string): boolean {
+  if (
+    typeof endpoint !== 'string' ||
+    endpoint.length < 16 ||
+    endpoint.length > MAX_PUSH_ENDPOINT_LENGTH ||
+    CONTROL_OR_SPACE_RE.test(endpoint)
+  ) {
+    return false;
+  }
+  try {
+    const u = new URL(endpoint);
+    if (u.protocol !== 'https:') return false;
+    if (u.username || u.password) return false;
+    if (u.port !== '' && u.port !== '443') return false;
+    if (!u.pathname || u.pathname.length <= 1) return false;
+
+    const host = u.hostname.toLowerCase();
+    if (isPrivateOrForbiddenHost(host)) return false;
+
+    if (ALLOWED_PUSH_HOST_EXACT.has(host)) return true;
+    return ALLOWED_PUSH_HOST_SUFFIXES.some(
+      (suffix) => host.endsWith(suffix) && host.length > suffix.length,
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Validates RFC 8291 subscriber ECDH public key (65-byte uncompressed P-256 point, 0x04 prefix)
+ * and 16-byte authentication secret encoded as base64url.
+ */
+export function isValidPushKeys(p256dh: string, auth: string): boolean {
+  if (
+    typeof p256dh !== 'string' ||
+    typeof auth !== 'string' ||
+    p256dh.length < 80 ||
+    p256dh.length > 128 ||
+    auth.length < 20 ||
+    auth.length > 40
+  ) {
+    return false;
+  }
+  try {
+    const pub = base64UrlDecode(p256dh);
+    const sec = base64UrlDecode(auth);
+    return pub.length === 65 && pub[0] === 0x04 && sec.length === 16;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Verifies that a base64url subscriber `p256dh` key is a valid point on the NIST P-256 curve
+ * via Web Crypto ECDH key import before storing or attempting RFC 8291 encryption.
+ */
+export async function isImportablePushPublicKey(p256dh: string): Promise<boolean> {
+  try {
+    const pub = base64UrlDecode(p256dh);
+    if (pub.length !== 65 || pub[0] !== 0x04) return false;
+    await crypto.subtle.importKey(
+      'raw',
+      pub,
+      { name: 'ECDH', namedCurve: 'P-256' },
+      false,
+      [],
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 export interface PushSubscriptionKeys {
   endpoint: string;
@@ -33,6 +172,9 @@ export function base64UrlEncode(bytes: Uint8Array): string {
 }
 
 export function base64UrlDecode(input: string): Uint8Array<ArrayBuffer> {
+  if (!input || !BASE64URL_RE.test(input)) {
+    throw new Error('Invalid base64url encoding');
+  }
   const clean = input.replace(/-/g, '+').replace(/_/g, '/');
   const padLen = (4 - (clean.length % 4)) % 4;
   const bin = atob(clean + '='.repeat(padLen));
@@ -214,6 +356,42 @@ async function buildVapidAuthHeader(
   return `vapid t=${jwt}, k=${vapid.publicKeyB64Url}`;
 }
 
+async function readBoundedErrorText(res: Response, maxBytes = 512): Promise<string> {
+  if (!res.body) return '';
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (total < maxBytes) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value && value.byteLength > 0) {
+        const remaining = maxBytes - total;
+        const slice = value.byteLength > remaining ? value.subarray(0, remaining) : value;
+        chunks.push(slice);
+        total += slice.byteLength;
+        if (total >= maxBytes) {
+          await reader.cancel().catch(() => {});
+          break;
+        }
+      }
+    }
+  } catch {
+    // Ignore read errors on upstream error body
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    merged.set(c, offset);
+    offset += c.byteLength;
+  }
+  return textDecoder
+    .decode(merged)
+    .replace(/[\x00-\x1f\x7f]+/g, ' ')
+    .trim()
+    .slice(0, 160);
+}
+
 /**
  * Sends a single encrypted Web Push notification to a browser/PWA subscription endpoint.
  */
@@ -223,21 +401,56 @@ export async function sendWebPush(
   vapid: VapidConfig,
   opts: { ttlSec?: number; urgency?: 'very-low' | 'low' | 'normal' | 'high'; topic?: string } = {},
 ): Promise<WebPushSendResult> {
+  if (!isValidPushEndpoint(sub.endpoint) || !isValidPushKeys(sub.p256dh, sub.auth)) {
+    return {
+      ok: false,
+      status: 0,
+      gone: false,
+      detail: 'invalid_subscription',
+    };
+  }
+
   const plaintext = encodeUtf8(JSON.stringify(payloadObj));
-  const [body, authHeader] = await Promise.all([
-    encryptWebPushPayload(plaintext, sub.p256dh, sub.auth),
-    buildVapidAuthHeader(sub.endpoint, vapid),
-  ]);
+  if (plaintext.byteLength > MAX_WEBPUSH_PLAINTEXT_BYTES) {
+    return {
+      ok: false,
+      status: 0,
+      gone: false,
+      detail: 'payload_too_large',
+    };
+  }
+
+  let body: Uint8Array<ArrayBuffer>;
+  let authHeader: string;
+  try {
+    [body, authHeader] = await Promise.all([
+      encryptWebPushPayload(plaintext, sub.p256dh, sub.auth),
+      buildVapidAuthHeader(sub.endpoint, vapid),
+    ]);
+  } catch {
+    return {
+      ok: false,
+      status: 0,
+      gone: false,
+      detail: 'encryption_failed',
+    };
+  }
+
+  const ttlSec =
+    typeof opts.ttlSec === 'number' && Number.isFinite(opts.ttlSec)
+      ? Math.max(0, Math.min(2_419_200, Math.floor(opts.ttlSec)))
+      : 1800;
 
   const headers: Record<string, string> = {
     Authorization: authHeader,
     'Content-Encoding': 'aes128gcm',
     'Content-Type': 'application/octet-stream',
-    TTL: String(opts.ttlSec ?? 1800),
+    TTL: String(ttlSec),
     Urgency: opts.urgency ?? 'normal',
   };
   if (opts.topic) {
-    headers.Topic = opts.topic.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32);
+    const cleanTopic = opts.topic.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32);
+    if (cleanTopic) headers.Topic = cleanTopic;
   }
 
   const ctrl = new AbortController();
@@ -247,21 +460,28 @@ export async function sendWebPush(
       method: 'POST',
       headers,
       body,
+      redirect: 'manual',
       signal: ctrl.signal,
     });
+    if (res.status >= 300 && res.status < 400) {
+      await res.body?.cancel().catch(() => {});
+      return { ok: false, status: res.status, gone: false, detail: 'redirect_rejected' };
+    }
     const ok = res.status >= 200 && res.status < 300;
     const gone = res.status === 404 || res.status === 410;
-    let detail: string | undefined;
-    if (!ok) {
-      detail = (await res.text().catch(() => '')).slice(0, 200);
+    if (ok) {
+      await res.body?.cancel().catch(() => {});
+      return { ok: true, status: res.status, gone: false };
     }
-    return { ok, status: res.status, gone, detail };
+    const detail = await readBoundedErrorText(res);
+    return { ok: false, status: res.status, gone, detail };
   } catch (err) {
+    const isAbort = err instanceof Error && err.name === 'AbortError';
     return {
       ok: false,
       status: 0,
       gone: false,
-      detail: err instanceof Error ? err.message : String(err),
+      detail: isAbort ? 'timeout' : 'network_error',
     };
   } finally {
     clearTimeout(timer);

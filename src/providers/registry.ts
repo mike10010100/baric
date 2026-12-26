@@ -1,5 +1,6 @@
 import type { AgencyDecoderKind } from '../data/palettes';
 import type { CompositeMode, TimelineFrame } from '../types/radar';
+import { fetchWithTimeout, safeParseJson } from '../utils/fetchWithTimeout';
 
 export interface GeoBounds {
   west: number;
@@ -148,7 +149,8 @@ export const RADAR_PROVIDERS: RadarProviderInfo[] = [
 const ORIGIN_SHIFT = 20037508.342789244;
 
 export function tileToMercatorBbox(z: number, x: number, y: number): [number, number, number, number] {
-  const n = 2 ** z;
+  const safeZ = Number.isFinite(z) ? Math.max(0, Math.min(22, Math.floor(z))) : 0;
+  const n = 2 ** safeZ;
   const tileSpan = (2 * ORIGIN_SHIFT) / n;
   const minX = -ORIGIN_SHIFT + x * tileSpan;
   const maxX = minX + tileSpan;
@@ -158,7 +160,8 @@ export function tileToMercatorBbox(z: number, x: number, y: number): [number, nu
 }
 
 export function tileToGeoBounds(z: number, x: number, y: number): GeoBounds {
-  const n = 2 ** z;
+  const safeZ = Number.isFinite(z) ? Math.max(0, Math.min(22, Math.floor(z))) : 0;
+  const n = 2 ** safeZ;
   const west = (x / n) * 360 - 180;
   const east = ((x + 1) / n) * 360 - 180;
   const north = (Math.atan(Math.sinh(Math.PI * (1 - (2 * y) / n))) * 180) / Math.PI;
@@ -178,6 +181,7 @@ interface JmaTimeEntry {
 
 let jmaTimesCache: JmaTimeEntry[] = [];
 let jmaManifestFetchedAtMs = 0;
+let jmaManifestFailedUntilMs = 0;
 let jmaManifestInflight: Promise<void> | null = null;
 
 function formatJmaStamp(ms: number): string {
@@ -202,24 +206,40 @@ function parseJmaStamp(stamp: string): number {
  * manifest (`Access-Control-Allow-Origin: *`, 37 historical 5-min timestamps spanning 3 hours).
  */
 export function fetchJmaTargetTimes(force = false): Promise<void> {
-  if (!force && jmaTimesCache.length > 0 && Date.now() - jmaManifestFetchedAtMs < 180_000) {
+  const now = Date.now();
+  if (!force && jmaTimesCache.length > 0 && now - jmaManifestFetchedAtMs < 180_000) {
+    return Promise.resolve();
+  }
+  if (!force && now < jmaManifestFailedUntilMs) {
     return Promise.resolve();
   }
   if (jmaManifestInflight) return jmaManifestInflight;
   jmaManifestInflight = (async () => {
     try {
-      const ctrl = new AbortController();
-      const t = setTimeout(() => ctrl.abort(), 5000);
-      const res = await fetch(
+      const res = await fetchWithTimeout(
         'https://www.jma.go.jp/bosai/jmatile/data/nowc/targetTimes_N1.json',
-        { mode: 'cors', signal: ctrl.signal },
+        { mode: 'cors' },
+        5_000,
       );
-      clearTimeout(t);
-      if (!res.ok) return;
-      const list = (await res.json()) as Array<{ basetime?: string; validtime?: string }>;
+      if (!res.ok) {
+        jmaManifestFailedUntilMs = Date.now() + 30_000;
+        return;
+      }
+      const list = await safeParseJson<Array<{ basetime?: string; validtime?: string }>>(res);
+      if (!Array.isArray(list)) {
+        jmaManifestFailedUntilMs = Date.now() + 30_000;
+        return;
+      }
       const parsed: JmaTimeEntry[] = [];
       for (const item of list) {
-        if (!item.basetime || !item.validtime) continue;
+        if (
+          !item ||
+          typeof item !== 'object' ||
+          typeof item.basetime !== 'string' ||
+          typeof item.validtime !== 'string'
+        ) {
+          continue;
+        }
         const ms = parseJmaStamp(item.validtime);
         if (!Number.isFinite(ms)) continue;
         parsed.push({ basetime: item.basetime, validtime: item.validtime, ms });
@@ -228,9 +248,13 @@ export function fetchJmaTargetTimes(force = false): Promise<void> {
         parsed.sort((a, b) => b.ms - a.ms);
         jmaTimesCache = parsed;
         jmaManifestFetchedAtMs = Date.now();
+        jmaManifestFailedUntilMs = 0;
+      } else {
+        jmaManifestFailedUntilMs = Date.now() + 30_000;
       }
     } catch {
-      // Graceful fallback to deterministic 5-min UTC snapping below
+      // Graceful fallback to deterministic 5-min UTC snapping with polite backoff
+      jmaManifestFailedUntilMs = Date.now() + 30_000;
     } finally {
       jmaManifestInflight = null;
     }
@@ -292,7 +316,6 @@ const BOUNDS = {
   ecccNA: { west: -170.32, south: 16.93, east: -50.0, north: 67.19 },
   canadaOnly: { west: -142.0, south: 41.6, east: -50.0, north: 67.19 },
   usConus: { west: -129.0, south: 21.5, east: -64.5, north: 51.5 },
-  naGround: { west: -129.0, south: 21.5, east: -64.5, north: 66.0 },
   alaska: { west: -178.0, south: 51.0, east: -128.0, north: 72.0 },
   hawaii: { west: -162.5, south: 17.5, east: -153.5, north: 24.0 },
   carib: { west: -70.5, south: 15.0, east: -62.5, north: 21.5 },
@@ -764,8 +787,9 @@ function buildFramesFromLatest(
   stepMs: number,
   frameCount: number,
 ): TimelineFrame[] {
+  const safeCount = Number.isFinite(frameCount) ? Math.max(1, Math.min(30, Math.floor(frameCount))) : 10;
   const frames: TimelineFrame[] = [];
-  for (let i = frameCount - 1; i >= 0; i--) {
+  for (let i = safeCount - 1; i >= 0; i--) {
     const ts = latestMs - i * stepMs;
     const isLive = i === 0;
     const iso = new Date(ts).toISOString().replace(/\.\d{3}Z$/, 'Z');
@@ -791,30 +815,29 @@ function buildFramesFromLatest(
  * an actual radar volume with 100% hit rate.
  */
 export async function fetchRadarTimeline(frameCount = 10): Promise<TimelineFrame[]> {
+  const safeCount = Number.isFinite(frameCount) ? Math.max(2, Math.min(30, Math.floor(frameCount))) : 10;
   try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 4000);
-    const res = await fetch(
+    const res = await fetchWithTimeout(
       'https://opengeo.ncep.noaa.gov/geoserver/conus/conus_bref_qcd/ows?service=WMS&version=1.3.0&request=GetCapabilities',
-      { signal: controller.signal },
+      {},
+      5_000,
     );
-    clearTimeout(timer);
     if (res.ok) {
       const xml = await res.text();
       const match = xml.match(
-        /<Dimension[^>]*name="time"[^>]*>([^<]+)<\/Dimension>/i,
+        /<Dimension[^>]*name\s*=\s*["']time["'][^>]*>([^<]+)<\/Dimension>/i,
       );
       if (match?.[1]) {
         const list = match[1]
           .split(',')
           .map((s) => s.trim())
-          .filter((s) => s.length > 0 && !Number.isNaN(Date.parse(s)));
+          .filter((s) => s.length > 0 && Number.isFinite(Date.parse(s)));
 
         if (list.length >= 2) {
           // Pick exact timestamps every 3 scans (~6 min steps) ending at the latest scan
-          const step = Math.max(1, Math.min(3, Math.floor((list.length - 1) / (frameCount - 1))));
+          const step = Math.max(1, Math.min(3, Math.floor((list.length - 1) / (safeCount - 1))));
           const frames: TimelineFrame[] = [];
-          for (let i = frameCount - 1; i >= 0; i--) {
+          for (let i = safeCount - 1; i >= 0; i--) {
             const idx = Math.max(0, list.length - 1 - i * step);
             const exactIso = list[idx];
             const ts = Date.parse(exactIso);
@@ -842,7 +865,7 @@ export async function fetchRadarTimeline(frameCount = 10): Promise<TimelineFrame
     // Graceful fallback below
   }
 
-  return buildInitialTimeline(frameCount);
+  return buildInitialTimeline(safeCount);
 }
 
 export interface HrrrRunMeta {
@@ -857,18 +880,16 @@ export interface HrrrRunMeta {
  */
 export async function fetchHrrrMetadata(): Promise<HrrrRunMeta | null> {
   try {
-    const ctrl = new AbortController();
-    const t = setTimeout(() => ctrl.abort(), 3500);
-    const res = await fetch(
+    const res = await fetchWithTimeout(
       'https://mesonet.agron.iastate.edu/data/gis/images/4326/hrrr/refd_0060.json',
-      { signal: ctrl.signal },
+      {},
+      4_000,
     );
-    clearTimeout(t);
     if (!res.ok) return null;
-    const json = (await res.json()) as { model_init_utc?: string };
-    if (json.model_init_utc) {
+    const json = await safeParseJson<{ model_init_utc?: unknown }>(res);
+    if (json && typeof json.model_init_utc === 'string') {
       const ms = Date.parse(json.model_init_utc);
-      if (!Number.isNaN(ms)) {
+      if (Number.isFinite(ms)) {
         return { modelInitMs: ms, modelInitIso: json.model_init_utc };
       }
     }
@@ -894,7 +915,8 @@ export function buildForecastFrames(
   const live = observedFrames[observedFrames.length - 1];
   // Use a scan ~12 min prior to live for stable optical-flow velocity estimation
   const prev = observedFrames[Math.max(0, observedFrames.length - 3)];
-  const dtMin = Math.max(6, (live.timestampMs - prev.timestampMs) / 60000);
+  const rawDtMin = (live.timestampMs - prev.timestampMs) / 60000;
+  const dtMin = Number.isFinite(rawDtMin) ? Math.max(6, rawDtMin) : 12;
   const baseIso = live.isoTime; // '' for live
   const prevIso = prev.isoTime;
 
@@ -976,6 +998,7 @@ export function buildForecastFrames(
 }
 
 export function formatFrameTime(ts: number): string {
+  if (!Number.isFinite(ts)) return '--:--';
   return new Intl.DateTimeFormat(undefined, {
     hour: 'numeric',
     minute: '2-digit',
@@ -983,6 +1006,7 @@ export function formatFrameTime(ts: number): string {
 }
 
 export function formatUtcTime(ts: number): string {
+  if (!Number.isFinite(ts)) return '--:--Z';
   const d = new Date(ts);
   const hh = String(d.getUTCHours()).padStart(2, '0');
   const mm = String(d.getUTCMinutes()).padStart(2, '0');

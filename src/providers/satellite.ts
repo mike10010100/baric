@@ -1,5 +1,6 @@
 import * as maplibregl from 'maplibre-gl';
 import type { ResolvedTheme, SatelliteMode } from '../types/radar';
+import { fetchWithTimeout, safeParseJson } from '../utils/fetchWithTimeout';
 import { tileToGeoBounds, type GeoBounds } from './registry';
 
 const REALEARTH_BASE = 'https://realearth.ssec.wisc.edu/tiles';
@@ -215,12 +216,33 @@ export interface CachedSatTile {
 // Parsed timestamp catalog per RealEarth product (sorted ascending by ms)
 const productCatalog = new Map<string, SatelliteCatalogEntry[]>();
 let catalogFetchedAtMs = 0;
+let catalogFailedUntilMs = 0;
 let catalogInflight: Promise<void> | null = null;
 const catalogListeners = new Set<() => void>();
 
 // LRU cache of styled RGBA tile buffers keyed by `${mode}/${theme}/${slotKey}/${z}/${x}/${y}`
 const styledCache = new Map<string, CachedSatTile>();
 let useCounter = 0;
+let clearGeneration = 0;
+
+const MAX_FAILED_RETRY_ENTRIES = 256;
+const failedTileRetryUntil = new Map<string, number>();
+
+function recordSatTileFailure(key: string): void {
+  if (failedTileRetryUntil.has(key)) failedTileRetryUntil.delete(key);
+  failedTileRetryUntil.set(key, Date.now() + 5_000);
+  if (failedTileRetryUntil.size > MAX_FAILED_RETRY_ENTRIES) {
+    const now = Date.now();
+    for (const [k, exp] of failedTileRetryUntil.entries()) {
+      if (exp <= now) failedTileRetryUntil.delete(k);
+    }
+    while (failedTileRetryUntil.size > MAX_FAILED_RETRY_ENTRIES) {
+      const oldest = failedTileRetryUntil.keys().next().value;
+      if (!oldest) break;
+      failedTileRetryUntil.delete(oldest);
+    }
+  }
+}
 
 // In-flight & priority-queued tile jobs (polite max concurrency against RealEarth)
 interface SatQueueJob {
@@ -277,19 +299,28 @@ function parseRealEarthStamp(raw: string): SatelliteCatalogEntry | null {
  * Meteosat-11, and Global products so animated satellite tiles align to exact scan boundaries.
  */
 export async function ensureSatelliteCatalog(force = false): Promise<void> {
-  if (!force && productCatalog.size > 0 && Date.now() - catalogFetchedAtMs < CATALOG_TTL_MS) {
+  const now = Date.now();
+  if (!force && productCatalog.size > 0 && now - catalogFetchedAtMs < CATALOG_TTL_MS) {
+    return;
+  }
+  if (!force && now < catalogFailedUntilMs) {
     return;
   }
   if (catalogInflight) return catalogInflight;
 
   catalogInflight = (async () => {
     try {
-      const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), 6000);
-      const res = await fetch(REALEARTH_TIMES_URL, { mode: 'cors', signal: ctrl.signal });
-      clearTimeout(timer);
-      if (!res.ok) return;
-      const json = (await res.json()) as Record<string, string[]>;
+      const res = await fetchWithTimeout(REALEARTH_TIMES_URL, { mode: 'cors' }, 6_500);
+      if (!res.ok) {
+        catalogFailedUntilMs = Date.now() + 30_000;
+        return;
+      }
+      const json = await safeParseJson<Record<string, unknown>>(res);
+      if (!json || typeof json !== 'object' || Array.isArray(json)) {
+        catalogFailedUntilMs = Date.now() + 30_000;
+        return;
+      }
+      let populated = 0;
       for (const [prod, list] of Object.entries(json)) {
         if (!Array.isArray(list) || list.length === 0) continue;
         // Keep the latest ~48 entries (~4-8h of 5-10m scans or 48h of hourly) for fast binary search
@@ -303,18 +334,25 @@ export async function ensureSatelliteCatalog(force = false): Promise<void> {
         if (parsed.length > 0) {
           parsed.sort((a, b) => a.ms - b.ms);
           productCatalog.set(prod, parsed);
+          populated++;
         }
       }
-      catalogFetchedAtMs = Date.now();
-      for (const cb of catalogListeners) {
-        try {
-          cb();
-        } catch {
-          // ignore listener errors
+      if (populated > 0) {
+        catalogFetchedAtMs = Date.now();
+        catalogFailedUntilMs = 0;
+        for (const cb of catalogListeners) {
+          try {
+            cb();
+          } catch {
+            // ignore listener errors
+          }
         }
+      } else {
+        catalogFailedUntilMs = Date.now() + 30_000;
       }
     } catch {
-      // Graceful fallback to un-timestamped latest RealEarth URL if /api/times is transiently unavailable
+      // Graceful fallback to un-timestamped latest RealEarth URL with polite backoff
+      catalogFailedUntilMs = Date.now() + 30_000;
     } finally {
       catalogInflight = null;
     }
@@ -425,11 +463,13 @@ function intersects(a: GeoBounds, b: GeoBounds): boolean {
 }
 
 function clamp01(v: number): number {
-  return v <= 0 ? 0 : v >= 1 ? 1 : v;
+  return !Number.isFinite(v) || v <= 0 ? 0 : v >= 1 ? 1 : v;
 }
 
 function smoothstep(edge0: number, edge1: number, x: number): number {
-  const t = clamp01((x - edge0) / (edge1 - edge0));
+  const span = edge1 - edge0;
+  if (span === 0) return x >= edge1 ? 1 : 0;
+  const t = clamp01((x - edge0) / span);
   return t * t * (3 - 2 * t);
 }
 
@@ -437,18 +477,13 @@ function lerp(a: number, b: number, t: number): number {
   return a + (b - a) * t;
 }
 
-function evictCacheIfNeeded(): void {
+function setStyledCache(key: string, rgba: Uint8ClampedArray | null): void {
+  if (styledCache.has(key)) styledCache.delete(key);
+  styledCache.set(key, { rgba, lastUsed: ++useCounter });
   while (styledCache.size > MAX_CACHE_ENTRIES) {
-    let oldestKey: string | null = null;
-    let oldestUse = Infinity;
-    for (const [k, v] of styledCache.entries()) {
-      if (v.lastUsed < oldestUse) {
-        oldestUse = v.lastUsed;
-        oldestKey = k;
-      }
-    }
-    if (!oldestKey) break;
-    styledCache.delete(oldestKey);
+    const oldest = styledCache.keys().next().value;
+    if (!oldest) break;
+    styledCache.delete(oldest);
   }
 }
 
@@ -476,11 +511,19 @@ interface RawTileResult {
   opaqueRatio: number;
 }
 
+interface RawTileFetchOutcome {
+  result: RawTileResult | null;
+  ok: boolean;
+}
+
 // Per-URL raw tile deduplication (in-flight + short LRU) so adjacent timeline frames resolving
 // to the same Full Disk / Global / Himawari scan NEVER trigger duplicate RealEarth fetches!
 const MAX_RAW_TILE_CACHE = 96;
 const rawTileCache = new Map<string, RawTileResult | null>();
-const rawTileInflight = new Map<string, Promise<RawTileResult | null>>();
+const rawTileInflight = new Map<
+  string,
+  { token: object; promise: Promise<RawTileFetchOutcome>; signal?: AbortSignal }
+>();
 
 function setRawTileCache(url: string, val: RawTileResult | null): void {
   if (rawTileCache.has(url)) rawTileCache.delete(url);
@@ -495,39 +538,47 @@ function setRawTileCache(url: string, val: RawTileResult | null): void {
 async function fetchTilePixels(
   url: string,
   signal?: AbortSignal,
-): Promise<RawTileResult | null> {
+): Promise<RawTileFetchOutcome> {
   if (rawTileCache.has(url)) {
     const hit = rawTileCache.get(url) ?? null;
     // Refresh LRU position
     rawTileCache.delete(url);
     rawTileCache.set(url, hit);
-    return hit;
+    return { result: hit, ok: true };
   }
   const inflight = rawTileInflight.get(url);
-  if (inflight) return inflight;
+  if (inflight && !inflight.signal?.aborted) {
+    return inflight.promise;
+  }
 
-  const task = (async (): Promise<RawTileResult | null> => {
+  const reqGen = clearGeneration;
+  const token = {};
+  const task = (async (): Promise<RawTileFetchOutcome> => {
     try {
-      const res = await fetch(url, { mode: 'cors', signal });
+      const res = await fetchWithTimeout(url, { mode: 'cors', signal }, 10_000);
       if (!res.ok) {
-        if (res.status === 404) setRawTileCache(url, null);
-        return null;
+        const verifiedEmpty = res.status === 404;
+        if (verifiedEmpty && reqGen === clearGeneration) setRawTileCache(url, null);
+        return { result: null, ok: verifiedEmpty };
       }
       const blob = await res.blob();
       if (blob.size < 140) {
-        setRawTileCache(url, null);
-        return null; // RealEarth empty transparent tile is 102 bytes
+        if (reqGen === clearGeneration) setRawTileCache(url, null);
+        return { result: null, ok: true }; // RealEarth empty transparent tile is 102 bytes
       }
       const bmp = await createImageBitmap(blob);
-      const ctx = getReadContext();
-      if (!ctx) {
+      let pixels: Uint8ClampedArray;
+      try {
+        const ctx = getReadContext();
+        if (!ctx) {
+          return { result: null, ok: false };
+        }
+        ctx.clearRect(0, 0, TILE_PX, TILE_PX);
+        ctx.drawImage(bmp, 0, 0, TILE_PX, TILE_PX);
+        pixels = ctx.getImageData(0, 0, TILE_PX, TILE_PX).data;
+      } finally {
         bmp.close();
-        return null;
       }
-      ctx.clearRect(0, 0, TILE_PX, TILE_PX);
-      ctx.drawImage(bmp, 0, 0, TILE_PX, TILE_PX);
-      bmp.close();
-      const pixels = ctx.getImageData(0, 0, TILE_PX, TILE_PX).data;
 
       // Fast sampled coverage check (16x16 grid = 256 samples) to detect partial sector edges
       let opaqueCount = 0;
@@ -539,20 +590,22 @@ async function fetchTilePixels(
         }
       }
       if (opaqueCount === 0) {
-        setRawTileCache(url, null);
-        return null;
+        if (reqGen === clearGeneration) setRawTileCache(url, null);
+        return { result: null, ok: true };
       }
       const result: RawTileResult = { pixels, opaqueRatio: opaqueCount / 256 };
-      setRawTileCache(url, result);
-      return result;
+      if (reqGen === clearGeneration) setRawTileCache(url, result);
+      return { result, ok: true };
     } catch {
-      return null;
+      return { result: null, ok: false };
     } finally {
-      rawTileInflight.delete(url);
+      if (rawTileInflight.get(url)?.token === token) {
+        rawTileInflight.delete(url);
+      }
     }
   })();
 
-  rawTileInflight.set(url, task);
+  rawTileInflight.set(url, { token, promise: task, signal });
   return task;
 }
 
@@ -1065,7 +1118,24 @@ async function fetchCompositeSatelliteTile(
   x: number,
   y: number,
   signal?: AbortSignal,
-): Promise<{ rgba: Uint8ClampedArray; hasOpaque: boolean } | null> {
+): Promise<{ rgba: Uint8ClampedArray | null; hasOpaque: boolean; cacheable: boolean }> {
+  let anyTransientFailure = false;
+  const fetchRaw = async (url: string): Promise<RawTileResult | null> => {
+    const out = await fetchTilePixels(url, signal);
+    if (!out.ok) anyTransientFailure = true;
+    return out.result;
+  };
+  const wrapStyled = (res: { rgba: Uint8ClampedArray; hasOpaque: boolean }) => ({
+    rgba: res.hasOpaque ? res.rgba : null,
+    hasOpaque: res.hasOpaque,
+    cacheable: res.hasOpaque || !anyTransientFailure,
+  });
+  const emptyResult = () => ({
+    rgba: null,
+    hasOpaque: false,
+    cacheable: !anyTransientFailure && !signal?.aborted,
+  });
+
   const bounds = tileToGeoBounds(z, x, y);
   const centerLon = (bounds.west + bounds.east) * 0.5;
   const preferHimawari = centerLon >= 80 && centerLon <= 172;
@@ -1098,7 +1168,7 @@ async function fetchCompositeSatelliteTile(
     for (const prod of products) {
       if (signal?.aborted) return null;
       const url = buildRealEarthTileUrl(prod.id, targetMs, isLive, z, x, y);
-      const res = await fetchTilePixels(url, signal);
+      const res = await fetchRaw(url);
       if (!res) continue;
       let px = res.pixels;
       if (prod.normalize === 'ir') px = normalizeGeoIrToGlobal(px);
@@ -1126,10 +1196,10 @@ async function fetchCompositeSatelliteTile(
     prods.push({ id: 'globalir' });
 
     const pixels = await fetchPrioritized(prods);
-    if (!pixels) return null;
-    return mode === 'clouds'
-      ? styleNaturalClouds(pixels, theme)
-      : styleEnhancedIr(pixels, theme);
+    if (!pixels) return emptyResult();
+    return wrapStyled(
+      mode === 'clouds' ? styleNaturalClouds(pixels, theme) : styleEnhancedIr(pixels, theme),
+    );
   }
 
   if (mode === 'wv') {
@@ -1142,8 +1212,8 @@ async function fetchCompositeSatelliteTile(
     prods.push({ id: 'globalwv' });
 
     const pixels = await fetchPrioritized(prods);
-    if (!pixels) return null;
-    return styleWaterVapor(pixels, theme);
+    if (!pixels) return emptyResult();
+    return wrapStyled(styleWaterVapor(pixels, theme));
   }
 
   if (mode === 'vis') {
@@ -1155,22 +1225,16 @@ async function fetchCompositeSatelliteTile(
     prods.push({ id: 'globalvis-tsp' });
 
     const pixels = await fetchPrioritized(prods);
-    if (!pixels) return null;
-    return styleVisible(pixels, theme);
+    if (!pixels) return emptyResult();
+    return wrapStyled(styleVisible(pixels, theme));
   }
 
   if (mode === 'geocolor') {
     // East Asia, Japan, Australia & West Pacific: Himawari-9 True Color (day) + Band 13 IR (night)
     if (preferHimawari && inHimawari) {
       const [tcRes, irRes] = await Promise.all([
-        fetchTilePixels(
-          buildRealEarthTileUrl('HIMAWARI-true-color', targetMs, isLive, z, x, y),
-          signal,
-        ),
-        fetchTilePixels(
-          buildRealEarthTileUrl('HIMAWARI-B13', targetMs, isLive, z, x, y),
-          signal,
-        ),
+        fetchRaw(buildRealEarthTileUrl('HIMAWARI-true-color', targetMs, isLive, z, x, y)),
+        fetchRaw(buildRealEarthTileUrl('HIMAWARI-B13', targetMs, isLive, z, x, y)),
       ]);
       if (tcRes || irRes) {
         const himaStyled = styleHimawariGeoColor(
@@ -1181,20 +1245,19 @@ async function fetchCompositeSatelliteTile(
         // If Himawari disk limb leaves transparent corners (e.g. far northern Russia), fill seamlessly with Global IR
         const rawRef = irRes?.pixels ?? tcRes?.pixels;
         if (!rawRef || isMostlyCovered(rawRef)) {
-          return himaStyled;
+          return wrapStyled(himaStyled);
         }
-        const globalIr = await fetchTilePixels(
+        const globalIr = await fetchRaw(
           buildRealEarthTileUrl('globalir', targetMs, isLive, z, x, y),
-          signal,
         );
         if (globalIr) {
           const fallback = styleNaturalClouds(globalIr.pixels, theme);
-          return {
+          return wrapStyled({
             rgba: compositeOver(fallback.rgba, himaStyled.rgba),
             hasOpaque: fallback.hasOpaque || himaStyled.hasOpaque,
-          };
+          });
         }
-        return himaStyled;
+        return wrapStyled(himaStyled);
       }
     }
 
@@ -1210,41 +1273,36 @@ async function fetchCompositeSatelliteTile(
       if (goesPx) {
         const styledGoes = styleGeoColor(goesPx, theme);
         if (isMostlyCovered(goesPx)) {
-          return styledGoes;
+          return wrapStyled(styledGoes);
         }
         // Fill limb edge (e.g. northern Canada > 60°N or mid-Atlantic) seamlessly with Global IR
-        const globalIr = await fetchTilePixels(
+        const globalIr = await fetchRaw(
           buildRealEarthTileUrl('globalir', targetMs, isLive, z, x, y),
-          signal,
         );
         if (globalIr) {
           const fallback = styleNaturalClouds(globalIr.pixels, theme);
-          return {
+          return wrapStyled({
             rgba: compositeOver(fallback.rgba, styledGoes.rgba),
             hasOpaque: fallback.hasOpaque || styledGoes.hasOpaque,
-          };
+          });
         }
-        return styledGoes;
+        return wrapStyled(styledGoes);
       }
     }
 
     // Dateline / East Pacific fallback to Himawari-9
     if (inHimawari) {
       const [tcRes, irRes] = await Promise.all([
-        fetchTilePixels(
-          buildRealEarthTileUrl('HIMAWARI-true-color', targetMs, isLive, z, x, y),
-          signal,
-        ),
-        fetchTilePixels(
-          buildRealEarthTileUrl('HIMAWARI-B13', targetMs, isLive, z, x, y),
-          signal,
-        ),
+        fetchRaw(buildRealEarthTileUrl('HIMAWARI-true-color', targetMs, isLive, z, x, y)),
+        fetchRaw(buildRealEarthTileUrl('HIMAWARI-B13', targetMs, isLive, z, x, y)),
       ]);
       if (tcRes || irRes) {
-        return styleHimawariGeoColor(
-          tcRes?.pixels ?? null,
-          irRes ? normalizeGeoIrToGlobal(irRes.pixels) : null,
-          theme,
+        return wrapStyled(
+          styleHimawariGeoColor(
+            tcRes?.pixels ?? null,
+            irRes ? normalizeGeoIrToGlobal(irRes.pixels) : null,
+            theme,
+          ),
         );
       }
     }
@@ -1252,35 +1310,28 @@ async function fetchCompositeSatelliteTile(
     // Europe / Africa: Meteosat-11 Visible (day) blended smoothly over IR (night)
     if (inMeteosat) {
       const [visRes, irRes] = await Promise.all([
-        fetchTilePixels(
-          buildRealEarthTileUrl('Met11-SEVIRI-FD-BAND01', targetMs, isLive, z, x, y),
-          signal,
-        ),
-        fetchTilePixels(
-          buildRealEarthTileUrl('globalir', targetMs, isLive, z, x, y),
-          signal,
-        ),
+        fetchRaw(buildRealEarthTileUrl('Met11-SEVIRI-FD-BAND01', targetMs, isLive, z, x, y)),
+        fetchRaw(buildRealEarthTileUrl('globalir', targetMs, isLive, z, x, y)),
       ]);
       if (visRes && irRes) {
         const irStyled = styleNaturalClouds(irRes.pixels, theme);
         const visStyled = styleVisible(visRes.pixels, theme);
         if (visStyled.hasOpaque) {
-          return {
+          return wrapStyled({
             rgba: compositeOver(irStyled.rgba, visStyled.rgba),
             hasOpaque: true,
-          };
+          });
         }
-        return irStyled;
+        return wrapStyled(irStyled);
       }
-      if (irRes) return styleNaturalClouds(irRes.pixels, theme);
+      if (irRes) return wrapStyled(styleNaturalClouds(irRes.pixels, theme));
     }
 
     // Global fallback (polar latitudes / Indian Ocean)
-    const globalIr = await fetchTilePixels(
+    const globalIr = await fetchRaw(
       buildRealEarthTileUrl('globalir', targetMs, isLive, z, x, y),
-      signal,
     );
-    return globalIr ? styleNaturalClouds(globalIr.pixels, theme) : null;
+    return globalIr ? wrapStyled(styleNaturalClouds(globalIr.pixels, theme)) : emptyResult();
   }
 
   // Pro Meteorologist RGB composites (GOES-19/18 CONUS 5m -> Full Disk 10m -> Himawari-9 10m -> Global IR fallback)
@@ -1300,21 +1351,20 @@ async function fetchCompositeSatelliteTile(
 
   const rgbPx = await fetchPrioritized(prods);
   if (rgbPx) {
-    if (mode === 'night-fog') return styleNightMicrophysics(rgbPx, theme);
-    if (mode === 'convection') return styleDayConvection(rgbPx, theme);
-    if (mode === 'fire') return styleFireTemperature(rgbPx, theme);
-    return styleAirMass(rgbPx, theme);
+    if (mode === 'night-fog') return wrapStyled(styleNightMicrophysics(rgbPx, theme));
+    if (mode === 'convection') return wrapStyled(styleDayConvection(rgbPx, theme));
+    if (mode === 'fire') return wrapStyled(styleFireTemperature(rgbPx, theme));
+    return wrapStyled(styleAirMass(rgbPx, theme));
   }
 
   // Graceful subtle cloud fallback outside GOES/Himawari RGB disks (e.g. Europe/Indian Ocean)
   if (mode !== 'fire') {
-    const globalIr = await fetchTilePixels(
+    const globalIr = await fetchRaw(
       buildRealEarthTileUrl('globalir', targetMs, isLive, z, x, y),
-      signal,
     );
-    return globalIr ? styleNaturalClouds(globalIr.pixels, theme) : null;
+    return globalIr ? wrapStyled(styleNaturalClouds(globalIr.pixels, theme)) : emptyResult();
   }
-  return null;
+  return emptyResult();
 }
 
 /**
@@ -1333,6 +1383,9 @@ export function getCachedSatTile(
   const hit = styledCache.get(key);
   if (!hit) return undefined;
   hit.lastUsed = ++useCounter;
+  // Promote to MRU in O(1)
+  styledCache.delete(key);
+  styledCache.set(key, hit);
   return hit.rgba;
 }
 
@@ -1368,9 +1421,10 @@ function drainQueue(): void {
       }
     }
     const [job] = queuedJobs.splice(bestIdx, 1);
+    const jobClearGen = clearGeneration;
     activeFetchCount++;
 
-    (async () => {
+    void (async () => {
       try {
         await ensureSatelliteCatalog();
         const styled = await fetchCompositeSatelliteTile(
@@ -1382,11 +1436,18 @@ function drainQueue(): void {
           job.x,
           job.y,
         );
-        styledCache.set(job.key, {
-          rgba: styled && styled.hasOpaque ? styled.rgba : null,
-          lastUsed: ++useCounter,
-        });
-        evictCacheIfNeeded();
+        if (jobClearGen !== clearGeneration) return;
+        if (styled.hasOpaque && styled.rgba) {
+          failedTileRetryUntil.delete(job.key);
+          setStyledCache(job.key, styled.rgba);
+        } else if (styled.cacheable) {
+          failedTileRetryUntil.delete(job.key);
+          setStyledCache(job.key, null);
+        } else {
+          // Transient error: keep uncached with short polite backoff so it retries cleanly
+          recordSatTileFailure(job.key);
+          return;
+        }
         for (const cb of job.callbacks) {
           try {
             cb();
@@ -1394,8 +1455,14 @@ function drainQueue(): void {
             // ignore
           }
         }
+      } catch {
+        if (jobClearGen === clearGeneration) {
+          recordSatTileFailure(job.key);
+        }
       } finally {
-        pendingJobs.delete(job.key);
+        if (pendingJobs.get(job.key) === job) {
+          pendingJobs.delete(job.key);
+        }
         activeFetchCount = Math.max(0, activeFetchCount - 1);
         drainQueue();
       }
@@ -1421,6 +1488,8 @@ export function requestSatTileAsync(
 ): void {
   const key = buildSatCacheKey(mode, theme, slotKey, z, x, y);
   if (styledCache.has(key)) return;
+  const retryAfter = failedTileRetryUntil.get(key);
+  if (retryAfter !== undefined && Date.now() < retryAfter) return;
 
   const existing = pendingJobs.get(key);
   if (existing) {
@@ -1497,6 +1566,9 @@ export function registerBaricSatProtocol(): void {
       const z = Number(match[4]);
       const x = Number(match[5]);
       const y = Number(match[6]);
+      if (z > 14) return { data: await createEmptyBitmap() };
+      const maxCoord = 2 ** z;
+      if (x >= maxCoord || y >= maxCoord) return { data: await createEmptyBitmap() };
 
       const slotKey = buildSatelliteSlotKey(Date.now(), true, bucket);
       const cached = getCachedSatTile(mode, theme, slotKey, z, x, y);
@@ -1505,8 +1577,11 @@ export function registerBaricSatProtocol(): void {
         return { data: await createImageBitmap(new ImageData(new Uint8ClampedArray(cached), TILE_PX, TILE_PX)) };
       }
 
+      const reqClearGen = clearGeneration;
       await ensureSatelliteCatalog();
-      if (abortController.signal.aborted) return { data: await createEmptyBitmap() };
+      if (abortController.signal.aborted) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
       const styled = await fetchCompositeSatelliteTile(
         mode,
         theme,
@@ -1517,13 +1592,14 @@ export function registerBaricSatProtocol(): void {
         y,
         abortController.signal,
       );
+      if (abortController.signal.aborted) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
       const key = buildSatCacheKey(mode, theme, slotKey, z, x, y);
-      styledCache.set(key, {
-        rgba: styled && styled.hasOpaque ? styled.rgba : null,
-        lastUsed: ++useCounter,
-      });
-      evictCacheIfNeeded();
-      if (!styled || !styled.hasOpaque) return { data: await createEmptyBitmap() };
+      if (reqClearGen === clearGeneration && styled.cacheable) {
+        setStyledCache(key, styled.hasOpaque ? styled.rgba : null);
+      }
+      if (!styled.hasOpaque || !styled.rgba) return { data: await createEmptyBitmap() };
       return {
         data: await createImageBitmap(
           new ImageData(new Uint8ClampedArray(styled.rgba), TILE_PX, TILE_PX),
@@ -1534,11 +1610,14 @@ export function registerBaricSatProtocol(): void {
 }
 
 export function clearBaricSatCache(): void {
+  clearGeneration++;
   styledCache.clear();
   rawTileCache.clear();
   rawTileInflight.clear();
+  failedTileRetryUntil.clear();
   productCatalog.clear();
   catalogFetchedAtMs = 0;
+  catalogFailedUntilMs = 0;
   pendingJobs.clear();
   queuedJobs.length = 0;
   queueGeneration++;
