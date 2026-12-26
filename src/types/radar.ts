@@ -239,6 +239,107 @@ export interface MeasurePoint {
   lon: number;
 }
 
+export interface HourlyForecastPoint {
+  time: string;
+  tempC: number;
+  precipProb: number;
+  precipMm: number;
+  snowfallCm?: number;
+  weatherCode?: number;
+}
+
+export interface DailyForecastPoint {
+  /** Local ISO calendar date YYYY-MM-DD */
+  date: string;
+  weatherCode: number;
+  tempMaxC: number;
+  tempMinC: number;
+  precipSumMm: number;
+  snowfallSumCm: number;
+  precipProbMax: number;
+  windMaxKmh: number;
+}
+
+export interface NwsForecastPeriod {
+  name: string;
+  startTime: string;
+  isDaytime: boolean;
+  temperature: number;
+  temperatureUnit: string;
+  shortForecast: string;
+  detailedForecast: string;
+}
+
+export interface EnsembleQuantiles {
+  p10: number;
+  p50: number;
+  p90: number;
+  mean: number;
+}
+
+export type EnsembleConfidenceTier = 'high' | 'moderate' | 'low';
+
+export type EnsembleScenarioKind =
+  | 'rain-snow-split'
+  | 'track-split'
+  | 'model-divergence'
+  | 'high-confidence';
+
+export interface EnsembleScenarioSignal {
+  kind: EnsembleScenarioKind;
+  badge: string;
+  summary: string;
+  /** Optional probability split for bimodal rain/snow or wet/dry scenarios */
+  snowPct?: number;
+  rainPct?: number;
+  wetPct?: number;
+  dryPct?: number;
+  snowClusterMedianCm?: number;
+  wetClusterMedianMm?: number;
+}
+
+export interface AiEnsembleDay {
+  date: string;
+  memberCount: number;
+  wn2MemberCount: number;
+  aifsMemberCount: number;
+  tempMaxC: EnsembleQuantiles;
+  tempMinC: EnsembleQuantiles;
+  precipMm: EnsembleQuantiles;
+  snowCm: EnsembleQuantiles;
+  windMaxKmh: EnsembleQuantiles;
+  /** Share of all members predicting >= 0.5 mm liquid-equivalent precip (0..100) */
+  wetPct: number;
+  /** Share of all members predicting >= 0.5 cm snowfall (0..100) */
+  snowPct: number;
+  /** Per-model medians for side-by-side WeatherNext 2 vs ECMWF AIFS inspection */
+  wn2: {
+    tempMaxC: number | null;
+    tempMinC: number | null;
+    precipMm: number | null;
+    snowCm: number | null;
+  };
+  aifs: {
+    tempMaxC: number | null;
+    tempMinC: number | null;
+    precipMm: number | null;
+    snowCm: number | null;
+  };
+  confidence: EnsembleConfidenceTier;
+  scenario: EnsembleScenarioSignal | null;
+}
+
+export interface AiEnsembleForecast {
+  lat: number;
+  lon: number;
+  fetchedAtMs: number;
+  totalMembers: number;
+  wn2Members: number;
+  aifsMembers: number;
+  headline: string;
+  days: AiEnsembleDay[];
+}
+
 export interface PointWeather {
   lat: number;
   lon: number;
@@ -260,17 +361,14 @@ export interface PointWeather {
   weatherCode: number;
   isDay: boolean;
   minutely15?: Minutely15Point[];
-  hourly: Array<{
-    time: string;
-    tempC: number;
-    precipProb: number;
-    precipMm: number;
-  }>;
+  hourly: HourlyForecastPoint[];
+  daily?: DailyForecastPoint[];
   nwsSummary?: {
     shortForecast: string;
     detailedForecast: string;
     periodName: string;
   };
+  nwsPeriods?: NwsForecastPeriod[];
   nearestStation?: {
     station: RadarStation;
     distanceKm: number;

@@ -1,6 +1,12 @@
 import { findNearestStation } from '../data/stations';
 import { fetchWithTimeout, safeParseJson } from '../utils/fetchWithTimeout';
-import type { PointWeather, RadarStation, SearchResult } from '../types/radar';
+import type {
+  DailyForecastPoint,
+  NwsForecastPeriod,
+  PointWeather,
+  RadarStation,
+  SearchResult,
+} from '../types/radar';
 
 function finiteOr(val: unknown, fallback: number): number {
   return typeof val === 'number' && Number.isFinite(val) ? val : fallback;
@@ -118,7 +124,8 @@ export async function fetchPointWeather(
     `https://api.open-meteo.com/v1/forecast?latitude=${lat.toFixed(4)}&longitude=${lon.toFixed(4)}` +
     `&current=temperature_2m,relative_humidity_2m,apparent_temperature,is_day,precipitation,pressure_msl,weather_code,wind_speed_10m,wind_direction_10m,wind_gusts_10m` +
     `&minutely_15=precipitation,rain,snowfall,weather_code&forecast_minutely_15=24` +
-    `&hourly=temperature_2m,precipitation_probability,precipitation,pressure_msl,wind_speed_700hPa,wind_direction_700hPa&forecast_hours=18&timezone=auto`;
+    `&hourly=temperature_2m,precipitation_probability,precipitation,snowfall,weather_code,pressure_msl,wind_speed_700hPa,wind_direction_700hPa&forecast_hours=26` +
+    `&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_sum,snowfall_sum,precipitation_probability_max,wind_speed_10m_max&forecast_days=5&timezone=auto`;
 
   const [omRes, nwsPoint] = await Promise.all([
     fetchWithTimeout(omUrl, { signal }, 10_000)
@@ -139,6 +146,10 @@ export async function fetchPointWeather(
     omRes?.hourly && typeof omRes.hourly === 'object'
       ? (omRes.hourly as Record<string, unknown>)
       : {};
+  const rawDaily =
+    omRes?.daily && typeof omRes.daily === 'object'
+      ? (omRes.daily as Record<string, unknown>)
+      : {};
   const rawMinutely =
     omRes?.minutely_15 && typeof omRes.minutely_15 === 'object'
       ? (omRes.minutely_15 as Record<string, unknown>)
@@ -152,6 +163,8 @@ export async function fetchPointWeather(
     ? rawHourly.precipitation_probability
     : [];
   const hourlyPrecip: unknown[] = Array.isArray(rawHourly.precipitation) ? rawHourly.precipitation : [];
+  const hourlySnow: unknown[] = Array.isArray(rawHourly.snowfall) ? rawHourly.snowfall : [];
+  const hourlyCode: unknown[] = Array.isArray(rawHourly.weather_code) ? rawHourly.weather_code : [];
   const hourlyPress: unknown[] = Array.isArray(rawHourly.pressure_msl) ? rawHourly.pressure_msl : [];
   const hourly700Spd: unknown[] = Array.isArray(rawHourly.wind_speed_700hPa)
     ? rawHourly.wind_speed_700hPa
@@ -198,11 +211,36 @@ export async function fetchPointWeather(
     pressureTrend = delta3h <= -0.8 ? 'falling' : delta3h >= 0.8 ? 'rising' : 'steady';
   }
 
-  const hourly = hourlyTimes.slice(0, 12).map((time, idx) => ({
+  const hourly = hourlyTimes.slice(0, 24).map((time, idx) => ({
     time,
     tempC: finiteOr(hourlyTemp[idx], curTempC),
     precipProb: finiteOr(hourlyProb[idx], 0),
     precipMm: finiteOr(hourlyPrecip[idx], 0),
+    snowfallCm: finiteOr(hourlySnow[idx], 0),
+    weatherCode: finiteOr(hourlyCode[idx], 0),
+  }));
+
+  const dailyTimes: string[] = Array.isArray(rawDaily.time)
+    ? rawDaily.time.filter((x): x is string => typeof x === 'string')
+    : [];
+  const dailyCode: unknown[] = Array.isArray(rawDaily.weather_code) ? rawDaily.weather_code : [];
+  const dailyMax: unknown[] = Array.isArray(rawDaily.temperature_2m_max) ? rawDaily.temperature_2m_max : [];
+  const dailyMin: unknown[] = Array.isArray(rawDaily.temperature_2m_min) ? rawDaily.temperature_2m_min : [];
+  const dailyPrecip: unknown[] = Array.isArray(rawDaily.precipitation_sum) ? rawDaily.precipitation_sum : [];
+  const dailySnow: unknown[] = Array.isArray(rawDaily.snowfall_sum) ? rawDaily.snowfall_sum : [];
+  const dailyProb: unknown[] = Array.isArray(rawDaily.precipitation_probability_max)
+    ? rawDaily.precipitation_probability_max
+    : [];
+  const dailyWind: unknown[] = Array.isArray(rawDaily.wind_speed_10m_max) ? rawDaily.wind_speed_10m_max : [];
+  const daily: DailyForecastPoint[] = dailyTimes.slice(0, 5).map((date, idx) => ({
+    date,
+    weatherCode: finiteOr(dailyCode[idx], 0),
+    tempMaxC: finiteOr(dailyMax[idx], curTempC),
+    tempMinC: finiteOr(dailyMin[idx], curTempC),
+    precipSumMm: finiteOr(dailyPrecip[idx], 0),
+    snowfallSumCm: finiteOr(dailySnow[idx], 0),
+    precipProbMax: finiteOr(dailyProb[idx], 0),
+    windMaxKmh: finiteOr(dailyWind[idx], curWindSpd),
   }));
 
   const nearestStation = findNearestStation(lat, lon, stations, false) ?? undefined;
@@ -230,7 +268,9 @@ export async function fetchPointWeather(
     isDay: rawCur.is_day === 1,
     minutely15,
     hourly,
+    daily,
     nwsSummary: nwsPoint?.forecast,
+    nwsPeriods: nwsPoint?.periods,
     nearestStation,
   };
 }
@@ -243,6 +283,7 @@ interface NwsPointSummaryResult {
     detailedForecast: string;
     periodName: string;
   };
+  periods?: NwsForecastPeriod[];
 }
 
 async function fetchNwsPointSummary(
@@ -269,6 +310,7 @@ async function fetchNwsPointSummary(
     const state = json?.properties?.relativeLocation?.properties?.state;
     const placeName = city && state ? `${city}, ${state}` : city;
     let forecast: NwsPointSummaryResult['forecast'];
+    let periods: NwsForecastPeriod[] | undefined;
 
     const forecastUrl = json?.properties?.forecast;
     if (typeof forecastUrl === 'string' && forecastUrl.startsWith('https://api.weather.gov/')) {
@@ -282,20 +324,40 @@ async function fetchNwsPointSummary(
           properties?: {
             periods?: Array<{
               name?: string;
+              startTime?: string;
+              isDaytime?: boolean;
+              temperature?: number;
+              temperatureUnit?: string;
               shortForecast?: string;
               detailedForecast?: string;
             }>;
           };
         }>(fRes);
-        const first = Array.isArray(fJson?.properties?.periods)
-          ? fJson.properties.periods[0]
-          : undefined;
-        if (
-          first &&
-          typeof first.name === 'string' &&
-          typeof first.shortForecast === 'string' &&
-          typeof first.detailedForecast === 'string'
-        ) {
+        const rawPeriods = Array.isArray(fJson?.properties?.periods)
+          ? fJson.properties.periods
+          : [];
+        const parsedPeriods: NwsForecastPeriod[] = [];
+        for (const p of rawPeriods) {
+          if (
+            p &&
+            typeof p.name === 'string' &&
+            typeof p.shortForecast === 'string' &&
+            typeof p.detailedForecast === 'string'
+          ) {
+            parsedPeriods.push({
+              name: p.name,
+              startTime: typeof p.startTime === 'string' ? p.startTime : '',
+              isDaytime: Boolean(p.isDaytime),
+              temperature: finiteOr(p.temperature, 0),
+              temperatureUnit: typeof p.temperatureUnit === 'string' ? p.temperatureUnit : 'F',
+              shortForecast: p.shortForecast,
+              detailedForecast: p.detailedForecast,
+            });
+          }
+        }
+        if (parsedPeriods.length > 0) {
+          periods = parsedPeriods;
+          const first = parsedPeriods[0];
           forecast = {
             periodName: first.name,
             shortForecast: first.shortForecast,
@@ -304,7 +366,7 @@ async function fetchNwsPointSummary(
         }
       }
     }
-    return { placeName, state, forecast };
+    return { placeName, state, forecast, periods };
   } catch {
     return null;
   }
