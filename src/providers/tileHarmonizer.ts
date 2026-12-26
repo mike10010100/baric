@@ -24,6 +24,8 @@ import {
 } from './opticalFlow';
 import { getCachedEchoTopRingForTile } from './echoTops';
 import {
+  fetchRainViewerFrames,
+  needsRainViewerManifest,
   resolveUpstreamTasks,
   tileIntersectsHrrr,
   tileToGeoBounds,
@@ -740,7 +742,22 @@ async function renderOnMainThread(
           const ctx = c.getContext('2d', { willReadFrequently: true });
           if (!ctx) return { buf: null, ok: false };
           ctx.imageSmoothingEnabled = !(task.isPrecipMask || task.isMultiClass);
-          ctx.drawImage(bmp, 0, 0, resPx, resPx);
+          const crop = task.sourceCrop;
+          if (crop) {
+            ctx.drawImage(
+              bmp,
+              crop.sx * bmp.width,
+              crop.sy * bmp.height,
+              crop.sw * bmp.width,
+              crop.sh * bmp.height,
+              0,
+              0,
+              resPx,
+              resPx,
+            );
+          } else {
+            ctx.drawImage(bmp, 0, 0, resPx, resPx);
+          }
           return { buf: ctx.getImageData(0, 0, resPx, resPx).data, ok: true };
         } finally {
           bmp.close();
@@ -755,12 +772,14 @@ async function renderOnMainThread(
     throw new DOMException('Aborted', 'AbortError');
   }
 
-  for (const fallbackPass of [false, true]) {
+  for (const activeTier of [0, 1, 2] as const) {
+    const isFillTier = activeTier > 0;
     for (let tIdx = 0; tIdx < tasks.length; tIdx++) {
       const task = tasks[tIdx];
-      if (Boolean(task.isFallback) !== fallbackPass) continue;
+      const taskTier = task.fillTier ?? (task.isFallback ? 2 : 0);
+      if (taskTier !== activeTier) continue;
       const entry = taskResults[tIdx];
-      if (!task.isPrecipMask && !task.isFallback) {
+      if (!task.isPrecipMask && taskTier === 0) {
         if (entry.ok) anyPrimaryOk = true;
         else anyPrimaryFailed = true;
       }
@@ -796,6 +815,7 @@ async function renderOnMainThread(
       if (task.isMultiClass) {
         const packedLut = getPackedDecoderLut(task.decoder as PackedDecoderKind);
         for (let p = 0; p < pixelCount; p++) {
+          if (isFillTier && intensityField[p] > 0) continue;
           const o = p * 4;
           const a = buf[o + 3];
           if (a < 18) continue;
@@ -819,7 +839,7 @@ async function renderOnMainThread(
       const lut = getAgencyDecoderLut(task.decoder);
       const taskClass = task.isSnow ? PRECIP_SNOW : PRECIP_RAIN;
       for (let p = 0; p < pixelCount; p++) {
-        if (fallbackPass && intensityField[p] > 0) continue;
+        if (isFillTier && intensityField[p] > 0) continue;
         const o = p * 4;
         const a = buf[o + 3];
         if (a < 18) continue;
@@ -1337,6 +1357,12 @@ async function ensureFieldCached(
 
   const promise = (async (): Promise<EnsuredFieldResult | null> => {
     try {
+      if (needsRainViewerManifest(mode, z, x, y, timeIso)) {
+        await fetchRainViewerFrames();
+        if (sharedSignal.aborted) {
+          throw new DOMException('Aborted', 'AbortError');
+        }
+      }
       const tasks = resolveUpstreamTasks(
         mode,
         z,

@@ -604,6 +604,7 @@ export type AgencyDecoderKind =
   | 'europe'
   | 'jma-hrpns'
   | 'cmorph2-global'
+  | 'rainviewer'
   | 'hrrr-refp'
   | 'noaa-ptype-mask'
   | 'eccc-sfcptype-mask';
@@ -618,6 +619,7 @@ export type ScalarDecoderKind =
   | 'cmorph2-global';
 
 export type PackedDecoderKind =
+  | 'rainviewer'
   | 'hrrr-refp'
   | 'noaa-ptype-mask'
   | 'eccc-sfcptype-mask';
@@ -679,6 +681,120 @@ function buildHrrrRefpStops(): PackedRgbStop[] {
       const intensity63 = Math.max(2, Math.min(63, Math.round((dbz / 75) * 63)));
       out.push({ r, g, b, packed: (cls << PRECIP_CLASS_SHIFT) | intensity63 });
     }
+  }
+  return out;
+}
+
+// Official RainViewer Universal Blue (color=2, smooth=0, snow=1) exact RGB -> dBZ + Rain/Snow stops
+// Verified directly from RainViewer's official rainviewer_api_colors_table.csv.
+// Suppresses clear-air noise floor (< 8 dBZ) while preserving calibrated Rain (cyan->blue->yellow->red->magenta)
+// AND disjoint Snow (B=255 ice-blue ramp) into Baric's palette-independent packed field!
+const RAINVIEWER_RAIN_DBZ: Array<[string, number]> = [
+  ['#636159', 0],
+  ['#6f6b5f', 0],
+  ['#7c7565', 0],
+  ['#88806c', 0],
+  ['#9e9375', 0],
+  ['#b6a97e', 8],
+  ['#cec087', 10],
+  ['#d6c88f', 12],
+  ['#ded097', 14],
+  ['#6cd1eb', 16],
+  ['#36bae5', 18],
+  ['#00a3e0', 20],
+  ['#0091ca', 22],
+  ['#007fb4', 24],
+  ['#0070a3', 26],
+  ['#006295', 28],
+  ['#005588', 30],
+  ['#004e78', 32],
+  ['#004768', 34],
+  ['#ffe000', 36],
+  ['#ffc500', 38],
+  ['#ffaa00', 40],
+  ['#ff9500', 42],
+  ['#ff8100', 44],
+  ['#f23600', 46],
+  ['#d91b00', 48],
+  ['#c10000', 50],
+  ['#8f0000', 52],
+  ['#5d0000', 54],
+  ['#ff9fff', 56],
+  ['#ff8bff', 58],
+  ['#ff77ff', 60],
+  ['#ff62ff', 62],
+  ['#ff4eff', 64],
+  ['#ffffff', 68],
+  ['#00ff00', 75],
+];
+
+const RAINVIEWER_SNOW_DBZ: Array<[string, number]> = [
+  ['#c7ffff', 0],
+  ['#c2ffff', 0],
+  ['#c0ffff', 8],
+  ['#bfffff', 10],
+  ['#b2f2ff', 12],
+  ['#a5e5ff', 14],
+  ['#98d8ff', 16],
+  ['#8bcbff', 18],
+  ['#7fbfff', 20],
+  ['#72b2ff', 22],
+  ['#65a5ff', 24],
+  ['#5b9bff', 26],
+  ['#5595ff', 28],
+  ['#4f8fff', 30],
+  ['#4888ff', 32],
+  ['#4282ff', 34],
+  ['#3b7bff', 36],
+  ['#3575ff', 38],
+  ['#2f6fff', 40],
+  ['#2868ff', 42],
+  ['#2262ff', 44],
+  ['#1b5bff', 46],
+  ['#1555ff', 48],
+  ['#0f4fff', 50],
+  ['#0645ff', 53],
+  ['#003bff', 56],
+  ['#002fff', 60],
+  ['#001fff', 65],
+  ['#0000ff', 75],
+];
+
+// RainViewer v2 Wintry Mix / Freezing Rain / Sleet rose-pink ramp (verified from live Nordic winter tiles)
+// Keeps freezing rain/sleet cleanly classified as PRECIP_MIX instead of mis-matching high-dBZ rain magenta/white.
+const RAINVIEWER_MIX_DBZ: Array<[string, number]> = [
+  ['#ffecf2', 0],
+  ['#ffe5ed', 0],
+  ['#ffe1ea', 8],
+  ['#ffdae5', 10],
+  ['#ffd3e0', 12],
+  ['#ffcbdb', 14],
+  ['#ffc4d6', 16],
+  ['#ffbdd1', 18],
+  ['#ffb6cc', 20],
+  ['#ffaec6', 24],
+  ['#ffa7c1', 28],
+  ['#ff91b0', 34],
+  ['#ff739c', 40],
+  ['#ff5082', 48],
+];
+
+function buildRainViewerStops(): PackedRgbStop[] {
+  const out: PackedRgbStop[] = [];
+  for (const [hex, dbz] of RAINVIEWER_RAIN_DBZ) {
+    const [r, g, b] = hexToRgb(hex);
+    const intensity63 = dbz <= 0 ? 0 : Math.max(2, Math.min(63, Math.round((dbz / 75) * 63)));
+    out.push({ r, g, b, packed: intensity63 === 0 ? 0 : (PRECIP_RAIN << PRECIP_CLASS_SHIFT) | intensity63 });
+  }
+  for (const [hex, dbz] of RAINVIEWER_SNOW_DBZ) {
+    const [r, g, b] = hexToRgb(hex);
+    const intensity63 = dbz <= 0 ? 0 : Math.max(2, Math.min(63, Math.round((dbz / 75) * 63)));
+    out.push({ r, g, b, packed: intensity63 === 0 ? 0 : (PRECIP_SNOW << PRECIP_CLASS_SHIFT) | intensity63 });
+  }
+  for (const [hex, dbz] of RAINVIEWER_MIX_DBZ) {
+    const [r, g, b] = hexToRgb(hex);
+    const intensity63 = dbz <= 0 ? 0 : Math.max(2, Math.min(63, Math.round((dbz / 75) * 63)));
+    out.push({ r, g, b, packed: intensity63 === 0 ? 0 : (PRECIP_MIX << PRECIP_CLASS_SHIFT) | intensity63 });
   }
   return out;
 }
@@ -763,7 +879,10 @@ const decoderLutCache = new Map<ScalarDecoderKind, Uint8Array>();
 
 export function getAgencyDecoderLut(kind: AgencyDecoderKind): Uint8Array {
   const scalarKind: ScalarDecoderKind =
-    kind === 'hrrr-refp' || kind === 'noaa-ptype-mask' || kind === 'eccc-sfcptype-mask'
+    kind === 'rainviewer' ||
+    kind === 'hrrr-refp' ||
+    kind === 'noaa-ptype-mask' ||
+    kind === 'eccc-sfcptype-mask'
       ? 'opengeo-bref'
       : kind;
   let lut = decoderLutCache.get(scalarKind);
@@ -798,12 +917,14 @@ export function getPackedDecoderLut(kind: PackedDecoderKind): Uint8Array {
   if (lut) return lut;
   lut = new Uint8Array(32 * 32 * 32);
   const stops =
-    kind === 'hrrr-refp'
-      ? buildHrrrRefpStops()
-      : kind === 'noaa-ptype-mask'
-        ? NOAA_PTYPE_MASK_STOPS
-        : ECCC_SFCPTYPE_MASK_STOPS;
-  const maxDistSq = kind === 'hrrr-refp' ? 3200 : 4800;
+    kind === 'rainviewer'
+      ? buildRainViewerStops()
+      : kind === 'hrrr-refp'
+        ? buildHrrrRefpStops()
+        : kind === 'noaa-ptype-mask'
+          ? NOAA_PTYPE_MASK_STOPS
+          : ECCC_SFCPTYPE_MASK_STOPS;
+  const maxDistSq = kind === 'rainviewer' ? 2800 : kind === 'hrrr-refp' ? 3200 : 4800;
 
   let idx = 0;
   for (let ri = 0; ri < 32; ri++) {

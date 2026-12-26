@@ -1371,6 +1371,13 @@ select:focus-visible {
   padding: 6px 10px 4px;
 }
 
+.menu-sub-hint {
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--text-muted);
+  padding: 0 10px 6px;
+}
+
 .menu-row {
   width: 100%;
   display: flex;

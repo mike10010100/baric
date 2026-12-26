@@ -606,7 +606,7 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
       new maplibregl.AttributionControl({
         compact: true,
         customAttribution:
-          'NOAA NEXRAD · GOES GLM · CMORPH2 (UW SSEC) · ECCC · DWD · KNMI · FMI · JMA · MET Norway · IEM · NWS · Open-Meteo (CC BY 4.0) · OpenFreeMap · Mapterhorn (3D Terrain) · EOX Sentinel-2 · USGS National Map · NASA GIBS VIIRS',
+          'NOAA NEXRAD · GOES GLM · CMORPH2 (UW SSEC) · ECCC · DWD · KNMI · FMI · RainViewer · JMA · MET Norway · SMHI · IEM · NWS · Open-Meteo (CC BY 4.0) · OpenFreeMap · Mapterhorn (3D Terrain) · EOX Sentinel-2 · USGS National Map · NASA GIBS VIIRS',
       }),
       'bottom-right',
     );

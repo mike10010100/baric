@@ -329,21 +329,144 @@ export async function fetchActiveMetNorwayAlerts(
   return alerts;
 }
 
+interface RawSmhiLocalizedText {
+  en?: string;
+  sv?: string;
+}
+
+interface RawSmhiWarningArea {
+  id?: number;
+  approximateStart?: string | null;
+  approximateEnd?: string | null;
+  areaName?: RawSmhiLocalizedText;
+  warningLevel?: { code?: string; en?: string; sv?: string };
+  eventDescription?: RawSmhiLocalizedText;
+  descriptions?: Array<{
+    title?: RawSmhiLocalizedText;
+    text?: RawSmhiLocalizedText;
+  }>;
+  area?: {
+    geometry?: GeoJSON.Geometry | null;
+  };
+}
+
+interface RawSmhiWarning {
+  id?: number;
+  event?: {
+    en?: string;
+    sv?: string;
+    code?: string;
+  };
+  warningAreas?: RawSmhiWarningArea[];
+}
+
+function pickLocalized(t?: RawSmhiLocalizedText | null): string {
+  if (!t || typeof t !== 'object') return '';
+  return (t.en || t.sv || '').trim();
+}
+
+/**
+ * Fetches live official Swedish meteorological & marine warning polygons from SMHI
+ * (`opendata-download-warnings.smhi.se`, `Access-Control-Allow-Origin: *`).
+ * Skips open-ended hydrological `MESSAGE` drought notices so the map reflects active weather hazards.
+ */
+export async function fetchActiveSmhiAlerts(
+  signal?: AbortSignal,
+): Promise<WeatherAlertFeature[]> {
+  const res = await fetchWithTimeout(
+    'https://opendata-download-warnings.smhi.se/ibww/api/version/1/warning.json',
+    { headers: { Accept: 'application/json' }, signal },
+    9_000,
+  );
+  if (!res.ok) return [];
+  const data = await safeParseJson<RawSmhiWarning[]>(res);
+  if (!Array.isArray(data)) return [];
+
+  const alerts: WeatherAlertFeature[] = [];
+  const nowMs = Date.now();
+
+  for (const w of data) {
+    if (!w || typeof w !== 'object' || !Array.isArray(w.warningAreas)) continue;
+    const baseEvent = pickLocalized(w.event) || 'Weather Warning';
+    for (const area of w.warningAreas) {
+      if (!area || typeof area !== 'object') continue;
+      const geom = area.area?.geometry;
+      if (!isValidGeoJsonGeometry(geom)) continue;
+
+      const levelCode = String(area.warningLevel?.code ?? '').toUpperCase();
+      if (levelCode !== 'RED' && levelCode !== 'ORANGE' && levelCode !== 'YELLOW') {
+        continue;
+      }
+      if (area.approximateEnd) {
+        const endMs = Date.parse(area.approximateEnd);
+        if (Number.isFinite(endMs) && endMs < nowMs) continue;
+      }
+
+      const severity: WeatherAlertFeature['severity'] =
+        levelCode === 'RED' ? 'Extreme' : levelCode === 'ORANGE' ? 'Severe' : 'Moderate';
+      const event = titleCase(baseEvent);
+      const areaName = pickLocalized(area.areaName) || 'Sweden';
+      const eventDesc = pickLocalized(area.eventDescription);
+      const headline = eventDesc
+        ? `${eventDesc} — ${areaName}`
+        : `${event} — ${areaName}`;
+
+      const descParts: string[] = [];
+      let instruction: string | null = null;
+      if (Array.isArray(area.descriptions)) {
+        for (const d of area.descriptions) {
+          const title = pickLocalized(d?.title);
+          const text = pickLocalized(d?.text);
+          if (!text) continue;
+          if (/what should i think about|att tänka på/i.test(title)) {
+            instruction = instruction ? `${instruction}\n\n${text}` : text;
+          } else {
+            descParts.push(title ? `${title}: ${text}` : text);
+          }
+        }
+      }
+
+      alerts.push({
+        id:
+          w.id != null && area.id != null
+            ? `smhi-${w.id}-${area.id}`
+            : safeRandomId('smhi'),
+        event,
+        severity,
+        urgency: severity === 'Extreme' || severity === 'Severe' ? 'Immediate' : 'Expected',
+        certainty: 'Likely',
+        headline,
+        description: descParts.join('\n\n') || eventDesc || event,
+        instruction,
+        areaDesc: areaName,
+        senderName: 'SMHI (Sweden)',
+        onset: area.approximateStart ?? null,
+        expires: area.approximateEnd ?? null,
+        categoryColor: classifyAlertColor(event),
+        geometry: geom,
+      });
+    }
+  }
+  return alerts;
+}
+
 /**
  * Fetches live severe-weather warning polygons in parallel across US NWS, Canada ECCC,
- * and MET Norway MetAlerts. Every agency degrades gracefully on timeout without blocking others.
+ * MET Norway MetAlerts, and SMHI Sweden. Every agency degrades gracefully on timeout.
  */
 export async function fetchAllActiveAlerts(signal?: AbortSignal): Promise<AlertsBundle> {
-  const [nwsRes, ecccRes, metNoRes] = await Promise.allSettled([
+  const [nwsRes, ecccRes, metNoRes, smhiRes] = await Promise.allSettled([
     fetchActiveNwsAlerts(signal),
     fetchActiveEcccAlerts(signal),
     fetchActiveMetNorwayAlerts(signal),
+    fetchActiveSmhiAlerts(signal),
   ]);
 
   const alerts: WeatherAlertFeature[] = [];
   if (nwsRes.status === 'fulfilled') alerts.push(...nwsRes.value.alerts);
   if (ecccRes.status === 'fulfilled') alerts.push(...ecccRes.value);
   if (metNoRes.status === 'fulfilled') alerts.push(...metNoRes.value);
+  if (smhiRes.status === 'fulfilled') alerts.push(...smhiRes.value);
 
   const geoFeatures: GeoJSON.Feature[] = alerts.map((alert) => ({
     type: 'Feature',

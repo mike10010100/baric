@@ -827,8 +827,8 @@ export function TopBar(props: TopBarProps) {
               aria-expanded={regionOpen}
               aria-haspopup="menu"
               aria-controls={regionOpen ? 'baric-region-menu' : undefined}
-              aria-label={`Region: ${activeRegion.shortLabel} — ${activeRegion.label}`}
-              title={`Region: ${activeRegion.label}`}
+              aria-label={`Jump to region (currently ${activeRegion.shortLabel})`}
+              title={`Viewport: ${activeRegion.label} — radar sources auto-interleave as you pan`}
             >
               <Globe2 size={15} aria-hidden="true" />
               <span className="region-label">{activeRegion.shortLabel}</span>
@@ -848,6 +848,7 @@ export function TopBar(props: TopBarProps) {
                 }
               >
                 <div className="menu-heading">Jump to Region</div>
+                <div className="menu-sub-hint">Radar sources auto-interleave as you pan</div>
                 {REGION_PRESETS.map((r) => (
                   <button
                     key={r.id}

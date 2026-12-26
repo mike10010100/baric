@@ -1,6 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Minus, Plus, Route, Ruler, ShieldCheck, Video, X } from 'lucide-react';
-import { resolveUpstreamTasks } from '../providers/registry';
+import {
+  fetchRainViewerFrames,
+  needsRainViewerManifest,
+  onRainViewerManifestReady,
+  resolveUpstreamTasks,
+} from '../providers/registry';
 import { buildGeodesicLine } from '../utils/geoMeasure';
 import type {
   BasemapStyle,
@@ -309,6 +314,7 @@ export default function FallbackRadarMap(props: FallbackRadarMapProps) {
   const [center, setCenter] = useState<[number, number]>(initialCenter);
   const [zoom, setZoom] = useState<number>(Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, initialZoom)));
   const [bannerDismissed, setBannerDismissed] = useState(false);
+  const [rvManifestTick, setRvManifestTick] = useState(0);
   const [alertHoverTip, setAlertHoverTip] = useState<{
     x: number;
     y: number;
@@ -352,6 +358,9 @@ export default function FallbackRadarMap(props: FallbackRadarMapProps) {
     window.addEventListener('resize', update);
     return () => window.removeEventListener('resize', update);
   }, []);
+
+  // Subscribe to RainViewer manifest updates so 2D Safe Mode immediately paints European/global tiles
+  useEffect(() => onRainViewerManifestReady(() => setRvManifestTick((n) => n + 1)), []);
 
   // Report all frames ready & HD quality immediately so TimelineDock Play/Scrubber works smoothly
   useEffect(() => {
@@ -407,7 +416,19 @@ export default function FallbackRadarMap(props: FallbackRadarMapProps) {
     return computeVisibleTiles(center[0], center[1], slippyZ, satTileZ, size.width, size.height);
   }, [overlays.satellite, center, slippyZ, satTileZ, size.width, size.height]);
 
+  // Lazily fetch RainViewer manifest in 2D Safe Mode only when visible tiles are outside US/CA/JP
+  useEffect(() => {
+    if (!activeFrame) return;
+    for (const t of radarTiles) {
+      if (needsRainViewerManifest(compositeMode, radarTileZ, t.wx, t.ty, activeFrame.isoTime)) {
+        void fetchRainViewerFrames();
+        break;
+      }
+    }
+  }, [radarTiles, compositeMode, radarTileZ, activeFrame]);
+
   const radarImgEntries = useMemo(() => {
+    void rvManifestTick;
     if (!activeFrame) return [];
     const entries: Array<{ key: string; url: string; left: number; top: number; size: number }> = [];
     for (const t of radarTiles) {
@@ -455,7 +476,7 @@ export default function FallbackRadarMap(props: FallbackRadarMapProps) {
       }
     }
     return entries;
-  }, [radarTiles, compositeMode, radarTileZ, activeFrame]);
+  }, [radarTiles, compositeMode, radarTileZ, activeFrame, rvManifestTick]);
 
   const centerWx = lonToWorldX(center[0], slippyZ);
   const centerWy = latToWorldY(center[1], slippyZ);
@@ -1047,7 +1068,7 @@ export default function FallbackRadarMap(props: FallbackRadarMapProps) {
       </div>
 
       <div className="fallback-attribution" aria-label="Map attribution">
-        NOAA · ECCC · DWD · JMA · Esri
+        NOAA · ECCC · DWD · KNMI · FMI · RainViewer · JMA · SMHI · Esri
       </div>
     </div>
   );
