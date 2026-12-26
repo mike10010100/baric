@@ -40,6 +40,11 @@ import {
   uploadProjectionUniforms,
   type ProjectionUniformLocations,
 } from './projectionUniforms';
+import {
+  computeWorldSmoothMerc,
+  selectStableLodTiles,
+  type LodTileCoord,
+} from './stormReliefLod';
 
 const GPU_PAD_PX = 16;
 const HEIGHT_PAD_PX = 8;
@@ -94,6 +99,7 @@ const STORM_RELIEF_VERTEX_BODY = `
 in vec2 a_uv;
 
 uniform vec4 u_tileRect;      // (mx0, my0, spanX, spanY) in Mercator [0..1]
+uniform vec4 u_fieldSubRect;  // (sx, sy, sw, sh) mapping tile uv into source radar tile uv
 uniform vec4 u_heightSubRect; // (sx, sy, sw, sh) mapping tile uv into Echo Top tile uv
 uniform sampler2D u_texA;
 uniform sampler2D u_texB;
@@ -104,9 +110,11 @@ uniform sampler2D u_heightTexB;
 uniform float u_blendT;
 uniform float u_hasFlow;
 uniform float u_maxFlowUv;
+uniform float u_texelSize;
 uniform float u_padFrac;
 uniform float u_hPadFrac;
 uniform float u_hTexelSize;
+uniform float u_smoothMerc;   // camera-zoom-locked smoothing radius in Mercator [0..1]
 uniform float u_heightMode;   // 1.0 = measured NOAA neet_v18 + sub-18 dBZ stratiform deck, 2.0 = estimated
 uniform float u_heightScaleM; // vertical exaggeration * 70 kft in meters
 uniform float u_pitchBlend;   // 0..1 smooth lift as camera tilts into 3D
@@ -114,11 +122,13 @@ uniform float u_minDbzNorm;
 
 out vec2 v_uv;
 out vec2 v_merc;
+out float v_tileSpan;
 out float v_heightNorm;
 out float v_horizonVis;
 
 vec2 tileUvToPadded(vec2 uv) {
-  return u_padFrac + uv * (1.0 - 2.0 * u_padFrac);
+  vec2 sub = u_fieldSubRect.xy + uv * u_fieldSubRect.zw;
+  return u_padFrac + sub * (1.0 - 2.0 * u_padFrac);
 }
 
 vec2 heightUvToPadded(vec2 uv) {
@@ -133,7 +143,7 @@ float boxFeather(float x, float lo, float hi, float f) {
 float noaaDomainCoverage(vec2 merc) {
   float lon = merc.x * 360.0 - 180.0;
   float lat = degrees(atan(sinh(3.14159265359 * (1.0 - 2.0 * merc.y))));
-  float conus = boxFeather(lon, -129.0, -64.5, 2.2) * boxFeather(lat, 21.5, 51.0, 2.2);
+  float conus = boxFeather(lon, -129.5, -60.0, 2.2) * boxFeather(lat, 20.5, 54.5, 2.2);
   float ak    = boxFeather(lon, -177.0, -128.5, 2.0) * boxFeather(lat, 51.5, 71.5, 1.8);
   float hi    = boxFeather(lon, -162.0, -154.0, 1.0) * boxFeather(lat, 18.0, 23.5, 0.8);
   float pr    = boxFeather(lon, -70.2,  -62.8, 1.0) * boxFeather(lat, 15.2, 21.2, 0.8);
@@ -166,26 +176,32 @@ vec2 sampleFlowVec(vec2 uv) {
   if (u_hasFlow <= 0.5 || u_blendT <= 0.001 || u_blendT >= 0.999) {
     return vec2(0.0);
   }
-  vec2 flowUv = (uv * 8.0 + 0.5) / 9.0;
-  return (texture(u_flowTex, flowUv).rg - 0.50196) * 2.0 * u_maxFlowUv;
+  vec2 sub = u_fieldSubRect.xy + uv * u_fieldSubRect.zw;
+  vec2 flowUv = (sub * 8.0 + 0.5) / 9.0;
+  vec2 srcFlow = (texture(u_flowTex, flowUv).rg - 0.50196) * 2.0 * u_maxFlowUv;
+  return srcFlow / max(u_fieldSubRect.zw, vec2(1e-4));
 }
 
 float sampleAdvectedIntensity(vec2 uv, vec2 flow) {
   if (u_blendT <= 0.001) {
-    return texture(u_texA, tileUvToPadded(uv)).r;
+    return texture(u_texA, clamp(tileUvToPadded(uv), 0.0, 1.0)).r;
   }
   if (u_blendT >= 0.999) {
-    return texture(u_texB, tileUvToPadded(uv)).r;
+    return texture(u_texB, clamp(tileUvToPadded(uv), 0.0, 1.0)).r;
   }
   vec2 uvA = clamp(tileUvToPadded(uv - flow * u_blendT), 0.0, 1.0);
   vec2 uvB = clamp(tileUvToPadded(uv + flow * (1.0 - u_blendT)), 0.0, 1.0);
   return mix(texture(u_texA, uvA).r, texture(u_texB, uvB).r, u_blendT);
 }
 
-// 9-tap wide circular filter on radar reflectivity so isolated 1-pixel snow flecks never
-// extrude into vertical needles and cloud boundaries rise as soft rolling billows
+// 9-tap wide circular filter with world-scale zoom-invariant radius so isolated 1-pixel snow
+// flecks never extrude into needles AND adjacent multi-zoom LOD tiles share identical shapes
 float sampleAdvectedIntensitySmooth(vec2 uv, vec2 flow) {
-  float s = max(u_hTexelSize * 2.1, 0.018);
+  float invSub = 1.0 / max(u_fieldSubRect.z, 1e-4);
+  float tileSmooth = u_smoothMerc / max(u_tileRect.z, 1e-5);
+  float minS = u_texelSize * 1.4 * invSub;
+  float maxS = u_padFrac * 0.82 * invSub;
+  float s = clamp(tileSmooth, minS, max(minS, maxS));
   float c  = sampleAdvectedIntensity(uv, flow);
   float n1 = sampleAdvectedIntensity(uv + vec2(s, 0.0), flow);
   float n2 = sampleAdvectedIntensity(uv - vec2(s, 0.0), flow);
@@ -201,7 +217,10 @@ float sampleAdvectedIntensitySmooth(vec2 uv, vec2 flow) {
 float sampleSingleHeightSmooth(sampler2D hTex, vec2 uv) {
   vec2 p = clamp(heightUvToPadded(uv), 0.0, 1.0);
   float c = texture(hTex, p).r;
-  float s = u_hTexelSize * 2.1;
+  float hScale = (u_smoothMerc / max(u_tileRect.z, 1e-5)) * u_heightSubRect.z * (1.0 - 2.0 * u_hPadFrac);
+  float minS = u_hTexelSize * 0.9;
+  float maxS = u_hPadFrac * 0.85;
+  float s = clamp(hScale, minS, max(minS, maxS));
   float n1 = texture(hTex, clamp(p + vec2(s, 0.0), 0.0, 1.0)).r;
   float n2 = texture(hTex, clamp(p - vec2(s, 0.0), 0.0, 1.0)).r;
   float n3 = texture(hTex, clamp(p + vec2(0.0, s), 0.0, 1.0)).r;
@@ -253,6 +272,7 @@ void main() {
   v_uv = a_uv;
   vec2 merc = u_tileRect.xy + a_uv * u_tileRect.zw;
   v_merc = merc;
+  v_tileSpan = u_tileRect.z;
 
   vec2 flow = sampleFlowVec(a_uv);
   float smoothI = sampleAdvectedIntensitySmooth(a_uv, flow);
@@ -294,6 +314,7 @@ precision highp float;
 
 in vec2 v_uv;
 in vec2 v_merc;
+in float v_tileSpan;
 in float v_heightNorm;
 in float v_horizonVis;
 out vec4 fragColor;
@@ -305,6 +326,7 @@ uniform sampler2D u_precipLut;
 uniform sampler2D u_heightTexA;
 uniform sampler2D u_heightTexB;
 
+uniform vec4 u_fieldSubRect;
 uniform vec4 u_heightSubRect;
 uniform float u_blendT;
 uniform float u_hasFlow;
@@ -316,6 +338,7 @@ uniform float u_texelSize;
 uniform float u_padFrac;
 uniform float u_hPadFrac;
 uniform float u_hTexelSize;
+uniform float u_smoothMerc;
 uniform float u_heightMode;
 uniform float u_pitchBlend;
 uniform float u_isDark;
@@ -323,7 +346,8 @@ uniform float u_depthOnly;
 uniform float u_slopeGain;
 
 vec2 tileUvToPadded(vec2 uv) {
-  return u_padFrac + uv * (1.0 - 2.0 * u_padFrac);
+  vec2 sub = u_fieldSubRect.xy + uv * u_fieldSubRect.zw;
+  return u_padFrac + sub * (1.0 - 2.0 * u_padFrac);
 }
 
 vec2 heightUvToPadded(vec2 uv) {
@@ -338,7 +362,7 @@ float boxFeather(float x, float lo, float hi, float f) {
 float noaaDomainCoverage(vec2 merc) {
   float lon = merc.x * 360.0 - 180.0;
   float lat = degrees(atan(sinh(3.14159265359 * (1.0 - 2.0 * merc.y))));
-  float conus = boxFeather(lon, -129.0, -64.5, 2.2) * boxFeather(lat, 21.5, 51.0, 2.2);
+  float conus = boxFeather(lon, -129.5, -60.0, 2.2) * boxFeather(lat, 20.5, 54.5, 2.2);
   float ak    = boxFeather(lon, -177.0, -128.5, 2.0) * boxFeather(lat, 51.5, 71.5, 1.8);
   float hi    = boxFeather(lon, -162.0, -154.0, 1.0) * boxFeather(lat, 18.0, 23.5, 0.8);
   float pr    = boxFeather(lon, -70.2,  -62.8, 1.0) * boxFeather(lat, 15.2, 21.2, 0.8);
@@ -366,16 +390,18 @@ vec2 sampleFlowVec(vec2 uv) {
   if (u_hasFlow <= 0.5 || u_blendT <= 0.001 || u_blendT >= 0.999) {
     return vec2(0.0);
   }
-  vec2 flowUv = (uv * 8.0 + 0.5) / 9.0;
-  return (texture(u_flowTex, flowUv).rg - 0.50196) * 2.0 * u_maxFlowUv;
+  vec2 sub = u_fieldSubRect.xy + uv * u_fieldSubRect.zw;
+  vec2 flowUv = (sub * 8.0 + 0.5) / 9.0;
+  vec2 srcFlow = (texture(u_flowTex, flowUv).rg - 0.50196) * 2.0 * u_maxFlowUv;
+  return srcFlow / max(u_fieldSubRect.zw, vec2(1e-4));
 }
 
 vec4 sampleAdvected(vec2 uv) {
   if (u_blendT <= 0.001) {
-    return texture(u_texA, tileUvToPadded(uv));
+    return texture(u_texA, clamp(tileUvToPadded(uv), 0.0, 1.0));
   }
   if (u_blendT >= 0.999) {
-    return texture(u_texB, tileUvToPadded(uv));
+    return texture(u_texB, clamp(tileUvToPadded(uv), 0.0, 1.0));
   }
   vec2 flow = sampleFlowVec(uv);
   vec2 uvA = clamp(tileUvToPadded(uv - flow * u_blendT), 0.0, 1.0);
@@ -383,9 +409,17 @@ vec4 sampleAdvected(vec2 uv) {
   return mix(texture(u_texA, uvA), texture(u_texB, uvB), u_blendT);
 }
 
-float sampleHeightScalar(vec2 uv, float noaaMask) {
-  // Smooth 5-tap intensity average for silky rolling cloud normals (no pixelated speck noise!)
-  float s = max(u_hTexelSize * 1.4, u_texelSize * 3.0);
+float worldSmoothTileUv() {
+  float invSub = 1.0 / max(u_fieldSubRect.z, 1e-4);
+  float tileSmooth = u_smoothMerc / max(v_tileSpan, 1e-5);
+  float minS = u_texelSize * 1.4 * invSub;
+  float maxS = u_padFrac * 0.78 * invSub;
+  return clamp(tileSmooth, minS, max(minS, maxS));
+}
+
+float sampleHeightScalar(vec2 uv, float noaaMask, float smoothStep) {
+  // Smooth 5-tap world-scale intensity average for silky rolling cloud normals across LOD seams
+  float s = smoothStep * 0.85;
   float inten =
     sampleAdvected(uv).r * 0.40 +
     (sampleAdvected(uv + vec2(s, 0.0)).r +
@@ -438,13 +472,13 @@ void main() {
     color.a *= keep;
   }
 
-  // Analytical 3D storm-canopy normal from heightfield central differences
+  // Analytical 3D storm-canopy normal from world-scale central differences (LOD-invariant!)
   float noaaMask = u_heightMode < 1.5 ? noaaDomainCoverage(v_merc) : 0.0;
-  float du = max(u_hTexelSize * 1.65, u_texelSize * 2.4);
-  float hL = sampleHeightScalar(v_uv - vec2(du, 0.0), noaaMask);
-  float hR = sampleHeightScalar(v_uv + vec2(du, 0.0), noaaMask);
-  float hU = sampleHeightScalar(v_uv - vec2(0.0, du), noaaMask);
-  float hD = sampleHeightScalar(v_uv + vec2(0.0, du), noaaMask);
+  float du = worldSmoothTileUv();
+  float hL = sampleHeightScalar(v_uv - vec2(du, 0.0), noaaMask, du);
+  float hR = sampleHeightScalar(v_uv + vec2(du, 0.0), noaaMask, du);
+  float hU = sampleHeightScalar(v_uv - vec2(0.0, du), noaaMask, du);
+  float hD = sampleHeightScalar(v_uv + vec2(0.0, du), noaaMask, du);
 
   vec3 N = normalize(vec3((hL - hR) * u_slopeGain, (hU - hD) * u_slopeGain, 1.0));
   vec3 sunDir = normalize(vec3(-0.56, -0.44, 0.70));
@@ -504,6 +538,7 @@ interface ReliefProgramBundle {
   aUv: number;
   projLocs: ProjectionUniformLocations;
   uTileRect: WebGLUniformLocation | null;
+  uFieldSubRect: WebGLUniformLocation | null;
   uHeightSubRect: WebGLUniformLocation | null;
   uTexA: WebGLUniformLocation | null;
   uTexB: WebGLUniformLocation | null;
@@ -521,6 +556,7 @@ interface ReliefProgramBundle {
   uPadFrac: WebGLUniformLocation | null;
   uHPadFrac: WebGLUniformLocation | null;
   uHTexelSize: WebGLUniformLocation | null;
+  uSmoothMerc: WebGLUniformLocation | null;
   uHeightMode: WebGLUniformLocation | null;
   uHeightScaleM: WebGLUniformLocation | null;
   uPitchBlend: WebGLUniformLocation | null;
@@ -540,6 +576,7 @@ function buildReliefProgramBundle(
     aUv: gl.getAttribLocation(program, 'a_uv'),
     projLocs: getProjectionUniformLocations(gl, program),
     uTileRect: gl.getUniformLocation(program, 'u_tileRect'),
+    uFieldSubRect: gl.getUniformLocation(program, 'u_fieldSubRect'),
     uHeightSubRect: gl.getUniformLocation(program, 'u_heightSubRect'),
     uTexA: gl.getUniformLocation(program, 'u_texA'),
     uTexB: gl.getUniformLocation(program, 'u_texB'),
@@ -557,6 +594,7 @@ function buildReliefProgramBundle(
     uPadFrac: gl.getUniformLocation(program, 'u_padFrac'),
     uHPadFrac: gl.getUniformLocation(program, 'u_hPadFrac'),
     uHTexelSize: gl.getUniformLocation(program, 'u_hTexelSize'),
+    uSmoothMerc: gl.getUniformLocation(program, 'u_smoothMerc'),
     uHeightMode: gl.getUniformLocation(program, 'u_heightMode'),
     uHeightScaleM: gl.getUniformLocation(program, 'u_heightScaleM'),
     uPitchBlend: gl.getUniformLocation(program, 'u_pitchBlend'),
@@ -575,12 +613,6 @@ interface TexEntry {
   lastUsed: number;
 }
 
-interface LodTileCoord {
-  z: number;
-  x: number;
-  y: number;
-}
-
 interface PreparedReliefTile {
   x: number;
   y: number;
@@ -596,6 +628,10 @@ interface PreparedReliefTile {
   padFrac: number;
   hPadFrac: number;
   hTexelSize: number;
+  fieldSubX: number;
+  fieldSubY: number;
+  fieldSubW: number;
+  fieldSubH: number;
   heightSubX: number;
   heightSubY: number;
   heightSubW: number;
@@ -849,13 +885,8 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
   }
 
   /**
-   * Builds a non-overlapping, hole-free multi-zoom LOD tile list covering the entire pitched 3D
-   * frustum (foreground z+1 tiles, midground z tiles, and far-horizon z-1/z-2 tiles simultaneously!)
-   * straight from the exact tiles MapLibre fetched into RAM for the active frame.
-   *
-   * Uses exact recursive subtree coverage (counting both non-empty and verified-empty tiles)
-   * so a coarser parent tile is NEVER discarded in favor of partial descendants — eliminating
-   * missing rectangular 3D chunks after heavy panning, zooming, and pitching!
+   * Delegates to `selectStableLodTiles` for a pitch-invariant, non-overlapping, hole-free
+   * multi-zoom LOD partition covering the pitched 3D frustum straight from cached tiles in RAM.
    */
   private collectViewportLodTiles(frameIdx: number): LodTileCoord[] {
     if (!this.map || frameIdx < 0 || frameIdx >= this.config.frames.length) return [];
@@ -873,180 +904,24 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
     );
     if (cached.length === 0) return [];
 
-    const zoom = this.map.getZoom();
-    const pitch = this.map.getPitch();
     const bounds = this.map.getBounds();
-    const rawWest = bounds.getWest();
-    const rawEast = bounds.getEast();
-    const fullWrap = rawEast - rawWest >= 355;
-    // Generous pitch/zoom-adaptive margin prevents high-pitch Globe corner getBounds() clipping
-    const degMargin = Math.max(
-      2.2,
-      (360 / 2 ** Math.max(2, Math.floor(zoom))) * (pitch > 42 ? 0.55 : 0.3),
-    );
-    const north = Math.min(84.8, bounds.getNorth() + degMargin);
-    const south = Math.max(-84.8, bounds.getSouth() - degMargin);
-    const west = fullWrap ? -180 : Math.max(-180, rawWest - degMargin);
-    const east = fullWrap ? 180 : Math.min(180, rawEast + degMargin);
-
-    const tileIntersectsViewport = (z: number, x: number, y: number): boolean => {
-      const n = 2 ** z;
-      const tWest = (x / n) * 360 - 180;
-      const tEast = ((x + 1) / n) * 360 - 180;
-      const tNorth = (Math.atan(Math.sinh(Math.PI * (1 - (2 * y) / n))) * 180) / Math.PI;
-      const tSouth = (Math.atan(Math.sinh(Math.PI * (1 - (2 * (y + 1)) / n))) * 180) / Math.PI;
-      if (tSouth > north || tNorth < south) return false;
-      if (fullWrap) return true;
-      return tEast >= west && tWest <= east;
-    };
-
-    const maxAllowedZ = Math.max(2, Math.min(9, Math.ceil(zoom) + 1));
-    const minAllowedZ = Math.max(1, Math.floor(zoom) - 4);
-
-    const tileKey = (z: number, x: number, y: number) => `${z}/${x}/${y}`;
-    const known = new Set<string>(); // fetched tiles (both non-empty and verified empty)
-    const nonEmpty = new Map<string, LodTileCoord>();
-    const hasDescendant = new Set<string>();
-    let minZ = 99;
-
-    for (let i = 0; i < cached.length; i++) {
-      const t = cached[i];
-      if (t.z > maxAllowedZ || t.z < minAllowedZ) continue;
-      if (!tileIntersectsViewport(t.z, t.x, t.y)) continue;
-      const k = tileKey(t.z, t.x, t.y);
-      known.add(k);
-      if (!t.empty) {
-        nonEmpty.set(k, { z: t.z, x: t.x, y: t.y });
-      }
-      if (t.z < minZ) minZ = t.z;
-
-      // Mark all strict ancestors down to minAllowedZ so quadtree traversal reaches every LOD leaf
-      let pz = t.z - 1;
-      let px = t.x >> 1;
-      let py = t.y >> 1;
-      while (pz >= minAllowedZ) {
-        hasDescendant.add(tileKey(pz, px, py));
-        if (pz < minZ) minZ = pz;
-        pz--;
-        px >>= 1;
-        py >>= 1;
-      }
-    }
-
-    if (nonEmpty.size === 0 || minZ > 20) return [];
-
-    // Exact recursive coverage check: a subtree is 100% covered iff it is itself fetched (`known`)
-    // OR every viewport-visible child recursively has 100% coverage. Never drops a coarser parent
-    // over partially cached grandchildren!
-    const fullCovMemo = new Map<string, boolean>();
-    const isSubtreeFullyCovered = (z: number, x: number, y: number): boolean => {
-      const k = tileKey(z, x, y);
-      const memo = fullCovMemo.get(k);
-      if (memo !== undefined) return memo;
-      if (known.has(k)) {
-        fullCovMemo.set(k, true);
-        return true;
-      }
-      if (!hasDescendant.has(k)) {
-        fullCovMemo.set(k, false);
-        return false;
-      }
-      const cz = z + 1;
-      const cx0 = x * 2;
-      const cy0 = y * 2;
-      let anyVisible = false;
-      for (let dy = 0; dy <= 1; dy++) {
-        for (let dx = 0; dx <= 1; dx++) {
-          const cx = cx0 + dx;
-          const cy = cy0 + dy;
-          if (!tileIntersectsViewport(cz, cx, cy)) continue;
-          anyVisible = true;
-          if (!isSubtreeFullyCovered(cz, cx, cy)) {
-            fullCovMemo.set(k, false);
-            return false;
-          }
-        }
-      }
-      fullCovMemo.set(k, anyVisible);
-      return anyVisible;
-    };
-
-    // Collect roots at minZ (every tile present at minZ or with cached higher-detail descendants)
-    const rootKeys = new Set<string>();
-    for (const k of known) {
-      if (k.startsWith(`${minZ}/`)) rootKeys.add(k);
-    }
-    for (const k of hasDescendant) {
-      if (k.startsWith(`${minZ}/`)) rootKeys.add(k);
-    }
-
-    const result: LodTileCoord[] = [];
-    const emitSubtree = (z: number, x: number, y: number) => {
-      const k = tileKey(z, x, y);
-      const isSelfKnown = known.has(k);
-      const hasChild = hasDescendant.has(k);
-
-      if (hasChild) {
-        const cz = z + 1;
-        const cx0 = x * 2;
-        const cy0 = y * 2;
-        const visibleChildren: LodTileCoord[] = [];
-        let allVisibleFullyCovered = true;
-
-        for (let dy = 0; dy <= 1; dy++) {
-          for (let dx = 0; dx <= 1; dx++) {
-            const cx = cx0 + dx;
-            const cy = cy0 + dy;
-            if (!tileIntersectsViewport(cz, cx, cy)) continue;
-            visibleChildren.push({ z: cz, x: cx, y: cy });
-            if (!isSubtreeFullyCovered(cz, cx, cy)) {
-              allVisibleFullyCovered = false;
-            }
-          }
-        }
-
-        // Only replace a cached parent with finer children when EVERY visible child subtree is
-        // 100% covered (or if no parent tile is cached at all).
-        if (!isSelfKnown || (visibleChildren.length > 0 && allVisibleFullyCovered)) {
-          for (let i = 0; i < visibleChildren.length; i++) {
-            const c = visibleChildren[i];
-            const ck = tileKey(c.z, c.x, c.y);
-            if (known.has(ck) || hasDescendant.has(ck)) {
-              emitSubtree(c.z, c.x, c.y);
-            }
-          }
-          return;
-        }
-      }
-
-      if (nonEmpty.has(k)) {
-        result.push({ z, x, y });
-      }
-    };
-
-    for (const rk of rootKeys) {
-      const [z, x, y] = rk.split('/').map(Number);
-      emitSubtree(z, x, y);
-    }
-
-    // Always sort nearest-to-viewport-center first so center/foreground storm chunks always get
-    // priority in both Echo Tops queue scheduling and rendering!
     const center = this.map.getCenter();
-    const cMercX = (center.lng + 180) / 360;
-    const sinLat = Math.sin((Math.max(-85, Math.min(85, center.lat)) * Math.PI) / 180);
-    const cMercY = 0.5 - (0.25 * Math.log((1 + sinLat) / (1 - sinLat))) / Math.PI;
-    result.sort((a, b) => {
-      const sa = 1 / 2 ** a.z;
-      const sb = 1 / 2 ** b.z;
-      const da = Math.hypot((a.x + 0.5) * sa - cMercX, (a.y + 0.5) * sa - cMercY);
-      const db = Math.hypot((b.x + 0.5) * sb - cMercX, (b.y + 0.5) * sb - cMercY);
-      return da - db;
+    return selectStableLodTiles({
+      cached,
+      zoom: this.map.getZoom(),
+      pitch: this.map.getPitch(),
+      bounds: {
+        west: bounds.getWest(),
+        south: bounds.getSouth(),
+        east: bounds.getEast(),
+        north: bounds.getNorth(),
+      },
+      center: {
+        lat: center.lat,
+        lng: center.lng,
+      },
+      maxTiles: 96,
     });
-    if (result.length > 96) {
-      result.length = 96;
-    }
-
-    return result;
   }
 
   private getOrUploadFieldTexture(
@@ -1318,15 +1193,19 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
     const deferredNeighborRequests: Array<{ iso: string; z: number; x: number; y: number }> = [];
 
     for (let ti = 0; ti < lodTiles.length; ti++) {
-      const { z, x, y } = lodTiles[ti];
+      const { z, x, y, srcZ, srcX, srcY } = lodTiles[ti];
       const n = 2 ** z;
       const span = 1 / n;
+      const fieldShift = z - srcZ;
+      const fieldSubSpan = 1 / (1 << fieldShift);
+      const fieldSubX = fieldShift > 0 ? (x & ((1 << fieldShift) - 1)) * fieldSubSpan : 0;
+      const fieldSubY = fieldShift > 0 ? (y & ((1 << fieldShift) - 1)) * fieldSubSpan : 0;
 
       const entryA =
         (!cfg.isPlaying
-          ? getCachedTileField(mode, 512, frameA.isoTime, frameA.iemOffset, z, x, y, winter)
+          ? getCachedTileField(mode, 512, frameA.isoTime, frameA.iemOffset, srcZ, srcX, srcY, winter)
           : undefined) ??
-        getCachedTileField(mode, 256, frameA.isoTime, frameA.iemOffset, z, x, y, winter);
+        getCachedTileField(mode, 256, frameA.isoTime, frameA.iemOffset, srcZ, srcX, srcY, winter);
 
       const caA =
         mode === 'unified' && frameA.kind !== 'hrrr'
@@ -1335,9 +1214,9 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
               256,
               frameA.isoTime,
               frameA.iemOffset,
-              z,
-              x,
-              y,
+              srcZ,
+              srcX,
+              srcY,
               winter,
             )
           : undefined;
@@ -1347,7 +1226,7 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
       const resA = fieldA ? entryA!.resPx : caA?.resPx ?? 256;
 
       const entryB = wantMorph
-        ? getCachedTileField(mode, 256, frameB.isoTime, frameB.iemOffset, z, x, y, winter)
+        ? getCachedTileField(mode, 256, frameB.isoTime, frameB.iemOffset, srcZ, srcX, srcY, winter)
         : undefined;
       const caB =
         wantMorph && mode === 'unified' && frameB.kind !== 'hrrr'
@@ -1356,9 +1235,9 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
               256,
               frameB.isoTime,
               frameB.iemOffset,
-              z,
-              x,
-              y,
+              srcZ,
+              srcX,
+              srcY,
               winter,
             )
           : undefined;
@@ -1368,14 +1247,14 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
 
       if (!fieldA && !caFieldA && !fieldB && !caFieldB) continue;
 
-      // Echo Tops tile zoom is clamped to <= 7 (128px @ z=7 is ~2.4 km/px, ideal for smooth 3D relief).
-      // If the exact z Echo Tops tile is still loading during a pitch/zoom move, immediately display
-      // an already-cached ancestor Echo Tops tile via u_heightSubRect — and if even ancestors are
-      // cold (e.g. after heavy panning/eviction), smoothly render reflectivity-estimated 3D relief
-      // (`heightMode = 2`) while the measured heightfield streams so a 3D storm chunk NEVER disappears!
-      const idealHZ = Math.max(1, Math.min(7, z));
-      const idealHX = x >> (z - idealHZ);
-      const idealHY = y >> (z - idealHZ);
+      // Echo Tops tile zoom matches the source radar zoom clamped to <= 7 (128px @ z=7 is ~2.4 km/px).
+      // If the exact Echo Tops tile is still loading during a pitch/zoom move, immediately display
+      // an already-cached ancestor via u_heightSubRect — and if ancestors are cold inside NOAA
+      // coverage, hold the calibrated smooth stratiform deck (heightMode = 1) instead of
+      // overshooting to 48 kft estimated relief and collapsing back down 200 ms later!
+      const idealHZ = Math.max(1, Math.min(7, srcZ));
+      const idealHX = srcX >> (srcZ - idealHZ);
+      const idealHY = srcY >> (srcZ - idealHZ);
 
       const inNoaaDomain =
         frameA.kind !== 'hrrr' && tileIntersectsNoaaEchoTops(idealHZ, idealHX, idealHY);
@@ -1396,10 +1275,10 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
           // High-priority fetch for visible on-screen tile; check ancestors down to z=2 for instant display
           requestEchoTopTileAsync(frameA.isoTime, idealHZ, idealHX, idealHY, 'high');
           for (let pz = idealHZ - 1; pz >= Math.max(2, idealHZ - 4); pz--) {
-            const px = x >> (z - pz);
-            const py = y >> (z - pz);
+            const px = srcX >> (srcZ - pz);
+            const py = srcY >> (srcZ - pz);
             const parentH = getCachedEchoTopTile(frameA.isoTime, pz, px, py);
-            if (parentH && !parentH.empty && parentH.heightField) {
+            if (parentH && ((!parentH.empty && parentH.heightField) || pz === idealHZ - 1)) {
               cachedH = parentH;
               usedHZ = pz;
               usedHX = px;
@@ -1426,9 +1305,9 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
           }
         }
         if (!cachedH) {
-          // Never leave a blank 3D hole while NOAA Echo Tops streams: render smooth calibrated
-          // estimated relief temporarily and upgrade automatically when the worker completes!
-          heightMode = 2;
+          // Keep smooth calibrated stratiform canopy inside NOAA coverage while Echo Tops streams
+          // so newly revealed horizon tiles rise monotonically instead of overshooting & snapping!
+          heightMode = cfg.estimatedOutsideConus ? 2 : 1;
         } else if (cachedH.empty || !cachedH.heightField) {
           // Inside NOAA coverage, empty `neet_v18` commonly means sub-18 dBZ winter snow or
           // stratiform rain (NOT zero clouds!). Keep heightMode=1 with zeroHeightTex so the
@@ -1519,9 +1398,9 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
         resA,
         frameA.isoTime,
         frameA.iemOffset,
-        z,
-        x,
-        y,
+        srcZ,
+        srcX,
+        srcY,
         winter,
       );
       const caPairA =
@@ -1531,20 +1410,21 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
               256,
               frameA.isoTime,
               frameA.iemOffset,
-              z,
-              x,
-              y,
+              srcZ,
+              srcX,
+              srcY,
               winter,
             )
           : undefined;
-      const keyA = `${mode}/${wTag}/${resA}/${frameA.isoTime || 'live'}/${frameA.iemOffset || 'now'}/${z}/${x}/${y}`;
+      const padPxA = resA >= 512 ? 24 : GPU_PAD_PX;
+      const keyA = `${mode}/${wTag}/${resA}/${frameA.isoTime || 'live'}/${frameA.iemOffset || 'now'}/${srcZ}/${srcX}/${srcY}`;
       const texEntryA = this.getOrUploadFieldTexture(
         gl,
         keyA,
         ringA,
         knownA,
         resA,
-        GPU_PAD_PX,
+        padPxA,
         caPairA?.ring,
         caPairA?.knownMask,
         256,
@@ -1562,9 +1442,9 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
           resB,
           frameB.isoTime,
           frameB.iemOffset,
-          z,
-          x,
-          y,
+          srcZ,
+          srcX,
+          srcY,
           winter,
         );
         const caPairB =
@@ -1574,20 +1454,21 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
                 256,
                 frameB.isoTime,
                 frameB.iemOffset,
-                z,
-                x,
-                y,
+                srcZ,
+                srcX,
+                srcY,
                 winter,
               )
             : undefined;
-        const keyB = `${mode}/${wTag}/${resB}/${frameB.isoTime || 'live'}/${frameB.iemOffset || 'now'}/${z}/${x}/${y}`;
+        const padPxB = resB >= 512 ? 24 : GPU_PAD_PX;
+        const keyB = `${mode}/${wTag}/${resB}/${frameB.isoTime || 'live'}/${frameB.iemOffset || 'now'}/${srcZ}/${srcX}/${srcY}`;
         const texEntryB = this.getOrUploadFieldTexture(
           gl,
           keyB,
           ringB,
           knownB,
           resB,
-          GPU_PAD_PX,
+          padPxB,
           caPairB?.ring,
           caPairB?.knownMask,
           256,
@@ -1601,7 +1482,7 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
           ringA.some(Boolean) &&
           ringB.some(Boolean)
         ) {
-          const fKey = `gpuflow:${mode}/${wTag}/${resA}/${frameA.isoTime || 'live'}:${frameA.iemOffset}->${frameB.isoTime || 'live'}:${frameB.iemOffset}/${z}/${x}/${y}`;
+          const fKey = `gpuflow:${mode}/${wTag}/${resA}/${frameA.isoTime || 'live'}:${frameA.iemOffset}->${frameB.isoTime || 'live'}:${frameB.iemOffset}/${srcZ}/${srcX}/${srcY}`;
           const flowEntry = this.getOrRequestFlowTexture(gl, fKey, ringA, ringB, resA);
           if (flowEntry) {
             flowTex = flowEntry.tex;
@@ -1625,6 +1506,10 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
         padFrac: texEntryA.padPx / (texEntryA.resPx + 2 * texEntryA.padPx),
         hPadFrac,
         hTexelSize,
+        fieldSubX,
+        fieldSubY,
+        fieldSubW: fieldSubSpan,
+        fieldSubH: fieldSubSpan,
         heightSubX: hSubX,
         heightSubY: hSubY,
         heightSubW: usedSubSpan,
@@ -1638,16 +1523,16 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
     if (cfg.isPlaying && !this.interacting && cfg.frames.length > 1) {
       const first = lodTiles[0];
       const last = lodTiles[lodTiles.length - 1];
-      const prewarmSig = `${idxA}|${cfg.frames.length}|${lodTiles.length}|${first.z}/${first.x}/${first.y}|${last.z}/${last.x}/${last.y}`;
+      const prewarmSig = `${idxA}|${cfg.frames.length}|${lodTiles.length}|${first.srcZ}/${first.srcX}/${first.srcY}|${last.srcZ}/${last.srcX}/${last.srcY}`;
       if (prewarmSig !== this.lastPrewarmSig) {
         this.lastPrewarmSig = prewarmSig;
         const uniqueHeightTiles: Array<{ z: number; x: number; y: number }> = [];
         const seen = new Set<string>();
         for (let ti = 0; ti < lodTiles.length; ti++) {
-          const { z, x, y } = lodTiles[ti];
-          const hZ = Math.max(1, Math.min(7, z));
-          const hx = x >> (z - hZ);
-          const hy = y >> (z - hZ);
+          const { srcZ, srcX, srcY } = lodTiles[ti];
+          const hZ = Math.max(1, Math.min(7, srcZ));
+          const hx = srcX >> (srcZ - hZ);
+          const hy = srcY >> (srcZ - hZ);
           const hk = `${hZ}/${hx}/${hy}`;
           if (seen.has(hk)) continue;
           seen.add(hk);
@@ -1697,6 +1582,7 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
 
     uploadProjectionUniforms(gl, bundle.projLocs, proj);
     gl.uniform1f(bundle.uMaxFlowUv, MAX_FLOW_UV);
+    gl.uniform1f(bundle.uSmoothMerc, computeWorldSmoothMerc(zoom));
     gl.uniform1f(bundle.uOpacity, Math.min(0.95, cfg.opacity * 1.04));
     gl.uniform1f(bundle.uMinDbzNorm, Math.max(0, Math.min(0.85, cfg.minDbz / 75)));
     gl.uniform1f(bundle.uBloom, cfg.stormBloom && cfg.theme === 'dark' ? 1.0 : 0.0);
@@ -1717,6 +1603,13 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
       for (let i = 0; i < tilesToDraw.length; i++) {
         const t = tilesToDraw[i];
         gl.uniform4f(bundle.uTileRect, t.x * t.span, t.y * t.span, t.span, t.span);
+        gl.uniform4f(
+          bundle.uFieldSubRect,
+          t.fieldSubX,
+          t.fieldSubY,
+          t.fieldSubW,
+          t.fieldSubH,
+        );
         gl.uniform4f(
           bundle.uHeightSubRect,
           t.heightSubX,

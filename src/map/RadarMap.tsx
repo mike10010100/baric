@@ -869,10 +869,10 @@ export function RadarMap(props: RadarMapProps) {
         !cur.volumetric3D &&
         !singleSiteActive &&
         cur.compositeMode !== 'us-ptype';
-      const groundOpacity =
-        stormReliefActive && map.getPitch() >= 8
-          ? effectiveOpacity * 0.86
-          : effectiveOpacity;
+      const reliefPitchBlend = stormReliefActive
+        ? Math.max(0, Math.min(1, (map.getPitch() - 3) / 16))
+        : 0;
+      const groundOpacity = effectiveOpacity * (1 - 0.14 * reliefPitchBlend);
 
       const wantGpu =
         cur.compositeMode !== 'us-ptype' &&
