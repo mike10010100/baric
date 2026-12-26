@@ -291,13 +291,31 @@ async function fetchTaskPixels(
       if (!ctx) return { pixels: null, ok: false };
       // Preserve crisp discrete colors for categorical precip-type masks & multi-class ramps
       ctx.imageSmoothingEnabled = !(task.isPrecipMask || task.isMultiClass);
+      const crop = task.sourceCrop;
+      const drawBitmap = () => {
+        if (crop) {
+          ctx.drawImage(
+            bitmap,
+            crop.sx * bitmap.width,
+            crop.sy * bitmap.height,
+            crop.sw * bitmap.width,
+            crop.sh * bitmap.height,
+            0,
+            0,
+            resPx,
+            resPx,
+          );
+        } else {
+          ctx.drawImage(bitmap, 0, 0, resPx, resPx);
+        }
+      };
       if (task.clipToCanada) {
         ctx.save();
         applyCanadaClip(ctx, bbox, resPx);
-        ctx.drawImage(bitmap, 0, 0, resPx, resPx);
+        drawBitmap();
         ctx.restore();
       } else {
-        ctx.drawImage(bitmap, 0, 0, resPx, resPx);
+        drawBitmap();
       }
       return { pixels: ctx.getImageData(0, 0, resPx, resPx).data, ok: true };
     } finally {
@@ -638,15 +656,19 @@ self.onmessage = async (ev: MessageEvent<TileWorkerRequest>) => {
     let anyPrimaryOk = false;
     let anyPrimaryFailed = false;
 
-    // Pass 1: high-resolution ground radars & precip masks first; Pass 2: global satellite fallback
-    // ONLY on pixels where no ground radar reported echoes (keeps 1km/250m ground radar crisp!)
-    const passOrder = [false, true];
-    for (const fallbackPass of passOrder) {
+    // Multi-tier priority merge:
+    // Tier 0: Direct high-res national ground radars (NOAA, ECCC, DWD, KNMI, FMI, JMA) & precip masks
+    // Tier 1: Regional/pan-European community ground radar gap-fill (RainViewer) ONLY on empty pixels
+    // Tier 2: Global satellite fallback (CMORPH2) ONLY on remaining empty pixels
+    const tierOrder = [0, 1, 2] as const;
+    for (const activeTier of tierOrder) {
+      const isFillTier = activeTier > 0;
       for (let tIdx = 0; tIdx < tasks.length; tIdx++) {
         const task = tasks[tIdx];
-        if (Boolean(task.isFallback) !== fallbackPass) continue;
+        const taskTier = task.fillTier ?? (task.isFallback ? 2 : 0);
+        if (taskTier !== activeTier) continue;
         const entry = results[tIdx];
-        if (!task.isPrecipMask && !task.isFallback) {
+        if (!task.isPrecipMask && taskTier === 0) {
           if (entry.ok) anyPrimaryOk = true;
           else anyPrimaryFailed = true;
         }
@@ -682,6 +704,7 @@ self.onmessage = async (ev: MessageEvent<TileWorkerRequest>) => {
         if (task.isMultiClass) {
           const packedLut = getPackedDecoderLut(task.decoder as PackedDecoderKind);
           for (let p = 0; p < pixelCount; p++) {
+            if (isFillTier && intensityField[p] > 0) continue;
             const o = p * 4;
             const a = buf[o + 3];
             if (a < 18) continue;
@@ -705,7 +728,7 @@ self.onmessage = async (ev: MessageEvent<TileWorkerRequest>) => {
         const lut = getAgencyDecoderLut(task.decoder);
         const taskClass = task.isSnow ? PRECIP_SNOW : PRECIP_RAIN;
         for (let p = 0; p < pixelCount; p++) {
-          if (fallbackPass && intensityField[p] > 0) continue;
+          if (isFillTier && intensityField[p] > 0) continue;
           const o = p * 4;
           const a = buf[o + 3];
           if (a < 18) continue;

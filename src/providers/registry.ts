@@ -17,10 +17,14 @@ export interface UpstreamTileTask {
   isSnow?: boolean;
   /** True when the upstream PNG encodes precipitation type classification to fuse onto base reflectivity */
   isPrecipMask?: boolean;
-  /** True when a single upstream PNG encodes BOTH continuous intensity AND 4-class precip type (e.g. HRRR REFP) */
+  /** True when a single upstream PNG encodes BOTH continuous intensity AND precip class (e.g. HRRR REFP, RainViewer) */
   isMultiClass?: boolean;
-  /** True for lower-resolution global satellite fallback layers (only paints pixels where ground radar is empty) */
+  /** True for lower-resolution fallback layers (only paints pixels where higher-priority radar is empty) */
   isFallback?: boolean;
+  /** Explicit multi-tier merge priority: 0 = primary agency, 1 = regional community radar fill, 2 = global satellite fallback */
+  fillTier?: 0 | 1 | 2;
+  /** Optional normalized [0..1] crop rect when overzooming a capped-maxzoom parent tile (e.g., RainViewer or CMORPH2 at z > 7) */
+  sourceCrop?: { sx: number; sy: number; sw: number; sh: number };
   passthrough?: boolean;
   clipToCanada?: boolean;
 }
@@ -127,6 +131,15 @@ export const RADAR_PROVIDERS: RadarProviderInfo[] = [
     status: 'live',
   },
   {
+    id: 'rainviewer-global',
+    name: 'Pan-European & Global Ground Radar Composite',
+    agency: 'RainViewer Community Network',
+    region: 'UK · France · Spain · Italy · Nordics · AU · Global',
+    bounds: { west: -180.0, south: -60.0, east: 180.0, north: 75.0 },
+    resolution: '1–2 km · 10 min (Rain & Snow)',
+    status: 'live',
+  },
+  {
     id: 'jma-japan',
     name: 'Japan High-Res Precipitation Nowcast',
     agency: 'Japan Meteorological Agency (JMA)',
@@ -171,6 +184,159 @@ export function tileToGeoBounds(z: number, x: number, y: number): GeoBounds {
 
 function intersects(a: GeoBounds, b: GeoBounds): boolean {
   return a.west < b.east && a.east > b.west && a.south < b.north && a.north > b.south;
+}
+
+function contains(outer: GeoBounds, inner: GeoBounds): boolean {
+  return (
+    inner.west >= outer.west &&
+    inner.east <= outer.east &&
+    inner.south >= outer.south &&
+    inner.north <= outer.north
+  );
+}
+
+function computeOverzoomTile(
+  z: number,
+  x: number,
+  y: number,
+  maxZ: number,
+): {
+  tz: number;
+  tx: number;
+  ty: number;
+  sourceCrop?: { sx: number; sy: number; sw: number; sh: number };
+} {
+  if (z <= maxZ) return { tz: z, tx: x, ty: y };
+  const dz = z - maxZ;
+  const scale = 1 << dz;
+  const tx = x >> dz;
+  const ty = y >> dz;
+  return {
+    tz: maxZ,
+    tx,
+    ty,
+    sourceCrop: {
+      sx: (x - (tx << dz)) / scale,
+      sy: (y - (ty << dz)) / scale,
+      sw: 1 / scale,
+      sh: 1 / scale,
+    },
+  };
+}
+
+interface RainViewerFrameEntry {
+  timeMs: number;
+  path: string;
+}
+
+let rvHostCache = 'https://tilecache.rainviewer.com';
+let rvPastCache: RainViewerFrameEntry[] = [];
+let rvManifestFetchedAtMs = 0;
+let rvManifestFailedUntilMs = 0;
+let rvManifestInflight: Promise<void> | null = null;
+const rvManifestListeners = new Set<() => void>();
+
+export function hasRainViewerManifest(): boolean {
+  return rvPastCache.length > 0;
+}
+
+export function onRainViewerManifestReady(listener: () => void): () => void {
+  rvManifestListeners.add(listener);
+  return () => rvManifestListeners.delete(listener);
+}
+
+/**
+ * Lazily fetches RainViewer's free public ground-radar manifest (`weather-maps.json`, CORS: *, ~1.5 KB).
+ * Only called when the user pans into Europe or other regions outside direct US/CA/Japan government feeds.
+ */
+export function fetchRainViewerFrames(force = false): Promise<void> {
+  const now = Date.now();
+  if (!force && rvPastCache.length > 0 && now - rvManifestFetchedAtMs < 180_000) {
+    return Promise.resolve();
+  }
+  if (!force && now < rvManifestFailedUntilMs) {
+    return Promise.resolve();
+  }
+  if (rvManifestInflight) return rvManifestInflight;
+  rvManifestInflight = (async () => {
+    try {
+      const res = await fetchWithTimeout(
+        'https://api.rainviewer.com/public/weather-maps.json',
+        { mode: 'cors' },
+        5_000,
+      );
+      if (!res.ok) {
+        rvManifestFailedUntilMs = Date.now() + 30_000;
+        return;
+      }
+      const json = await safeParseJson<{
+        host?: unknown;
+        radar?: { past?: Array<{ time?: unknown; path?: unknown }> };
+      }>(res);
+      const rawHost = typeof json?.host === 'string' ? json.host.trim().replace(/\/+$/, '') : '';
+      const validHost =
+        rawHost.startsWith('https://') && rawHost.includes('rainviewer.com')
+          ? rawHost
+          : 'https://tilecache.rainviewer.com';
+      const rawPast = Array.isArray(json?.radar?.past) ? json.radar.past : [];
+      const parsed: RainViewerFrameEntry[] = [];
+      for (const item of rawPast) {
+        if (
+          !item ||
+          typeof item !== 'object' ||
+          typeof item.time !== 'number' ||
+          !Number.isFinite(item.time) ||
+          typeof item.path !== 'string' ||
+          !item.path.startsWith('/')
+        ) {
+          continue;
+        }
+        parsed.push({ timeMs: item.time * 1000, path: item.path });
+      }
+      if (parsed.length > 0) {
+        parsed.sort((a, b) => a.timeMs - b.timeMs);
+        rvHostCache = validHost;
+        rvPastCache = parsed;
+        rvManifestFetchedAtMs = Date.now();
+        rvManifestFailedUntilMs = 0;
+        for (const fn of rvManifestListeners) {
+          try {
+            fn();
+          } catch {
+            // Isolate listener errors
+          }
+        }
+      } else {
+        rvManifestFailedUntilMs = Date.now() + 30_000;
+      }
+    } catch {
+      rvManifestFailedUntilMs = Date.now() + 30_000;
+    } finally {
+      rvManifestInflight = null;
+    }
+  })();
+  return rvManifestInflight;
+}
+
+function resolveRainViewerFrame(
+  timeIso: string,
+): { host: string; path: string; timeMs: number } | null {
+  if (rvPastCache.length === 0) return null;
+  const targetMs = timeIso ? Date.parse(timeIso.split('/')[0]) : NaN;
+  if (!Number.isFinite(targetMs)) {
+    const latest = rvPastCache[rvPastCache.length - 1];
+    return { host: rvHostCache, path: latest.path, timeMs: latest.timeMs };
+  }
+  let best = rvPastCache[rvPastCache.length - 1];
+  let bestDiff = Math.abs(best.timeMs - targetMs);
+  for (let i = rvPastCache.length - 2; i >= 0; i--) {
+    const diff = Math.abs(rvPastCache[i].timeMs - targetMs);
+    if (diff < bestDiff) {
+      best = rvPastCache[i];
+      bestDiff = diff;
+    }
+  }
+  return { host: rvHostCache, path: best.path, timeMs: best.timeMs };
 }
 
 interface JmaTimeEntry {
@@ -320,11 +486,138 @@ const BOUNDS = {
   hawaii: { west: -162.5, south: 17.5, east: -153.5, north: 24.0 },
   carib: { west: -70.5, south: 15.0, east: -62.5, north: 21.5 },
   dwd: { west: 3.5, south: 46.0, east: 17.5, north: 56.2 },
+  dwdCore: { west: 6.5, south: 47.6, east: 14.2, north: 54.4 },
   knmi: { west: 0.0, south: 49.0, east: 10.5, north: 55.8 },
   fmi: { west: 17.0, south: 58.0, east: 34.0, north: 71.0 },
+  fmiCore: { west: 21.0, south: 60.2, east: 29.5, north: 68.0 },
+  europeGroundRadar: { west: -12.0, south: 35.0, east: 38.0, north: 71.5 },
+  australiaGroundRadar: { west: 112.0, south: -44.0, east: 155.0, north: -10.0 },
+  koreaGroundRadar: { west: 124.5, south: 33.0, east: 130.5, north: 38.8 },
   jma: { west: 118.0, south: 20.0, east: 150.0, north: 48.0 },
   globalCmorph: { west: -180.0, south: -60.0, east: 180.0, north: 60.0 },
 };
+
+const RAINVIEWER_COVERAGE_DOMAINS: GeoBounds[] = [
+  // Mainland Europe, UK, Ireland, Iberia, Nordics, Balkans, Turkey, Western Russia
+  { west: -11.5, south: 34.0, east: 50.0, north: 72.0 },
+  // Iceland (separated from mid-Atlantic ocean so US East Coast views make 0 RainViewer calls)
+  { west: -25.0, south: 62.5, east: -12.0, north: 67.5 },
+  // Australia & New Zealand
+  { west: 110.0, south: -48.0, east: 179.5, north: -8.0 },
+  // East, South, Southeast Asia & Middle East (excluding JMA handled directly)
+  { west: 32.0, south: -10.0, east: 148.0, north: 56.0 },
+  // Latin America & Mexico (excluding US/CA/PR handled directly)
+  { west: -118.0, south: -56.0, east: -34.0, north: 33.0 },
+  // Africa
+  { west: -18.0, south: -36.0, east: 52.0, north: 38.0 },
+];
+
+function tileCanHaveRainViewer(geo: GeoBounds): boolean {
+  for (let i = 0; i < RAINVIEWER_COVERAGE_DOMAINS.length; i++) {
+    if (intersects(geo, RAINVIEWER_COVERAGE_DOMAINS[i])) return true;
+  }
+  return false;
+}
+
+function isDirectNationalDomain(geo: GeoBounds, z: number): boolean {
+  return (
+    intersects(geo, BOUNDS.usConus) ||
+    intersects(geo, BOUNDS.alaska) ||
+    intersects(geo, BOUNDS.hawaii) ||
+    intersects(geo, BOUNDS.carib) ||
+    intersects(geo, BOUNDS.canadaOnly) ||
+    (z >= 3 && intersects(geo, BOUNDS.jma))
+  );
+}
+
+function isInsideDirectEuroCore(geo: GeoBounds): boolean {
+  return contains(BOUNDS.dwdCore, geo) || contains(BOUNDS.fmiCore, geo);
+}
+
+/**
+ * Returns true when this tile will interleave RainViewer pan-European / global ground radar
+ * and the cached RainViewer manifest is missing or stale (zero RainViewer requests for US/CA/JP!).
+ */
+export function needsRainViewerManifest(
+  mode: CompositeMode,
+  z: number,
+  x: number,
+  y: number,
+  timeIso: string,
+): boolean {
+  if (mode !== 'unified' && mode !== 'europe-beta') return false;
+  if (z < 2 || z > 13) return false;
+  if (timeIso.startsWith('hrrr:') || timeIso.startsWith('nowcast:')) return false;
+  const now = Date.now();
+  if (rvPastCache.length > 0 && now - rvManifestFetchedAtMs < 180_000) return false;
+  if (now < rvManifestFailedUntilMs) return false;
+  const geo = tileToGeoBounds(z, x, y);
+  if (isDirectNationalDomain(geo, z) || isInsideDirectEuroCore(geo)) return false;
+  if (!tileCanHaveRainViewer(geo)) return false;
+  return true;
+}
+
+function appendRainViewerAndGlobalTasks(
+  tasks: UpstreamTileTask[],
+  geo: GeoBounds,
+  z: number,
+  x: number,
+  y: number,
+  timeIso: string,
+  resPx: number,
+  winterPrecip: boolean,
+): void {
+  const inDirectNational = isDirectNationalDomain(geo, z);
+  if (inDirectNational) return;
+
+  // Tier 1 (or Tier 0 when no national agency overlaps): RainViewer Pan-European & Global Ground Radar.
+  // Smoothly fills UK, Ireland, France, Spain, Portugal, Italy, Alps, Nordics, Poland, Balkans, AU, KR, etc.
+  // and seamlessly blends across DWD/KNMI/FMI border tiles with zero rectangular box seams!
+  if (z >= 2 && z <= 13 && !isInsideDirectEuroCore(geo) && tileCanHaveRainViewer(geo)) {
+    const rvFrame = resolveRainViewerFrame(timeIso);
+    if (rvFrame) {
+      const oz = computeOverzoomTile(z, x, y, 7);
+      const rvSize = z > 7 || resPx >= 512 ? 512 : 256;
+      const snowFlag = winterPrecip ? 1 : 0;
+      const hasPrimary = tasks.length > 0;
+      tasks.push({
+        id: `rainviewer-${rvFrame.timeMs}`,
+        agency: 'RainViewer',
+        url: `${rvFrame.host}${rvFrame.path}/${rvSize}/${oz.tz}/${oz.tx}/${oz.ty}/2/0_${snowFlag}.png`,
+        decoder: 'rainviewer',
+        isMultiClass: true,
+        fillTier: hasPrimary ? 1 : 0,
+        isFallback: hasPrimary,
+        sourceCrop: oz.sourceCrop,
+      });
+    }
+  }
+
+  // Tier 2: Global Satellite-Merged Precipitation Fallback (NOAA CMORPH2 via UW-Madison SSEC RealEarth).
+  // Kept strictly outside crisp continental ground-radar domains (unless RainViewer is unavailable) so
+  // 1-hour coarse satellite accumulation never bleeds over dry European/Australian cities, while open
+  // oceans, South America, Africa, and South/Central Asia stay covered at all zoom levels via sourceCrop!
+  const inCrispGroundDomain =
+    intersects(geo, BOUNDS.europeGroundRadar) ||
+    intersects(geo, BOUNDS.australiaGroundRadar) ||
+    intersects(geo, BOUNDS.koreaGroundRadar);
+  if (
+    z <= 12 &&
+    intersects(geo, BOUNDS.globalCmorph) &&
+    (tasks.length === 0 || !inCrispGroundDomain)
+  ) {
+    const oz = computeOverzoomTile(z, x, y, 7);
+    tasks.push({
+      id: 'cmorph2-global',
+      agency: 'NOAA CMORPH2',
+      url: `https://realearth.ssec.wisc.edu/tiles/c2accum1hr/${oz.tz}/${oz.tx}/${oz.ty}.png`,
+      decoder: 'cmorph2-global',
+      fillTier: 2,
+      isFallback: true,
+      sourceCrop: oz.sourceCrop,
+    });
+  }
+}
 
 /**
  * Resolves which public agency upstream tile(s) cover a given Web Mercator tile (z, x, y).
@@ -547,25 +840,9 @@ export function resolveUpstreamTasks(
         });
       }
 
-      // Global Satellite-Merged Precipitation Fallback (NOAA CMORPH2 via UW-Madison SSEC RealEarth)
-      // Only fetches on tiles with NO high-resolution ground radar coverage (South America, Africa,
-      // Australia, South/East Asia, Western/Southern Europe) — excluding Canada's companion ECCC
-      // radar domain too — and stays consistent across every observed timeline frame so the LIVE
-      // frame never pops in 1-hour satellite accumulation over North America, Europe, or Japan!
-      if (
-        z <= 7 &&
-        intersects(geo, BOUNDS.globalCmorph) &&
-        tasks.length === 0 &&
-        !intersects(geo, BOUNDS.canadaOnly)
-      ) {
-        tasks.push({
-          id: 'cmorph2-global',
-          agency: 'NOAA CMORPH2',
-          url: `https://realearth.ssec.wisc.edu/tiles/c2accum1hr/${z}/${x}/${y}.png`,
-          decoder: 'cmorph2-global',
-          isFallback: true,
-        });
-      }
+      // Pan-European & Global Ground Radar (RainViewer) + Ocean/Gap Satellite Fallback (CMORPH2)
+      // Automatically interleaved ONLY outside US/CA/JP direct national feeds!
+      appendRainViewerAndGlobalTasks(tasks, geo, z, x, y, timeIso, resPx, winterPrecip);
     }
     return tasks;
   }
@@ -726,15 +1003,7 @@ export function resolveUpstreamTasks(
         decoder: 'europe',
       });
     }
-    if (z <= 7 && intersects(geo, BOUNDS.globalCmorph) && tasks.length === 0) {
-      tasks.push({
-        id: 'cmorph2-global',
-        agency: 'NOAA CMORPH2',
-        url: `https://realearth.ssec.wisc.edu/tiles/c2accum1hr/${z}/${x}/${y}.png`,
-        decoder: 'cmorph2-global',
-        isFallback: true,
-      });
-    }
+    appendRainViewerAndGlobalTasks(tasks, geo, z, x, y, timeIso, resPx, winterPrecip);
     return tasks;
   }
 

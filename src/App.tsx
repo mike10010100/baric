@@ -17,6 +17,7 @@ import { TimelineDock } from './components/TimelineDock';
 import { TopBar } from './components/TopBar';
 import { TripPlannerPanel, type TripPickSlot } from './components/TripPlannerPanel';
 import { FALLBACK_STATIONS, loadRadarStations } from './data/stations';
+import { detectViewportRegion, getUnifiedAgencySubtitle } from './data/regions';
 import { BASEMAP_ORDER } from './map/basemap';
 import { RadarMap, type CameraCommand } from './map/RadarMap';
 import { findStrongestStormBaseline } from './nexrad/crossSection';
@@ -70,6 +71,8 @@ import {
   fetchHrrrMetadata,
   fetchJmaTargetTimes,
   fetchRadarTimeline,
+  fetchRainViewerFrames,
+  hasRainViewerManifest,
   type HrrrRunMeta,
 } from './providers/registry';
 import { clearBaricTileCache, onTileFieldCached } from './providers/tileHarmonizer';
@@ -316,13 +319,11 @@ export function App() {
   const [radarOpacity, setRadarOpacity] = useState(0.85);
   const [cloudOpacity, setCloudOpacity] = useState(1.0);
   const [smoothRadar, setSmoothRadar] = useState(true);
-  const [activeRegionId, setActiveRegionId] = useState<string>(
-    initialUrl.compositeMode === 'europe-beta'
-      ? 'europe'
-      : initialUrl.compositeMode === 'japan-jma'
-        ? 'japan'
-        : 'north-america',
-  );
+  const [activeRegionId, setActiveRegionId] = useState<string>(() => {
+    if (initialUrl.compositeMode === 'europe-beta') return 'europe';
+    if (initialUrl.compositeMode === 'japan-jma') return 'japan';
+    return detectViewportRegion(initialCamera.center, initialCamera.zoom);
+  });
   const [cameraCommand, setCameraCommand] = useState<CameraCommand | null>(null);
   const [cameraView, setCameraView] = useState<CameraView>(initialCamera);
   const cameraViewRef = useRef<CameraView>(initialCamera);
@@ -734,6 +735,9 @@ export function App() {
         // Silently degrade if alert feeds are temporarily unavailable
       });
     void fetchJmaTargetTimes(clearCache).catch(() => {});
+    if (hasRainViewerManifest()) {
+      void fetchRainViewerFrames(clearCache).catch(() => {});
+    }
   }, []);
 
   useEffect(() => {
@@ -1682,6 +1686,16 @@ export function App() {
     [],
   );
 
+  // Auto-track the active region & warm regional manifests seamlessly as the user pans/zooms
+  useEffect(() => {
+    if (compositeMode !== 'unified') return;
+    const detected = detectViewportRegion(cameraView.center, cameraView.zoom);
+    setActiveRegionId((prev) => (prev === detected ? prev : detected));
+    if (detected === 'japan') {
+      void fetchJmaTargetTimes();
+    }
+  }, [compositeMode, cameraView.center, cameraView.zoom]);
+
   const buildCurrentShareHash = useCallback(
     () =>
       serializeUrlHash({
@@ -1820,26 +1834,32 @@ export function App() {
     return copyTextToClipboard(shareUrl);
   }, [buildCurrentShareHash]);
 
-  const handleSelectRegion = useCallback((region: RegionPreset) => {
-    userInteractedCameraRef.current = true;
-    urlDirtyRef.current = true;
-    setActiveRegionId(region.id);
-    setTelemetry(null);
-    if (region.id === 'japan' || region.id === 'global') {
-      void fetchJmaTargetTimes();
-    }
-    if (region.suggestedComposite) {
-      setCompositeMode(region.suggestedComposite);
-      setIsPlaying(false);
-      setLoopPrimed(false);
-      setCanadaLoopPrimed(false);
-    }
-    setCameraCommand({
-      center: region.center,
-      zoom: region.zoom,
-      nonce: Date.now(),
-    });
-  }, []);
+  const handleSelectRegion = useCallback(
+    (region: RegionPreset) => {
+      userInteractedCameraRef.current = true;
+      urlDirtyRef.current = true;
+      setActiveRegionId(region.id);
+      setTelemetry(null);
+      if (region.id === 'japan' || region.id === 'global') {
+        void fetchJmaTargetTimes();
+      }
+      if (region.id === 'europe' || region.id === 'global') {
+        void fetchRainViewerFrames();
+      }
+      if (region.suggestedComposite && region.suggestedComposite !== compositeMode) {
+        setCompositeMode(region.suggestedComposite);
+        setIsPlaying(false);
+        setLoopPrimed(false);
+        setCanadaLoopPrimed(false);
+      }
+      setCameraCommand({
+        center: region.center,
+        zoom: region.zoom,
+        nonce: Date.now(),
+      });
+    },
+    [compositeMode],
+  );
 
   const handleSelectSearchResult = useCallback(
     (result: SearchResult) => {
@@ -2521,20 +2541,16 @@ export function App() {
       return `${selectedStation.id} · NEXRAD L2`;
     }
     if (compositeMode === 'unified') {
-      if (activeRegionId === 'europe') return 'Europe · DWD · KNMI · FMI';
-      if (activeRegionId === 'japan') return 'Japan · JMA 250 m Live';
-      if (activeRegionId === 'canada') return 'Canada · ECCC 1 km Live';
-      if (activeRegionId === 'global') return 'Global · Radar + Sat Live';
-      return 'N. America · NEXRAD · ECCC';
+      return getUnifiedAgencySubtitle(cameraView.center, cameraView.zoom, activeRegionId);
     }
     const labels: Record<CompositeMode, string> = {
-      unified: 'Global · Radar + Sat Live',
+      unified: 'Global · Auto Radar + Sat',
       'canada-eccc': 'Canada · ECCC 1 km',
       'na-eccc': 'ECCC N. America · 1 km',
       'us-noaa': 'NOAA OpenGeo · US QC',
       'us-ptype': 'NOAA · Precip Type',
       'us-iem': 'IEM · US NEXRAD N0Q',
-      'europe-beta': 'Europe · DWD · KNMI · FMI',
+      'europe-beta': 'Europe · Multi-Agency Live',
       'japan-jma': 'Japan · JMA 250 m Live',
     };
     return labels[compositeMode];
@@ -2550,6 +2566,8 @@ export function App() {
     selectedElevationDeg,
     compositeMode,
     activeRegionId,
+    cameraView.center,
+    cameraView.zoom,
   ]);
 
   return (
