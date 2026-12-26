@@ -628,7 +628,7 @@ export async function runPushCronTick(env: BaricWorkerEnv): Promise<void> {
   const subs = subsRes.results ?? [];
   if (subs.length === 0) return;
 
-  const maxPush = clampEnvInt(env.MAX_PUSH_PER_TICK, 28, 5, 5000);
+  const maxPush = clampEnvInt(env.MAX_PUSH_PER_TICK, 24, 5, 5000);
   const maxWeatherCells = clampEnvInt(env.MAX_WEATHER_CELLS_PER_TICK, 8, 2, 250);
   const { parsedSubs, anyNeedNws, gridCells } = parseActiveSubscribers(subs, maxWeatherCells);
 

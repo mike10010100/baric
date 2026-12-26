@@ -27,6 +27,12 @@ Named after the baric pressure systems and isobars that drive wind and storms, B
 ### Surface 2 m Temperature Gradient & Microclimate Overlay
 - **High-Resolution Local Temperature Heatmap (`E`):** Toggling **Temp** lazily renders a 16-bit-packed WebGL2 2 m air temperature gradient (`TemperatureLayer.ts`, `-35°C` to `45°C+` / `-31°F` to `113°F+`) with whisper-thin `5°C` thermal contours, a crisp `32°F / 0°C` freezing isotherm line, collision-aware temperature labels, hover cursor telemetry, and automatic viewport zoom refinement—exposing sharp coast-to-inland microclimates (such as Los Angeles marine-layer vs. valley heat gradients) and syncing with the `+6h` Future timeline.
 
+### Weather Fronts, Surface METARs, Air Quality (EPA AirNow + Smoke + UV), QPE/Snow & Tropical Cyclones
+- **NOAA WPC Weather Fronts & Global Surface METARs (`G` / `K`):** Renders crisp canvas-synthesized cold, warm, occluded, stationary, trough, and dryline front symbols + `H`/`L` pressure centers from NOAA WPC, paired with global airport surface observations (`VFR`/`MVFR`/`IFR`/`LIFR` flight categories, wind barbs, ceilings, visibility, and raw METAR decode cards) from AviationWeather.gov.
+- **Air Quality, Live EPA AirNow Ground Monitors, Wildfire Smoke & UV (`Q`):** Cycles between global modeled US AQI (`AirQualityLayer.ts`) overlaid with **~1,700 live US EPA AirNow ground monitors** + **NOAA NDGD wildfire smoke forecast plumes**, and a global **UV Index** heatmap. Clicking any monitor dot or point on Earth opens `LocationAirQualityCard` merging measured AirNow readings (`≤ 40 km`) with CAMS model fallbacks per pollutant (`PM2.5`, `Ozone`, `PM10`) with clear `Measured` vs. `Modeled` badges.
+- **24h / 72h Rainfall Totals (QPE) & Ground Snow Depth (`R`):** Pairs 1 km US **NOAA MRMS** QPE (`24h`/`72h` via IEM WMS) and **NOAA NOHRSC** CONUS Snow Depth with a global Open-Meteo WebGL2 fallback layer (`PrecipAccumLayer.ts`) and location accumulation cards.
+- **Active Tropical Cyclones & NHC 5-Day Cones (`H`):** Streams live **NOAA NHC** Atlantic/Pacific 5-day forecast cones, tracks, wind radii, coastal watches/warnings, and tropical outlooks alongside global **GDACS** cyclone tracks—complete with clickable eye markers, jump chips, and `TropicalCycloneCard` advisory summaries.
+
 ### Time-Shifted Trip Weather Corridor & Storm Clip Exporter
 - **Trip Weather Corridor (`Trip`):** Plans drive routes via OSRM with departure-time offset (`Now` to `+12h`), evaluating weather, precipitation intensity, gusts, and active warning intersections along each time-shifted waypoint.
 - **One-Click Storm Clip Exporter (`Clip`):** Composites the live WebGL canvas with timestamp/palette/attribution HUD overlays into shareable `WebM` / `MP4` storm loops right in the browser (`stormClipExporter.ts`).
@@ -85,12 +91,13 @@ baric/
 ├── src/
 │   ├── App.tsx                 # Top-level state, shortcuts, URL hash sync, worker orchestration
 │   ├── components/             # UI chrome & panels
-│   │   ├── TopBar.tsx          # Search, region/basemap/3D/layer controls, Settings, units & feed health
+│   │   ├── TopBar.tsx          # Search, region/basemap/3D/layer controls + lazy SettingsPopover
 │   │   ├── TimelineDock.tsx    # Past/Future & Level II loop playback controls
 │   │   ├── ProDock.tsx         # Nerd Dock: composite modes, searchable 204-dome browser, moments & 3D Vol
 │   │   ├── SplitRadarPane.tsx  # Synced secondary MapLibre pane for dual-moment comparison
 │   │   ├── CrossSectionPanel.tsx # Terrain-aware vertical RHI canvas + hover sync
-│   │   ├── LocationDrawer.tsx  # 24h & 10-Day 6-model ensemble, Precip ETA, Sea State/Buoys & Sounding
+│   │   ├── LocationDrawer.tsx  # 24h & 10-Day 6-model ensemble, Precip ETA, AirNow/UV, QPE/Snow, METAR, Sea State & Sounding
+│   │   ├── TropicalCycloneCard.tsx # Active NHC / GDACS tropical cyclone advisory & forecast card
 │   │   ├── AirColumnCard.tsx   # Vertical 1000–500 hPa temperature/wind sounding & winter-hazard diagram
 │   │   ├── TripPlannerPanel.tsx# Time-shifted OSRM drive corridor weather & warning evaluator
 │   │   ├── StormClipPanel.tsx  # Client-side WebM/MP4 animated storm loop recorder & HUD compositor
@@ -118,6 +125,10 @@ baric/
 │   │   ├── stormReliefLod.ts   # Pitch/zoom hysteresis LOD tile selector for 3D storm relief
 │   │   ├── StormColumns3DLayer.ts # WebGL2 3D severe storm pillars & elevated GLM lightning orbs
 │   │   ├── TemperatureLayer.ts # WebGL2 16-bit 2 m surface temperature gradient & freezing isotherm layer
+│   │   ├── AirQualityLayer.ts  # WebGL2 US AQI & UV Index wash layer (+ lazy airQualityOverlays.ts for EPA AirNow & Smoke)
+│   │   ├── PrecipAccumLayer.ts # WebGL2 global QPE/Snow layer (+ lazy precipAccumOverlays.ts for MRMS & NOHRSC)
+│   │   ├── frontSprites.ts     # Canvas-synthesized WPC front teeth/scallops & METAR wind-barb sprites
+│   │   ├── tropicalOverlays.ts # NHC 5-day cones, tracks, wind radii, watches/warnings & GDACS markers
 │   │   ├── WaveHeightLayer.ts  # WebGL2 land-masked marine significant wave height heatmap layer
 │   │   └── WindParticleLayer.ts# WebGL2 2,400-ribbon multi-altitude & Stacked 3D wind layer
 │   ├── nexrad/
@@ -153,6 +164,10 @@ baric/
 │   │   ├── airColumnPhysics.ts # 1000–500 hPa warm-nose/sleet/shear detector & Best Dry Window helper
 │   │   ├── marine.ts           # Open-Meteo Marine wave/SST grid + edge-cached NOAA NDBC buoys client
 │   │   ├── temperature.ts      # Viewport-adaptive Open-Meteo 2 m surface temperature grid & labels
+│   │   ├── frontsAndMetars.ts  # NOAA WPC surface fronts & AviationWeather.gov global METAR client
+│   │   ├── airQuality.ts       # Open-Meteo AQI/UV grid, EPA AirNow ground monitors & NOAA NDGD smoke plumes
+│   │   ├── precipAccum.ts      # 24h/72h QPE (MRMS + Open-Meteo) & Snow Depth (NOHRSC + Open-Meteo)
+│   │   ├── tropicalCyclones.ts # NOAA NHC active cyclones/cones/outlooks + global GDACS tracker
 │   │   ├── tripCorridor.ts     # OSRM routing + time-shifted drive corridor weather evaluator
 │   │   └── telemetry.ts        # Opt-outable zero-PII error beacons & baric-api health fetcher
 │   ├── styles/app.css          # Theme tokens & responsive desktop/mobile glass UI
@@ -193,6 +208,11 @@ baric/
 | `E` | Toggle Surface 2 m Temperature Gradient & microclimate labels |
 | `I` | Toggle Baric Isobars & `H`/`L` pressure centers |
 | `O` | Toggle Marine Wave Height, Swell Arrows & NOAA NDBC Buoys |
+| `G` | Toggle NOAA WPC Surface Weather Fronts |
+| `K` | Toggle Global Surface METARs & Flight Categories |
+| `Q` | Cycle Air Quality (AQI + EPA AirNow + Smoke) → UV Index → Off |
+| `R` | Cycle 24h Rainfall → 72h Rainfall → Ground Snow Depth → Off |
+| `H` | Toggle Active Tropical Cyclones & NHC 5-Day Cones |
 | `T` | Toggle NEXRAD Storm Tracks |
 | `L` | Toggle GOES GLM Lightning density |
 | `M` | Toggle Distance & Storm ETA ruler |
@@ -225,6 +245,7 @@ https://baric.app/#map=6.70/35.333/-97.278&3d=1&p=52&nerd=1&dome=KTLX&m=SRV&spli
 | `winter`, `flow`, `bloom`, `f` | `1\|0` | Winter precip types, 60 FPS Liquid Flow, Severe-Core Bloom, Future Radar (`+6h`) |
 | `dbz` | `0..50` (steps of `5`) | Nerd minimum-dBZ Core Filter threshold |
 | `wind`, `temp`, `iso`, `waves` | `0\|1\|10m\|850hPa\|250hPa\|stacked`, `1\|0`, `1\|0`, `1\|0` | Wind streamline layer/altitude (`stacked` enables `3d=1`), Surface 2 m Temp gradient, Baric Isobars, Marine Waves + Buoys |
+| `fronts`, `metars`, `aqi`, `accum`, `tropical` | `1\|0`, `1\|0`, `1\|uv`, `24h\|72h\|snow`, `1\|0` | NOAA WPC Weather Fronts, Global METARs, Air Quality (AirNow + Smoke) / UV Index, 24h/72h QPE & Snow Depth, Active Tropical Cyclones & NHC Cones |
 | `sat` | `off` \| `clouds` \| `ir` \| `geocolor` \| `vis` \| `wv` \| `night-fog` \| `convection` \| `fire` \| `airmass` | Satellite band / Pro RGB composite |
 | `alerts`, `tracks`, `ltg`, `spc`, `lsr`, `domes`, `rings` | `1\|0` | Warning polygons, storm tracks, GLM lightning, SPC Day 1*, LSRs*, radar domes, range rings (*auto-enables `pro=1`) |
 | `dome` | 3–5 char ICAO (e.g. `KLOT`, `TORD`) | Selects single-site US radar dome (auto-enables `pro=1`) |
@@ -284,7 +305,10 @@ All meteorological and cartographic feeds below are verified directly against `s
 | **NOAA / NSF Unidata Open Data (AWS S3)** | Raw WSR-88D NEXRAD Level II Archive2 binary volumes | `unidata-nexrad-level2.s3.amazonaws.com` |
 | **Environment and Climate Change Canada (ECCC)** | MSC GeoMet 1 km Rain (`RADAR_1KM_RRAI`) & Dual-Pol Surface Precip Type (`Radar_1km_SfcPrecipType`) WMS; Canada OGC weather warnings & watches | `geo.weather.gc.ca`, `api.weather.gc.ca` |
 | **Iowa Environmental Mesonet (IEM)** | NOAA HRRR 3 km reflectivity/precip-type tiles (`REFP`/`REFD`) & model init metadata, NEXRAD N0Q tiles, live NEXRAD storm attributes (`nexrad_attr.geojson`), 24h Local Storm Reports (`lsr.geojson`) | `mesonet.agron.iastate.edu` |
-| **National Weather Service & NOAA MapServer** | Active US warning polygons, radar station catalog, US point forecasts, SPC Day 1 Convective Outlooks | `api.weather.gov`, `mapservices.weather.noaa.gov` |
+| **National Weather Service & NOAA MapServer** | Active US warning polygons, radar station catalog, US point forecasts, SPC Day 1 Convective Outlooks, WPC Surface Weather Fronts, NOHRSC Snow Depth, NHC Tropical Cyclones & 5-Day Cones, NDGD Wildfire Smoke Forecast | `api.weather.gov`, `mapservices.weather.noaa.gov`, `services9.arcgis.com` |
+| **US EPA AirNow** | ~1,700 live US, Canada & Mexico ground air quality monitoring stations (`PM2.5`, `Ozone`, `PM10`) | `services.arcgis.com` (`Air_Now_Monitor_Data_Public`) |
+| **AviationWeather.gov (NOAA AWC)** | Global airport surface METARs, wind barbs, ceilings, visibility & flight categories | `aviationweather.gov` |
+| **GDACS (UN / European Commission)** | Global active tropical cyclone tracks & advisories outside NHC basins | `www.gdacs.org` |
 | **UW-Madison SSEC RealEarth** | Multi-constellation satellite tiles & scan catalog (NOAA GOES-19/18 ABI, JMA Himawari-9, EUMETSAT Meteosat-11, Global IR/WV/Vis), GOES-19/18 GLM Flash Extent Density, NOAA CPC CMORPH2 8 km global precip fallback | `realearth.ssec.wisc.edu` |
 | **Deutscher Wetterdienst (DWD)** | Germany / Central Europe WN-Produkt WMS radar (`dwd:WN-Produkt`) | `maps.dwd.de` |
 | **KNMI (Royal Netherlands Met. Institute)** | Netherlands / Benelux ADAGUC WMS radar (`RAD_NL25_PCP_CM`) | `geoservices.knmi.nl` |
