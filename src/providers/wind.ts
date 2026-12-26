@@ -39,7 +39,7 @@ export const WIND_ALTITUDES: Record<WindAltitude, WindAltitudeMeta> = {
   },
   stacked: {
     id: 'stacked',
-    shortLabel: '3D',
+    shortLabel: 'Shear',
     label: 'Stacked 3D Shear',
     approxHeight: 'SFC 10 m + Jet 250 hPa',
     colorMaxMs: 26,

@@ -1,4 +1,4 @@
-import { RotateCcw, Ruler, X } from 'lucide-react';
+import { ArrowLeftRight, RotateCcw, Ruler, X } from 'lucide-react';
 import {
   bearingDeg,
   classifyMeasureSteeringAlignment,
@@ -20,6 +20,7 @@ interface MeasureBarProps {
   steeringToDeg?: number | null;
   steeringTooltip?: string;
   onCycleSpeed: () => void;
+  onFlipDirection?: () => void;
   onReset: () => void;
   onClose: () => void;
 }
@@ -36,6 +37,7 @@ export function MeasureBar(props: MeasureBarProps) {
     steeringToDeg = null,
     steeringTooltip,
     onCycleSpeed,
+    onFlipDirection,
     onReset,
     onClose,
   } = props;
@@ -58,35 +60,48 @@ export function MeasureBar(props: MeasureBarProps) {
     <div className="measure-bar glass-pill" role="region" aria-label="Distance and storm ETA ruler">
       <Ruler size={14} className="measure-icon" aria-hidden="true" />
       {!origin ? (
-        <span className="measure-hint">Tap map to set origin point</span>
+        <span className="measure-hint">Select origin point A on the map</span>
       ) : !hasLine ? (
-        <span className="measure-hint">Tap destination for distance &amp; ETA</span>
+        <span className="measure-hint">Select destination B for distance &amp; storm ETA</span>
       ) : (
         <div className="measure-metrics">
           <strong className="measure-dist">{formatMeasureDistance(distKm, units)}</strong>
           <span className="measure-sep measure-brg-sep" aria-hidden="true">·</span>
           <span className="measure-brg">{formatMeasureBearing(brg)}</span>
           <span className="measure-sep" aria-hidden="true">·</span>
-          <span className="measure-eta">ETA {formatStormEta(distKm, speedKmh)}</span>
-          {alignment?.isMovingAway && (
+          {alignment?.isMovingAway ? (
             <span
               className="measure-away"
               title={`Storm steering opposes drawn A→B bearing by ${alignment.angleDiffDeg}°`}
             >
-              (moving away)
+              Moving away ({alignment.angleDiffDeg}° off-track)
             </span>
+          ) : (
+            <span className="measure-eta">ETA {formatStormEta(distKm, speedKmh)}</span>
           )}
           <button
             type="button"
             className={`measure-speed-chip ${isSteeringSpeed ? 'is-steering' : ''}`}
             onClick={onCycleSpeed}
-            title={steeringTooltip ?? 'Tap to cycle storm steering speed'}
+            title={steeringTooltip ?? 'Click to cycle storm steering speed presets'}
           >
-            @ {speedLabel}
+            @ {speedLabel} ↻
           </button>
         </div>
       )}
 
+      {points.length === 2 && onFlipDirection && (
+        <button
+          type="button"
+          className="icon-mini-btn measure-action-btn"
+          onClick={onFlipDirection}
+          aria-label="Flip measurement direction A to B"
+          title="Flip A ↔ B direction"
+        >
+          <ArrowLeftRight size={13} aria-hidden="true" />
+          <span className="show-mobile-lbl">Flip</span>
+        </button>
+      )}
       {origin && (
         <button
           type="button"

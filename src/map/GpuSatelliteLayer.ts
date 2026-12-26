@@ -254,6 +254,8 @@ export interface GpuSatelliteConfig {
   frames: TimelineFrame[];
   isPlaying: boolean;
   refreshBucket: number;
+  /** User multiplier (0.2..1.0) on top of the band's calibrated opacity. */
+  opacityScale?: number;
 }
 
 /**
@@ -850,7 +852,12 @@ export class GpuSatelliteLayer implements maplibregl.CustomLayerInterface {
 
     // Slightly soften satellite opacity when scrubbing into future forecast frames
     // so users clearly distinguish live observed clouds from HRRR forecast precipitation
-    const opacity = frameA.isFuture ? spec.opacity * 0.65 : spec.opacity;
+    const baseOpacity = frameA.isFuture ? spec.opacity * 0.65 : spec.opacity;
+    const scale =
+      typeof cfg.opacityScale === 'number' && Number.isFinite(cfg.opacityScale)
+        ? Math.max(0.15, Math.min(1.0, cfg.opacityScale))
+        : 1.0;
+    const opacity = baseOpacity * scale;
     gl.uniform1f(bundle.uOpacity, opacity);
 
     // Bind tiny 144-byte 6×6 upper-mid wind texture for 60 FPS wind-advected cloud morphing

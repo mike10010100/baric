@@ -65,6 +65,7 @@ export function CrossSectionPanel(props: CrossSectionPanelProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [terrainProfile, setTerrainProfile] = useState<TerrainProfileResult | null>(null);
   const [resizeTick, setResizeTick] = useState(0);
+  const [ceilingOverride, setCeilingOverride] = useState<'auto' | 'low' | 'high'>('auto');
   const [hoverInfo, setHoverInfo] = useState<{
     col: number;
     row: number;
@@ -73,10 +74,32 @@ export function CrossSectionPanel(props: CrossSectionPanelProps) {
     value: number | null;
   } | null>(null);
 
+  // Auto-scale RHI vertical ceiling for shallow winter/clear-air VCPs (max tilt <= 6.2 deg -> 8 km / ~26k ft)
+  const autoCeilingKm = useMemo(() => {
+    if (!volume || volume.tilts.length === 0) return 18;
+    let maxElev = 0;
+    for (const t of volume.tilts) {
+      if (t.elevationDeg > maxElev) maxElev = t.elevationDeg;
+    }
+    return maxElev > 0 && maxElev <= 6.2 ? 8 : 18;
+  }, [volume]);
+
+  const effectiveCeilingKm =
+    ceilingOverride === 'low' ? 8 : ceilingOverride === 'high' ? 18 : autoCeilingKm;
+
   const sliceData = useMemo(() => {
     if (!active || !station || !volume || !baseline) return null;
-    return computeCrossSection(station, volume, moment, baseline, stormMotion);
-  }, [active, station, volume, moment, baseline, stormMotion]);
+    return computeCrossSection(
+      station,
+      volume,
+      moment,
+      baseline,
+      stormMotion,
+      220,
+      108,
+      effectiveCeilingKm,
+    );
+  }, [active, station, volume, moment, baseline, stormMotion, effectiveCeilingKm]);
 
   const latestSliceRef = useRef(sliceData);
   latestSliceRef.current = sliceData;
@@ -301,11 +324,15 @@ export function CrossSectionPanel(props: CrossSectionPanelProps) {
       }
     }
 
-    // Horizontal altitude gridlines & left Y-axis labels
+    // Horizontal altitude gridlines & left Y-axis labels (adaptive for 8 km shallow vs 18 km deep VCPs)
     const altStepsKm =
-      units === 'imperial'
-        ? [0, 3.048, 6.096, 9.144, 12.192, 15.24, 18.288] // 0..60 kft
-        : [0, 3, 6, 9, 12, 15, 18];
+      safeMaxAlt <= 10
+        ? units === 'imperial'
+          ? [0, 1.524, 3.048, 4.572, 6.096, 7.62] // 0..25 kft in 5k steps
+          : [0, 2, 4, 6, 8]
+        : units === 'imperial'
+          ? [0, 3.048, 6.096, 9.144, 12.192, 15.24, 18.288] // 0..60 kft
+          : [0, 3, 6, 9, 12, 15, 18];
     ctx.font = '500 9.5px "JetBrains Mono", monospace';
     ctx.textAlign = 'right';
     ctx.textBaseline = 'middle';
@@ -517,6 +544,22 @@ export function CrossSectionPanel(props: CrossSectionPanelProps) {
               </button>
             ))}
           </div>
+          <button
+            type="button"
+            className="rhi-action-pill"
+            onClick={() =>
+              setCeilingOverride(effectiveCeilingKm <= 10 ? 'high' : 'low')
+            }
+            title="Toggle vertical altitude ceiling between shallow (26k ft / 8 km) and deep convective (60k ft / 18 km)"
+          >
+            <span>
+              {units === 'imperial'
+                ? effectiveCeilingKm <= 10
+                  ? '26k ft'
+                  : '60k ft'
+                : `${effectiveCeilingKm} km`}
+            </span>
+          </button>
           <button
             type="button"
             className="rhi-action-pill"

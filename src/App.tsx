@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Compass, X, Zap } from 'lucide-react';
 import { AlertCenterPanel } from './components/AlertCenterPanel';
 import { AlertDialog } from './components/AlertDialog';
 import { CrossSectionPanel } from './components/CrossSectionPanel';
@@ -191,6 +192,54 @@ function isCompactViewport(): boolean {
   return window.matchMedia?.('(max-width: 820px)').matches ?? false;
 }
 
+function firstGeoPoint(geom: GeoJSON.Geometry): [number, number] | null {
+  if (!geom) return null;
+  if (geom.type === 'Point') return [geom.coordinates[0], geom.coordinates[1]];
+  if (geom.type === 'Polygon') {
+    const pt = geom.coordinates[0]?.[0];
+    return pt ? [pt[0], pt[1]] : null;
+  }
+  if (geom.type === 'MultiPolygon') {
+    const pt = geom.coordinates[0]?.[0]?.[0];
+    return pt ? [pt[0], pt[1]] : null;
+  }
+  if (geom.type === 'LineString') {
+    const pt = geom.coordinates[0];
+    return pt ? [pt[0], pt[1]] : null;
+  }
+  return null;
+}
+
+function alertMatchesRegion(alert: WeatherAlertFeature, regionId: string): boolean {
+  if (regionId === 'global') return true;
+  const pt = firstGeoPoint(alert.geometry);
+  if (!pt) return regionId === 'north-america';
+  const [lon, lat] = pt;
+  switch (regionId) {
+    case 'europe':
+      return lon >= -25 && lon <= 45 && lat >= 34 && lat <= 75;
+    case 'japan':
+      return lon >= 118 && lon <= 156 && lat >= 18 && lat <= 50;
+    case 'alaska':
+      return lon <= -129 && lat >= 51;
+    case 'hawaii':
+      return lon >= -163 && lon <= -153 && lat >= 17 && lat <= 24;
+    case 'caribbean':
+      return lon >= -76 && lon <= -59 && lat >= 12 && lat <= 23;
+    case 'canada':
+      return (
+        alert.senderName.toLowerCase().includes('canada') ||
+        alert.senderName.toLowerCase().includes('eccc') ||
+        (lon >= -142 && lon <= -50 && lat >= 49)
+      );
+    case 'us-conus':
+      return lon >= -128 && lon <= -64 && lat >= 23 && lat <= 50;
+    case 'north-america':
+    default:
+      return lon <= -45 && lat >= 10;
+  }
+}
+
 export function App() {
   // Appearance & theme (per modern-web-guidance/dark-mode-toggle)
   const [colorSchemePref, setColorSchemePref] = useState<ColorSchemePreference>(
@@ -258,6 +307,7 @@ export function App() {
   );
   const [palette, setPalette] = useState<PaletteId>(initialUrl.palette ?? 'atmospheric');
   const [radarOpacity, setRadarOpacity] = useState(0.85);
+  const [cloudOpacity, setCloudOpacity] = useState(1.0);
   const [smoothRadar, setSmoothRadar] = useState(true);
   const [activeRegionId, setActiveRegionId] = useState<string>(
     initialUrl.compositeMode === 'europe-beta'
@@ -407,6 +457,7 @@ export function App() {
     initialUrl.volExaggeration ?? 2.2,
   );
   const [volDensity, setVolDensity] = useState<number>(initialUrl.volDensity ?? 1.1);
+  const vol3dAutoEnabled3DRef = useRef(false);
   const dualPaneSyncBusRef = useRef(createDualPaneSyncBus());
   const [tdwrProduct, setTdwrProduct] = useState<TdwrProduct>(
     initialUrl.tdwrProduct ?? 'bref1',
@@ -755,8 +806,12 @@ export function App() {
     setFutureEnabled((prev) => {
       const next = !prev;
       if (next) {
-        // Immediately pre-warm optical-flow nowcast & HRRR tiles off-thread so Play transitions smoothly!
+        // Immediately pre-warm optical-flow nowcast & HRRR tiles off-thread and step onto +15m
+        // when paused at LIVE so Future Radar is visibly active right away!
         setLoopPrimed(true);
+        setActiveFrameIndex((idx) =>
+          idx >= observedFrames.length - 1 ? observedFrames.length : idx,
+        );
       } else {
         setActiveFrameIndex((idx) => Math.min(idx, Math.max(0, observedFrames.length - 1)));
       }
@@ -1008,6 +1063,7 @@ export function App() {
     if (scans.length === 0) return;
     const clamped = Math.max(0, Math.min(scans.length - 1, idx));
     setIsPlaying(false);
+    setTelemetry(null);
     setLevel2ActiveIndex(clamped);
     const targetScan = scans[clamped];
     if (targetScan && !level2VolumesRef.current[targetScan.key] && workerRef.current) {
@@ -1035,6 +1091,36 @@ export function App() {
     setCanadaLoopPrimed(true);
   }, [isPlaying, isSingleWsr, frames.length]);
 
+  const handleExitPro = useCallback(() => {
+    setIsPlaying(false);
+    setMinDbz(0);
+    setStormBloom(false);
+    setSelectedStation(null);
+    requestIdRef.current++;
+    workerRef.current?.postMessage({ type: 'cancel' } satisfies WorkerRequest);
+    pendingDeepLinkTiltRef.current = null;
+    setLevel2Volumes({});
+    setLevel2Scans([]);
+    setLevel2ActiveIndex(0);
+    setLevel2LoadingScanKey(null);
+    setLevel2Status(null);
+    setLevel2Error(null);
+    setSplitView(false);
+    setVolumetric3D(false);
+    if (vol3dAutoEnabled3DRef.current) {
+      vol3dAutoEnabled3DRef.current = false;
+      setView3D(false);
+    }
+    setRhiMode(false);
+    setRhiBaseline(null);
+    setRhiPoints([]);
+    setRhiPreview(null);
+    setRhiHoverCoord(null);
+    setTelemetry(null);
+    setProMode(false);
+    setProPanelOpen(false);
+  }, []);
+
   const handleTogglePro = useCallback(() => {
     if (!proMode) {
       setProMode(true);
@@ -1042,11 +1128,9 @@ export function App() {
     } else if (!proPanelOpen) {
       setProPanelOpen(true);
     } else {
-      setIsPlaying(false);
-      setProMode(false);
-      setProPanelOpen(false);
+      handleExitPro();
     }
-  }, [proMode, proPanelOpen]);
+  }, [proMode, proPanelOpen, handleExitPro]);
 
   // Mirror live NEXRAD storm-cell vectors into shared steering flow engine (PR 1–5 fusion)
   useEffect(() => {
@@ -1083,6 +1167,7 @@ export function App() {
   }, [selectedStation, stormTracksBundle, steeringTick, stormMotion.source]);
 
   const handleToggleSplitView = useCallback(() => {
+    setTelemetry(null);
     setSplitView((prev) => {
       const next = !prev;
       if (next) {
@@ -1093,18 +1178,27 @@ export function App() {
               : 'REF'
             : cur,
         );
-        if (isCompactViewport()) setProPanelOpen(false);
+        // Auto-collapse Pro Controls drawer on standard desktop/laptop & mobile widths
+        // so both Split View panes remain completely unobstructed.
+        if (window.innerWidth < 1680) setProPanelOpen(false);
       }
       return next;
     });
   }, [selectedMoment]);
 
   const handleToggleVolumetric3D = useCallback(() => {
+    setTelemetry(null);
     setVolumetric3D((prev) => {
       const next = !prev;
       if (next) {
-        setView3D(true);
+        setView3D((was3D) => {
+          if (!was3D) vol3dAutoEnabled3DRef.current = true;
+          return true;
+        });
         if (isCompactViewport()) setProPanelOpen(false);
+      } else if (vol3dAutoEnabled3DRef.current) {
+        vol3dAutoEnabled3DRef.current = false;
+        setView3D(false);
       }
       return next;
     });
@@ -1172,19 +1266,6 @@ export function App() {
     setStormMotion({ fromDeg: 245, speedKt: 30, source: 'default' });
   }, [selectedStation]);
 
-  const handleExitPro = useCallback(() => {
-    setIsPlaying(false);
-    setSplitView(false);
-    setVolumetric3D(false);
-    setRhiMode(false);
-    setRhiBaseline(null);
-    setRhiPoints([]);
-    setRhiPreview(null);
-    setRhiHoverCoord(null);
-    setProMode(false);
-    setProPanelOpen(false);
-  }, []);
-
   // Global keyboard shortcuts (Space = play/pause, Arrows = step, P = Pro, Esc = dismiss drawer)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -1233,12 +1314,17 @@ export function App() {
       // Do not intercept map shortcuts while a modal dialog, popover, menu, or ARIA widget is active
       if (activeAlert || alertCenterOpen || hasOpenBlockingOverlay()) return;
       if (
-        targetEl?.closest('[role="radiogroup"], [role="menu"], [role="listbox"], [role="combobox"], [role="slider"]')
+        targetEl instanceof Element &&
+        targetEl.closest(
+          '[role="radiogroup"], [role="menu"], [role="listbox"], [role="combobox"], [role="slider"], [role="tablist"]',
+        )
       ) {
         return;
       }
 
-      const isMapCanvasFocused = Boolean(targetEl?.classList?.contains('maplibregl-canvas'));
+      const isMapCanvasFocused = Boolean(
+        targetEl instanceof Element && targetEl.classList.contains('maplibregl-canvas'),
+      );
 
       if (e.code === 'Space') {
         // Preserve native keyboard activation when focus is on a button, link, or disclosure summary
@@ -1373,6 +1459,7 @@ export function App() {
       urlDirtyRef.current = true;
       setSelectedStation(station);
       setIsPlaying(false);
+      setTelemetry(null);
       // Reset SRV storm motion when entering/switching domes so manual vectors never leak across stations
       if (!station) {
         setStormMotion({ fromDeg: 245, speedKt: 30, source: 'default' });
@@ -1692,6 +1779,7 @@ export function App() {
     userInteractedCameraRef.current = true;
     urlDirtyRef.current = true;
     setActiveRegionId(region.id);
+    setTelemetry(null);
     if (region.id === 'japan' || region.id === 'global') {
       void fetchJmaTargetTimes();
     }
@@ -1840,6 +1928,13 @@ export function App() {
 
   const handleRemoveSavedLocation = useCallback((id: string) => {
     setSavedLocations((prev) => removeSavedLocationFromList(prev, id));
+  }, []);
+
+  const handleAddWatchedPlace = useCallback((place: { name: string; lat: number; lon: number }) => {
+    setSavedLocations((prev) => {
+      if (findMatchingSavedLocation(prev, place.lat, place.lon)) return prev;
+      return toggleSavedLocationInList(prev, place).next;
+    });
   }, []);
 
   const handleUpdateAlertRules = useCallback((patch: Partial<AlertWatchdogRules>) => {
@@ -1997,8 +2092,13 @@ export function App() {
   );
 
   const headlineWatchdog = useMemo(
-    () => pickHeadlineAlert(watchedStatuses),
-    [watchedStatuses],
+    () => pickHeadlineAlert(watchedStatuses, alertRules),
+    [watchedStatuses, alertRules],
+  );
+
+  const regionAlertsCount = useMemo(
+    () => alertsList.filter((a) => alertMatchesRegion(a, activeRegionId)).length,
+    [alertsList, activeRegionId],
   );
 
   const handleCloseAlertCenter = useCallback(() => {
@@ -2070,6 +2170,12 @@ export function App() {
     }
     opts.push(
       {
+        kmh: 32.2,
+        label: units === 'imperial' ? '20 mph' : '30 km/h',
+        isSteering: false,
+        steeringToDeg: null,
+      },
+      {
         kmh: 56.3,
         label: units === 'imperial' ? '35 mph' : '55 km/h',
         isSteering: false,
@@ -2078,12 +2184,6 @@ export function App() {
       {
         kmh: 80.5,
         label: units === 'imperial' ? '50 mph' : '80 km/h',
-        isSteering: false,
-        steeringToDeg: null,
-      },
-      {
-        kmh: 32.2,
-        label: units === 'imperial' ? '20 mph' : '30 km/h',
         isSteering: false,
         steeringToDeg: null,
       },
@@ -2108,6 +2208,13 @@ export function App() {
       }
       return `${selectedStation.id} · NEXRAD L2`;
     }
+    if (compositeMode === 'unified') {
+      if (activeRegionId === 'europe') return 'Europe · DWD · KNMI · FMI';
+      if (activeRegionId === 'japan') return 'Japan · JMA 250 m Live';
+      if (activeRegionId === 'canada') return 'Canada · ECCC 1 km Live';
+      if (activeRegionId === 'global') return 'Global · Radar + Sat Live';
+      return 'N. America · NEXRAD · ECCC';
+    }
     const labels: Record<CompositeMode, string> = {
       unified: 'Global · Radar + Sat Live',
       'canada-eccc': 'Canada · ECCC 1 km',
@@ -2130,6 +2237,7 @@ export function App() {
     splitViewActive,
     selectedElevationDeg,
     compositeMode,
+    activeRegionId,
   ]);
 
   return (
@@ -2142,7 +2250,10 @@ export function App() {
     >
       <TopBar
         view3D={view3D}
-        onToggle3D={() => setView3D((v) => !v)}
+        onToggle3D={() => {
+          vol3dAutoEnabled3DRef.current = false;
+          setView3D((v) => !v);
+        }}
         terrainExaggeration={terrainExaggeration}
         onCycleTerrainExaggeration={handleCycleTerrainExaggeration}
         buildings3D={buildings3D}
@@ -2166,7 +2277,7 @@ export function App() {
         onLocateMe={handleLocateMe}
         hasUserLocation={Boolean(userLocation)}
         locating={locating}
-        alertsCount={alertsList.length}
+        alertsCount={regionAlertsCount}
         alertsEnabled={overlays.nwsAlerts}
         onToggleAlerts={() =>
           setOverlays((o) => ({ ...o, nwsAlerts: !o.nwsAlerts }))
@@ -2185,7 +2296,7 @@ export function App() {
         isobarsEnabled={isobarsEnabled}
         onToggleIsobars={() => setIsobarsEnabled((v) => !v)}
         colorSchemePref={colorSchemePref}
-        resolvedTheme={resolvedTheme}
+        systemPrefersDark={systemDark}
         onChangeColorScheme={setColorSchemePref}
         basemap={basemap}
         basemapLoading={basemapLoading}
@@ -2198,6 +2309,8 @@ export function App() {
         onChangePalette={setPalette}
         radarOpacity={radarOpacity}
         onChangeOpacity={setRadarOpacity}
+        cloudOpacity={cloudOpacity}
+        onChangeCloudOpacity={setCloudOpacity}
         smoothRadar={smoothRadar}
         onToggleSmooth={() => setSmoothRadar((s) => !s)}
         winterPrecip={winterPrecip}
@@ -2245,6 +2358,7 @@ export function App() {
           winterPrecip={winterPrecip}
           palette={palette}
           radarOpacity={radarOpacity}
+          cloudOpacity={cloudOpacity}
           smoothRadar={smoothRadar}
           frames={frames}
           activeFrameIndex={activeFrameIndex}
@@ -2299,6 +2413,7 @@ export function App() {
           selectedPin={selectedPin}
           userLocation={userLocation}
           measureMode={measureMode}
+          onToggleMeasureMode={handleToggleMeasureMode}
           measurePoints={measurePoints}
           measurePreview={measurePreview}
           onMeasureClick={handleMeasureClick}
@@ -2365,6 +2480,46 @@ export function App() {
         )}
       </div>
 
+      {(overlays.stormTracks || overlays.lightning) && (
+        <div className="active-overlay-pills" role="region" aria-label="Active severe map overlays">
+          {overlays.stormTracks && (
+            <div className="active-overlay-pill glass-pill">
+              <Compass size={12} className="accent" aria-hidden="true" />
+              <span>
+                Storm Tracks ·{' '}
+                {stormTracksBundle
+                  ? `${stormTracksBundle.cells.length} cell${stormTracksBundle.cells.length === 1 ? '' : 's'}`
+                  : 'Syncing…'}
+              </span>
+              <button
+                type="button"
+                className="overlay-pill-close"
+                onClick={() => setOverlays((o) => ({ ...o, stormTracks: false }))}
+                aria-label="Hide NEXRAD Storm Tracks overlay"
+                title="Hide Storm Tracks (T)"
+              >
+                <X size={11} aria-hidden="true" />
+              </button>
+            </div>
+          )}
+          {overlays.lightning && (
+            <div className="active-overlay-pill glass-pill is-lightning">
+              <Zap size={12} aria-hidden="true" />
+              <span>GLM Lightning Live</span>
+              <button
+                type="button"
+                className="overlay-pill-close"
+                onClick={() => setOverlays((o) => ({ ...o, lightning: false }))}
+                aria-label="Hide GOES GLM Lightning overlay"
+                title="Hide GLM Lightning (L)"
+              >
+                <X size={11} aria-hidden="true" />
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
       <MeasureBar
         active={measureMode}
         points={measurePoints}
@@ -2376,6 +2531,9 @@ export function App() {
         steeringToDeg={activeMeasureSpeed.steeringToDeg}
         steeringTooltip={activeMeasureSpeed.tooltip}
         onCycleSpeed={() => setMeasureSpeedPresetIdx((i) => i + 1)}
+        onFlipDirection={() =>
+          setMeasurePoints((prev) => (prev.length === 2 ? [prev[1], prev[0]] : prev))
+        }
         onReset={() => {
           setMeasurePoints([]);
           setMeasurePreview(null);
@@ -2478,7 +2636,10 @@ export function App() {
             }
           }}
           selectedMoment={selectedMoment}
-          onSelectMoment={setSelectedMoment}
+          onSelectMoment={(m) => {
+            setTelemetry(null);
+            setSelectedMoment(m);
+          }}
           selectedElevationDeg={selectedElevationDeg}
           onSelectElevationDeg={setSelectedElevationDeg}
           splitView={splitViewActive}
@@ -2593,6 +2754,7 @@ export function App() {
         onPrimeLoop={handlePrimeLoop}
         onChangeIndex={(idx) => {
           setIsPlaying(false);
+          setTelemetry(null);
           setLoopPrimed(true);
           setCanadaLoopPrimed(true);
           setActiveFrameIndex(idx);
@@ -2614,6 +2776,8 @@ export function App() {
         palette={palette}
         compositeMode={compositeMode}
         winterPrecip={winterPrecip}
+        windEnabled={windEnabled}
+        windAltitude={windAltitude}
         proMode={proMode}
         selectedStation={selectedStation}
         selectedMoment={selectedMoment}
@@ -2666,6 +2830,7 @@ export function App() {
         selectedSpotName={pointWeather?.placeName ?? null}
         onPinSelectedSpot={handleToggleSaveCurrentPin}
         onFlyToPlace={handleFlyToWatchedPlace}
+        onAddWatchedPlace={handleAddWatchedPlace}
         onRemoveSavedLocation={handleRemoveSavedLocation}
         onOpenOfficialAlert={(a) => {
           setAlertCenterOpen(false);

@@ -6,6 +6,7 @@ import {
   Pause,
   Play,
   RefreshCw,
+  RotateCcw,
   Sparkles,
 } from 'lucide-react';
 import {
@@ -23,6 +24,7 @@ import type {
   RadarStation,
   SingleSiteProduct,
   TimelineFrame,
+  WindAltitude,
 } from '../types/radar';
 
 interface TimelineDockProps {
@@ -43,6 +45,8 @@ interface TimelineDockProps {
   palette: PaletteId;
   compositeMode: CompositeMode;
   winterPrecip: boolean;
+  windEnabled?: boolean;
+  windAltitude?: WindAltitude;
   proMode: boolean;
   selectedStation: RadarStation | null;
   selectedMoment: SingleSiteProduct;
@@ -78,6 +82,8 @@ export function TimelineDock(props: TimelineDockProps) {
     palette,
     compositeMode,
     winterPrecip,
+    windEnabled = false,
+    windAltitude = '10m',
     proMode,
     selectedStation,
     selectedMoment,
@@ -144,6 +150,16 @@ export function TimelineDock(props: TimelineDockProps) {
     : !isSingleWsr &&
       !isPlaying &&
       (radarQuality === 'loading' || radarQuality === 'sharpening');
+  const playDisabled = useLevel2Timeline && level2ReadyIndices.length < 2;
+  const targetLiveIdx = useLevel2Timeline ? Math.max(0, level2Scans.length - 1) : liveIndex;
+  const isAtLive = useLevel2Timeline
+    ? currentIdx === level2Scans.length - 1
+    : Boolean(activeFrame?.isLive);
+  const nowMarkerPct =
+    futureEnabled && !useLevel2Timeline && maxIdx > 0
+      ? (liveIndex / maxIdx) * 100
+      : null;
+  const showWindShearLegend = windEnabled && windAltitude === 'stacked';
 
   const handleSelectIdx = (nextIdx: number) => {
     if (useLevel2Timeline) {
@@ -193,15 +209,24 @@ export function TimelineDock(props: TimelineDockProps) {
           <button
             type="button"
             className="play-btn"
+            disabled={playDisabled}
             onClick={onTogglePlay}
-            aria-label={isPlaying ? 'Pause radar loop' : 'Play radar loop'}
+            aria-label={
+              playDisabled
+                ? 'Buffering Level II scans before playback'
+                : isPlaying
+                  ? 'Pause radar loop'
+                  : 'Play radar loop'
+            }
             title={
               useLevel2Timeline
-                ? isBuffering
-                  ? `Buffering ${selectedStation?.id} Level II loop (${level2ReadyIndices.length}/${level2Scans.length})…`
-                  : isPlaying
-                    ? 'Pause Level II polar loop (Space)'
-                    : `Play ${selectedStation?.id} 60 FPS Level II loop (Space)`
+                ? playDisabled
+                  ? `Buffering ${selectedStation?.id} Level II scans (${level2ReadyIndices.length}/${level2Scans.length})…`
+                  : isBuffering
+                    ? `Buffering ${selectedStation?.id} Level II loop (${level2ReadyIndices.length}/${level2Scans.length})…`
+                    : isPlaying
+                      ? 'Pause Level II polar loop (Space)'
+                      : `Play ${selectedStation?.id} 60 FPS Level II loop (Space)`
                 : isBuffering
                   ? `Buffering radar frames (${readyCount}/${frames.length})…`
                   : isPlaying
@@ -296,6 +321,15 @@ export function TimelineDock(props: TimelineDockProps) {
                   />
                 ))}
           </div>
+          {nowMarkerPct !== null && (
+            <span
+              className="timeline-now-tag"
+              style={{ left: `${nowMarkerPct}%` }}
+              aria-hidden="true"
+            >
+              NOW
+            </span>
+          )}
         </div>
 
         {/* Timestamp, status pills, Future Radar toggle & speed */}
@@ -327,7 +361,16 @@ export function TimelineDock(props: TimelineDockProps) {
                   </>
                 ) : (
                   <>
-                    <span className="delta-pill">-{minsDelta}m</span>
+                    <button
+                      type="button"
+                      className="delta-pill is-jump-live"
+                      onClick={() => handleSelectIdx(targetLiveIdx)}
+                      title="Jump back to latest LIVE scan"
+                      aria-label={`-${minsDelta} minutes behind live. Activate to jump to LIVE`}
+                    >
+                      <span>-{minsDelta}m</span>
+                      <RotateCcw size={9} aria-hidden="true" />
+                    </button>
                     <span
                       className="quality-pill is-hd"
                       title={`${level2Scans.length} NEXRAD Level II volume scans cached for 60 FPS playback`}
@@ -342,30 +385,51 @@ export function TimelineDock(props: TimelineDockProps) {
                   {readyCount}/{frames.length}
                 </span>
               ) : isForecastFrame && activeFrame?.kind === 'nowcast' && activeFrame.hrrrBlendWeight ? (
-                <span
-                  className="forecast-pill is-blend"
-                  title={`Smooth Forecast Blend: ${Math.round((1 - activeFrame.hrrrBlendWeight) * 100)}% Guided Optical Flow + ${Math.round(activeFrame.hrrrBlendWeight * 100)}% NOAA HRRR${hrrrRunShort ? ` (${hrrrRunShort} run)` : ''}`}
+                <button
+                  type="button"
+                  className="forecast-pill is-blend is-jump-live"
+                  onClick={() => handleSelectIdx(targetLiveIdx)}
+                  title={`Smooth Forecast Blend (${Math.round((1 - activeFrame.hrrrBlendWeight) * 100)}% Flow + ${Math.round(activeFrame.hrrrBlendWeight * 100)}% NOAA HRRR${hrrrRunShort ? `, ${hrrrRunShort} run` : ''}) — click to jump back to LIVE`}
+                  aria-label={`Forecast blend ${forecastDeltaLabel}. Activate to jump back to LIVE`}
                 >
-                  BLEND {forecastDeltaLabel}
-                </span>
+                  <span>BLEND {forecastDeltaLabel}</span>
+                  <RotateCcw size={9} aria-hidden="true" />
+                </button>
               ) : isForecastFrame && activeFrame?.kind === 'nowcast' ? (
-                <span
-                  className="forecast-pill is-nowcast"
-                  title="Steering-Guided Optical-Flow Nowcast extrapolated directly from live radar scans"
+                <button
+                  type="button"
+                  className="forecast-pill is-nowcast is-jump-live"
+                  onClick={() => handleSelectIdx(targetLiveIdx)}
+                  title="Steering-Guided Optical-Flow Nowcast — click to jump back to LIVE"
+                  aria-label={`Optical flow forecast ${forecastDeltaLabel}. Activate to jump back to LIVE`}
                 >
-                  FLOW {forecastDeltaLabel}
-                </span>
+                  <span>FLOW {forecastDeltaLabel}</span>
+                  <RotateCcw size={9} aria-hidden="true" />
+                </button>
               ) : isForecastFrame && activeFrame?.kind === 'hrrr' ? (
-                <span
-                  className="forecast-pill is-hrrr"
-                  title={`NOAA HRRR 3 km Physics-Model Forecast${hrrrRunShort ? ` (${hrrrRunShort} run)` : ''}`}
+                <button
+                  type="button"
+                  className="forecast-pill is-hrrr is-jump-live"
+                  onClick={() => handleSelectIdx(targetLiveIdx)}
+                  title={`NOAA HRRR 3 km Physics-Model Forecast${hrrrRunShort ? ` (${hrrrRunShort} run)` : ''} — click to jump back to LIVE`}
+                  aria-label={`HRRR forecast ${forecastDeltaLabel}. Activate to jump back to LIVE`}
                 >
-                  HRRR {forecastDeltaLabel}
-                </span>
-              ) : activeFrame?.isLive && !isSingleWsr ? (
+                  <span>HRRR {forecastDeltaLabel}</span>
+                  <RotateCcw size={9} aria-hidden="true" />
+                </button>
+              ) : isAtLive && !isSingleWsr ? (
                 <span className="live-pill">LIVE</span>
               ) : (
-                <span className="delta-pill">-{minsDelta}m</span>
+                <button
+                  type="button"
+                  className="delta-pill is-jump-live"
+                  onClick={() => handleSelectIdx(targetLiveIdx)}
+                  title="Jump back to LIVE radar"
+                  aria-label={`-${minsDelta} minutes behind live. Activate to jump to LIVE`}
+                >
+                  <span>-{minsDelta}m</span>
+                  <RotateCcw size={9} aria-hidden="true" />
+                </button>
               )}
               {!isSingleWsr && !isBuffering && !isForecastFrame && (
                 <span
@@ -520,6 +584,17 @@ export function TimelineDock(props: TimelineDockProps) {
           </>
         )}
       </div>
+      {showWindShearLegend && (
+        <div className="wind-shear-legend" aria-label="3D wind shear altitude key">
+          <span className="shear-key-title">3D Shear</span>
+          <span className="shear-key-item">
+            <i style={{ background: '#38bdf8' }} /> 10m Surface
+          </span>
+          <span className="shear-key-item">
+            <i style={{ background: 'linear-gradient(90deg, #facc15, #f43f5e)' }} /> 250 hPa Jet
+          </span>
+        </div>
+      )}
     </section>
   );
 }

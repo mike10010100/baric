@@ -396,10 +396,12 @@ async function fetchAndGradeVectorStyle(
           paint['text-color'] = '#dde8f6';
           paint['text-halo-color'] = 'rgba(7, 13, 25, 0.94)';
           paint['text-halo-width'] = 1.6;
-        } else if (
-          (id === 'place_state' || id.startsWith('place_country')) &&
-          layer.type === 'symbol'
-        ) {
+        } else if (id === 'place_state' && layer.type === 'symbol') {
+          layer.minzoom = Math.max(layer.minzoom ?? 0, 4.5);
+          paint['text-color'] = '#9ab1ce';
+          paint['text-halo-color'] = 'rgba(7, 13, 25, 0.88)';
+          paint['text-halo-width'] = 1.4;
+        } else if (id.startsWith('place_country') && layer.type === 'symbol') {
           paint['text-color'] = '#9ab1ce';
           paint['text-halo-color'] = 'rgba(7, 13, 25, 0.88)';
           paint['text-halo-width'] = 1.4;
@@ -423,6 +425,8 @@ async function fetchAndGradeVectorStyle(
           }
         } else if (id.includes('waterway') && layer.type === 'line') {
           paint['line-color'] = '#aecce9';
+        } else if (id === 'place_state' && layer.type === 'symbol') {
+          layer.minzoom = Math.max(layer.minzoom ?? 0, 4.5);
         } else if (id.includes('boundary_2') && layer.type === 'line') {
           paint['line-color'] = 'rgba(51, 65, 85, 0.45)';
         } else if (id.includes('boundary') && layer.type === 'line') {
@@ -690,10 +694,12 @@ async function fetchAndBuildSatelliteHybridStyle(
       paint['text-color'] = '#f8fbff';
       paint['text-halo-color'] = 'rgba(4, 9, 20, 0.96)';
       paint['text-halo-width'] = 1.9;
-    } else if (
-      (id === 'place_state' || id.startsWith('place_country')) &&
-      layer.type === 'symbol'
-    ) {
+    } else if (id === 'place_state' && layer.type === 'symbol') {
+      layer.minzoom = Math.max(layer.minzoom ?? 0, 4.5);
+      paint['text-color'] = '#dce9f9';
+      paint['text-halo-color'] = 'rgba(4, 9, 20, 0.92)';
+      paint['text-halo-width'] = 1.7;
+    } else if (id.startsWith('place_country') && layer.type === 'symbol') {
       paint['text-color'] = '#dce9f9';
       paint['text-halo-color'] = 'rgba(4, 9, 20, 0.92)';
       paint['text-halo-width'] = 1.7;

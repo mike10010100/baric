@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { Ruler, X } from 'lucide-react';
 import * as maplibregl from 'maplibre-gl';
 import maplibreWorkerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url';
 import 'maplibre-gl/dist/maplibre-gl.css';
@@ -114,6 +115,7 @@ interface RadarMapProps {
   winterPrecip: boolean;
   palette: PaletteId;
   radarOpacity: number;
+  cloudOpacity?: number;
   smoothRadar: boolean;
   frames: TimelineFrame[];
   activeFrameIndex: number;
@@ -168,6 +170,7 @@ interface RadarMapProps {
   selectedPin: { lat: number; lon: number } | null;
   userLocation: { lat: number; lon: number } | null;
   measureMode: boolean;
+  onToggleMeasureMode?: () => void;
   measurePoints: MeasurePoint[];
   measurePreview: MeasurePoint | null;
   onMeasureClick?: (pt: MeasurePoint) => void;
@@ -242,6 +245,7 @@ const MEASURE_LINE_CASING = 'baric-measure-line-casing';
 const MEASURE_LINE_LAYER = 'baric-measure-line';
 const MEASURE_PTS_SOURCE = 'baric-measure-pts-src';
 const MEASURE_PTS_LAYER = 'baric-measure-pts';
+const MEASURE_PTS_LABEL = 'baric-measure-pts-label';
 const RHI_LINE_SOURCE = 'baric-rhi-line-src';
 const RHI_LINE_CASING = 'baric-rhi-line-casing';
 const RHI_LINE_LAYER = 'baric-rhi-line';
@@ -324,6 +328,7 @@ export function RadarMap(props: RadarMapProps) {
     winterPrecip,
     palette,
     radarOpacity,
+    cloudOpacity = 1,
     smoothRadar,
     frames,
     activeFrameIndex,
@@ -372,6 +377,7 @@ export function RadarMap(props: RadarMapProps) {
     selectedPin,
     userLocation,
     measureMode,
+    onToggleMeasureMode,
     measurePoints,
     measurePreview,
     cameraCommand,
@@ -383,6 +389,15 @@ export function RadarMap(props: RadarMapProps) {
   const compassNeedleRef = useRef<SVGGElement | null>(null);
   const [isRotated, setIsRotated] = useState(false);
   const [isPitched, setIsPitched] = useState(false);
+  const [alertHoverTip, setAlertHoverTip] = useState<{
+    x: number;
+    y: number;
+    event: string;
+    severity: string;
+    color: string;
+  } | null>(null);
+  const [show3DHint, setShow3DHint] = useState(false);
+  const hintTimerRef = useRef<number | null>(null);
   const prevView3DRef = useRef(view3D);
   const pitchLockTimerRef = useRef<number | null>(null);
   const prevBasemapRef = useRef<BasemapStyle>(basemap);
@@ -630,8 +645,9 @@ export function RadarMap(props: RadarMapProps) {
       }
       if ((cur.rhiMode && !cur.rhiBaseline) || cur.measureMode) {
         map.getCanvas().style.cursor = 'crosshair';
+        setAlertHoverTip((prev) => (prev ? null : prev));
       } else {
-        // Pointer styling on interactive features
+        // Pointer styling on interactive features + lightweight hover tooltip on alert polygons
         const interactiveLayers: string[] = [];
         if (cur.overlays.stormTracks && map.getLayer(STORM_CELLS_DOT)) {
           interactiveLayers.push(STORM_CELLS_DOT, STORM_CELLS_HALO);
@@ -643,8 +659,32 @@ export function RadarMap(props: RadarMapProps) {
         if (interactiveLayers.length > 0) {
           const hovered = map.queryRenderedFeatures(e.point, { layers: interactiveLayers });
           map.getCanvas().style.cursor = hovered.length > 0 ? 'pointer' : '';
+          const topHit = hovered[0];
+          if (topHit && topHit.layer.id === ALERTS_FILL) {
+            const aid = topHit.properties?.id as string | undefined;
+            const found = aid ? cur.alertsList.find((a) => a.id === aid) : undefined;
+            if (found) {
+              const canvas = map.getCanvas();
+              const cw = canvas.clientWidth || 800;
+              const ch = canvas.clientHeight || 600;
+              const tx = Math.min(cw - 190, Math.max(12, e.point.x + 14));
+              const ty = Math.min(ch - 88, Math.max(72, e.point.y - 36));
+              setAlertHoverTip({
+                x: tx,
+                y: ty,
+                event: found.event,
+                severity: found.severity,
+                color: found.categoryColor,
+              });
+            } else {
+              setAlertHoverTip((prev) => (prev ? null : prev));
+            }
+          } else {
+            setAlertHoverTip((prev) => (prev ? null : prev));
+          }
         } else {
           map.getCanvas().style.cursor = '';
+          setAlertHoverTip((prev) => (prev ? null : prev));
         }
       }
 
@@ -715,7 +755,7 @@ export function RadarMap(props: RadarMapProps) {
               : momentKey === 'VEL' || momentKey === 'SRV'
                 ? 'kt'
                 : momentKey === 'RHO'
-                  ? 'CC'
+                  ? 'ρhv'
                   : momentKey === 'ZDR'
                     ? 'dB'
                     : momentKey === 'SW'
@@ -820,10 +860,15 @@ export function RadarMap(props: RadarMapProps) {
       });
     });
 
-    map.on('mouseout', () => {
+    const clearTransientHover = () => {
       latestRef.current.dualPaneSyncBus.setSecondaryMirrorCoord?.(null);
       latestRef.current.onTelemetryChange(null);
-    });
+      setAlertHoverTip((prev) => (prev ? null : prev));
+    };
+    map.on('mouseout', clearTransientHover);
+    map.on('movestart', clearTransientHover);
+    const canvasEl = map.getCanvas();
+    canvasEl.addEventListener('pointerleave', clearTransientHover);
 
     // Report strictly 100%-complete timeline frames so playback NEVER steps onto a half-loaded frame!
     // Also maintains the contiguous ready loop range [start..end] so playback smoothly plays the
@@ -891,7 +936,15 @@ export function RadarMap(props: RadarMapProps) {
         cur.proMode &&
         cur.selectedStation !== null &&
         (cur.selectedStation.stationType === 'TDWR' || cur.level2Volume !== null);
-      const effectiveOpacity = singleSiteActive ? cur.radarOpacity * 0.22 : cur.radarOpacity;
+      const muteComposite =
+        singleSiteActive &&
+        (cur.volumetric3D ||
+          (cur.selectedStation?.stationType === 'WSR-88D' && cur.selectedMoment !== 'REF'));
+      const effectiveOpacity = muteComposite
+        ? 0
+        : singleSiteActive
+          ? cur.radarOpacity * 0.22
+          : cur.radarOpacity;
       const stormReliefActive =
         cur.view3D &&
         cur.stormRelief3D &&
@@ -947,6 +1000,7 @@ export function RadarMap(props: RadarMapProps) {
         frames: cur.frames,
         isPlaying: compositePlaying,
         refreshBucket: cur.satelliteBucket,
+        opacityScale: cur.cloudOpacity ?? 1,
       });
 
       if (!compositePlaying) {
@@ -1215,11 +1269,16 @@ export function RadarMap(props: RadarMapProps) {
         cur.proMode &&
         cur.selectedStation !== null &&
         (cur.selectedStation.stationType === 'TDWR' || cur.level2Volume !== null);
-      const effectiveOpacity = gpuTakingOverRef.current
-        ? 0
-        : singleSiteActive
-          ? cur.radarOpacity * 0.22
-          : cur.radarOpacity;
+      const muteComposite =
+        singleSiteActive &&
+        (cur.volumetric3D ||
+          (cur.selectedStation?.stationType === 'WSR-88D' && cur.selectedMoment !== 'REF'));
+      const effectiveOpacity =
+        gpuTakingOverRef.current || muteComposite
+          ? 0
+          : singleSiteActive
+            ? cur.radarOpacity * 0.22
+            : cur.radarOpacity;
 
       if (compositePlaying) {
         next = 'preview';
@@ -1280,6 +1339,7 @@ export function RadarMap(props: RadarMapProps) {
         window.clearTimeout(zoomSettleTimer);
         zoomSettleTimer = null;
       }
+      clearTransientHover();
       zoomInteractingRef.current = true;
       gpuLayerRef.current?.setInteracting(true);
       gpuSatLayerRef.current?.setInteracting(true);
@@ -1389,6 +1449,11 @@ export function RadarMap(props: RadarMapProps) {
       if (attribKeyEl) {
         attribKeyEl.removeEventListener('keydown', onAttribKeyDown);
         attribKeyEl = null;
+      }
+      canvasEl.removeEventListener('pointerleave', clearTransientHover);
+      if (hintTimerRef.current !== null) {
+        window.clearTimeout(hintTimerRef.current);
+        hintTimerRef.current = null;
       }
       unsubField();
       unsubEchoTops();
@@ -1572,7 +1637,23 @@ export function RadarMap(props: RadarMapProps) {
       if (toggled && map.getPitch() < 10) {
         map.easeTo({ pitch: 52, duration: dur, essential: true });
       }
+      if (toggled) {
+        try {
+          if (!localStorage.getItem('baric:3d-hint-seen')) {
+            localStorage.setItem('baric:3d-hint-seen', '1');
+            setShow3DHint(true);
+            if (hintTimerRef.current !== null) window.clearTimeout(hintTimerRef.current);
+            hintTimerRef.current = window.setTimeout(() => {
+              setShow3DHint(false);
+              hintTimerRef.current = null;
+            }, 6500);
+          }
+        } catch {
+          // Ignore storage errors
+        }
+      }
     } else {
+      setShow3DHint(false);
       if (styleReadyRef.current) {
         apply3DWorldState(map, {
           enabled: false,
@@ -1637,6 +1718,7 @@ export function RadarMap(props: RadarMapProps) {
     winterPrecip,
     palette,
     radarOpacity,
+    cloudOpacity,
     smoothRadar,
     frames,
     activeFrameIndex,
@@ -1655,6 +1737,7 @@ export function RadarMap(props: RadarMapProps) {
     volumetric3D,
     proMode,
     selectedStation,
+    selectedMoment,
     level2Volume,
   ]);
 
@@ -2040,12 +2123,19 @@ export function RadarMap(props: RadarMapProps) {
       map.easeTo({ bearing: 0, duration: dur, essential: true });
     } else if (map.getPitch() >= 1.5) {
       map.easeTo({ pitch: 0, duration: dur, essential: true });
+    } else if (view3D) {
+      map.easeTo({ pitch: 52, duration: dur, essential: true });
     }
   };
-  const showCompass = isRotated || isPitched;
+  const showCompass = isRotated || isPitched || view3D;
   const compassLabel = isRotated
     ? 'Reset map orientation to true north'
-    : 'Flatten 3D camera pitch';
+    : isPitched
+      ? 'Flatten 3D camera pitch'
+      : 'Tilt camera into 3D perspective';
+  const compassText = isRotated ? 'North' : isPitched ? 'Flat 2D' : 'Tilt 3D';
+  const isCoarsePointer =
+    typeof window !== 'undefined' && window.matchMedia?.('(pointer: coarse)').matches;
 
   return (
     <div className="split-pane-primary">
@@ -2061,6 +2151,37 @@ export function RadarMap(props: RadarMapProps) {
           {selectedElevationDeg.toFixed(1)}°
         </div>
       )}
+      {alertHoverTip && (
+        <div
+          className="alert-hover-tip glass-pill"
+          style={{ left: `${alertHoverTip.x}px`, top: `${alertHoverTip.y}px` }}
+          aria-hidden="true"
+        >
+          <span
+            className="alert-hover-dot"
+            style={{ background: alertHoverTip.color }}
+          />
+          <span className="alert-hover-event">{alertHoverTip.event}</span>
+          <span className="alert-hover-sev">{alertHoverTip.severity}</span>
+        </div>
+      )}
+      {show3DHint && view3D && (
+        <div className="gesture-3d-toast glass-pill" role="status">
+          <span>
+            {isCoarsePointer
+              ? 'Two-finger drag up/down to tilt 3D · Twist to rotate'
+              : 'Right-drag or Ctrl+drag to tilt & rotate in 3D'}
+          </span>
+          <button
+            type="button"
+            className="icon-mini-btn gesture-3d-close"
+            onClick={() => setShow3DHint(false)}
+            aria-label="Dismiss 3D gesture tip"
+          >
+            <X size={12} aria-hidden="true" />
+          </button>
+        </div>
+      )}
       <div
         ref={mirrorCrosshairRef}
         className="mirror-crosshair"
@@ -2071,40 +2192,53 @@ export function RadarMap(props: RadarMapProps) {
           <path d="M14 2V8M14 20V26M2 14H8M20 14H26" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
         </svg>
       </div>
-      <button
-        type="button"
-        className={`compass-reset-btn glass-pill ${showCompass ? 'is-visible' : ''}`}
-        onClick={handleResetOrientation}
-        aria-label={compassLabel}
-        aria-hidden={!showCompass}
-        tabIndex={showCompass ? 0 : -1}
-        title={compassLabel}
-      >
-        <svg viewBox="0 0 32 32" fill="none" aria-hidden="true">
-          <circle
-            cx="16"
-            cy="16"
-            r="12.5"
-            stroke="currentColor"
-            strokeOpacity="0.22"
-            strokeWidth="1.2"
-          />
-          <g ref={compassNeedleRef} className="compass-needle">
-            {/* North pointer (coral red) */}
-            <path d="M16 5.5 L19.4 16 L16 14.3 L12.6 16 Z" fill="#f43f5e" />
-            {/* South pointer (subtle neutral) */}
-            <path
-              d="M16 26.5 L19.4 16 L16 17.7 L12.6 16 Z"
-              fill="currentColor"
-              fillOpacity="0.45"
+      <div className="canvas-utility-stack">
+        {onToggleMeasureMode && (
+          <button
+            type="button"
+            className={`map-util-btn glass-pill ${measureMode ? 'is-on' : ''}`}
+            onClick={onToggleMeasureMode}
+            aria-pressed={measureMode}
+            aria-label={measureMode ? 'Exit distance and storm ETA ruler' : 'Measure distance and storm ETA (M)'}
+            title="Measure distance & storm ETA (M)"
+          >
+            <Ruler size={15} aria-hidden="true" />
+            <span className="map-util-lbl">Measure</span>
+          </button>
+        )}
+        <button
+          type="button"
+          className={`compass-reset-btn glass-pill ${showCompass ? 'is-visible' : ''}`}
+          onClick={handleResetOrientation}
+          aria-label={compassLabel}
+          aria-hidden={!showCompass}
+          tabIndex={showCompass ? 0 : -1}
+          title={compassLabel}
+        >
+          <svg viewBox="0 0 32 32" fill="none" aria-hidden="true">
+            <circle
+              cx="16"
+              cy="16"
+              r="12.5"
+              stroke="currentColor"
+              strokeOpacity="0.22"
+              strokeWidth="1.2"
             />
-            <circle cx="16" cy="16" r="1.7" fill="currentColor" />
-          </g>
-        </svg>
-        <span className="compass-reset-lbl">
-          {isRotated ? 'North' : 'Flat 2D'}
-        </span>
-      </button>
+            <g ref={compassNeedleRef} className="compass-needle">
+              {/* North pointer (coral red) */}
+              <path d="M16 5.5 L19.4 16 L16 14.3 L12.6 16 Z" fill="#f43f5e" />
+              {/* South pointer (subtle neutral) */}
+              <path
+                d="M16 26.5 L19.4 16 L16 17.7 L12.6 16 Z"
+                fill="currentColor"
+                fillOpacity="0.45"
+              />
+              <circle cx="16" cy="16" r="1.7" fill="currentColor" />
+            </g>
+          </svg>
+          <span className="compass-reset-lbl">{compassText}</span>
+        </button>
+      </div>
     </div>
   );
 }
@@ -2794,10 +2928,24 @@ function setupOverlayLayers(
       type: 'circle',
       source: MEASURE_PTS_SOURCE,
       paint: {
-        'circle-radius': 5.5,
-        'circle-color': '#ffffff',
+        'circle-radius': 8.5,
+        'circle-color': theme === 'dark' ? '#0f172a' : '#ffffff',
         'circle-stroke-color': theme === 'dark' ? '#38bdf8' : '#0284c7',
-        'circle-stroke-width': 2.5,
+        'circle-stroke-width': 2.2,
+      },
+    });
+    map.addLayer({
+      id: MEASURE_PTS_LABEL,
+      type: 'symbol',
+      source: MEASURE_PTS_SOURCE,
+      layout: {
+        'text-field': ['get', 'label'],
+        'text-font': ['Noto Sans Bold'],
+        'text-size': 10,
+        'text-allow-overlap': true,
+      },
+      paint: {
+        'text-color': theme === 'dark' ? '#38bdf8' : '#0369a1',
       },
     });
   }
@@ -2939,7 +3087,15 @@ function syncCompositeLayers(
     proMode &&
     selectedStation !== null &&
     (selectedStation.stationType === 'TDWR' || level2Volume !== null);
-  const effectiveOpacity = singleSiteActive ? radarOpacity * 0.22 : radarOpacity;
+  const muteComposite =
+    singleSiteActive &&
+    (props.volumetric3D ||
+      (selectedStation?.stationType === 'WSR-88D' && props.selectedMoment !== 'REF'));
+  const effectiveOpacity = muteComposite
+    ? 0
+    : singleSiteActive
+      ? radarOpacity * 0.22
+      : radarOpacity;
 
   // 1. Primary fast animation pool (256px tiles = ~220ms each over HTTP/2 -> entire 10-frame loop buffers in < 1s!)
   const prevUrls = refs.frameUrlsRef.current;
@@ -3573,14 +3729,14 @@ function syncOverlaysAndVectors(
       pts.push({
         type: 'Feature',
         geometry: { type: 'Point', coordinates: [startPt.lon, startPt.lat] },
-        properties: { role: 'start' },
+        properties: { role: 'start', label: 'A' },
       });
     }
     if (endPt) {
       pts.push({
         type: 'Feature',
         geometry: { type: 'Point', coordinates: [endPt.lon, endPt.lat] },
-        properties: { role: 'end' },
+        properties: { role: 'end', label: 'B' },
       });
     }
     mPtsSrc.setData({ type: 'FeatureCollection', features: pts });

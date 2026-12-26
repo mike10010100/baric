@@ -114,11 +114,11 @@ export function LocationDrawer(props: LocationDrawerProps) {
                 className={`drawer-action-btn drawer-save-btn ${isSaved ? 'is-saved' : ''}`}
                 onClick={onToggleSave}
                 aria-pressed={isSaved}
-                aria-label={isSaved ? 'Stop watching and remove from Saved Places' : 'Save and watch in My Alerts'}
-                title={isSaved ? 'Watched in My Alerts — click to unsave' : 'Save & watch in My Weather Alerts'}
+                aria-label={isSaved ? 'Watching — click to stop watching this place' : 'Watch this place in My Alerts'}
+                title={isSaved ? 'Watching in My Alerts — click to unsave' : 'Watch in My Weather Alerts'}
               >
-                <Star size={15} fill={isSaved ? 'currentColor' : 'none'} aria-hidden="true" />
-                <span className="show-mobile-lbl">{isSaved ? 'Watched' : 'Watch'}</span>
+                <Star size={14} fill={isSaved ? 'currentColor' : 'none'} aria-hidden="true" />
+                <span>{isSaved ? 'Watching' : 'Watch'}</span>
               </button>
               {onOpenAlertCenter && (
                 <button
@@ -265,7 +265,9 @@ export function LocationDrawer(props: LocationDrawerProps) {
               <span className="metric-val">{weather.humidityPct}%</span>
               <span className="metric-sub">
                 {weather.precipMm > 0
-                  ? `${weather.precipMm.toFixed(1)} mm/h now`
+                  ? units === 'imperial'
+                    ? `${(weather.precipMm / 25.4).toFixed(2)} in/h now`
+                    : `${weather.precipMm.toFixed(1)} mm/h now`
                   : 'Dry right now'}
               </span>
             </div>
@@ -362,7 +364,7 @@ export function LocationDrawer(props: LocationDrawerProps) {
                 className="inspect-dome-btn"
                 onClick={() => onInspectStation(weather.nearestStation!.station)}
               >
-                Inspect Raw Sweep →
+                Open in Pro Radar →
               </button>
             </div>
           )}
