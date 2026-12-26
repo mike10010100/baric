@@ -2723,6 +2723,7 @@ export function App() {
         onToggleSave={handleToggleSaveCurrentPin}
         onOpenAlertCenter={() => setAlertCenterOpen(true)}
         units={units}
+        proMode={proMode}
         onClose={() => {
           pointWeatherReqIdRef.current++;
           setWeatherLoading(false);

@@ -248,6 +248,33 @@ export interface HourlyForecastPoint {
   weatherCode?: number;
 }
 
+export type AirColumnLevelLabel = 'SFC' | '925' | '850' | '700' | '500';
+
+export interface AirColumnLevel {
+  /** Nominal pressure in hPa (surface uses barometric station pressure; aloft uses 925/850/700/500) */
+  pressureHpa: number;
+  label: AirColumnLevelLabel;
+  /** Approximate altitude in meters AGL (derived via hypsometric thickness) */
+  altAglM: number;
+  tempC: number;
+  dewpointC: number;
+  rhPct: number;
+  windSpeedKmh: number;
+  windDirDeg: number;
+}
+
+export interface HourlyAirColumn {
+  time: string;
+  /** Freezing level altitude in meters MSL (null if unavailable) */
+  freezingLevelM: number | null;
+  /** Surface-based CAPE in J/kg */
+  capeJkg: number;
+  /** Surface 2 m wet-bulb temperature in °C */
+  wetBulbC: number;
+  /** Ordered surface -> 500 hPa, skipping subterranean pressure levels at high elevation */
+  levels: AirColumnLevel[];
+}
+
 export interface DailyForecastPoint {
   /** Local ISO calendar date YYYY-MM-DD */
   date: string;
@@ -360,8 +387,10 @@ export interface PointWeather {
   pressureTrend?: 'rising' | 'falling' | 'steady';
   weatherCode: number;
   isDay: boolean;
+  elevationM?: number;
   minutely15?: Minutely15Point[];
   hourly: HourlyForecastPoint[];
+  airColumn?: HourlyAirColumn[];
   daily?: DailyForecastPoint[];
   nwsSummary?: {
     shortForecast: string;
