@@ -11,6 +11,7 @@ import {
   Gauge,
   Loader2,
   Radio,
+  Route,
   Snowflake,
   Sparkles,
   Star,
@@ -52,6 +53,7 @@ interface LocationDrawerProps {
   isSaved: boolean;
   onToggleSave: () => void;
   onOpenAlertCenter?: () => void;
+  onPlanTripHere?: (lat: number, lon: number, label: string) => void;
   units: UnitsSystem;
   proMode?: boolean;
   onClose: () => void;
@@ -161,6 +163,7 @@ export function LocationDrawer(props: LocationDrawerProps) {
     isSaved,
     onToggleSave,
     onOpenAlertCenter,
+    onPlanTripHere,
     units,
     proMode = false,
     onClose,
@@ -404,6 +407,18 @@ export function LocationDrawer(props: LocationDrawerProps) {
                 <Star size={14} fill={isSaved ? 'currentColor' : 'none'} aria-hidden="true" />
                 <span>{isSaved ? 'Watching' : 'Watch'}</span>
               </button>
+              {onPlanTripHere && (
+                <button
+                  type="button"
+                  className="drawer-action-btn"
+                  onClick={() => onPlanTripHere(weather.lat, weather.lon, weather.placeName)}
+                  aria-label="Plan weather trip corridor to this location"
+                  title="Plan time-shifted drive weather to this place"
+                >
+                  <Route size={14} aria-hidden="true" />
+                  <span>Trip</span>
+                </button>
+              )}
               {onOpenAlertCenter && (
                 <button
                   type="button"

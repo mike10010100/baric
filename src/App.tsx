@@ -14,6 +14,7 @@ import { StormCellCard } from './components/StormCellCard';
 import { TelemetryBar } from './components/TelemetryBar';
 import { TimelineDock } from './components/TimelineDock';
 import { TopBar } from './components/TopBar';
+import { TripPlannerPanel, type TripPickSlot } from './components/TripPlannerPanel';
 import { FALLBACK_STATIONS, loadRadarStations } from './data/stations';
 import { BASEMAP_ORDER } from './map/basemap';
 import { RadarMap, type CameraCommand } from './map/RadarMap';
@@ -71,6 +72,7 @@ import {
   type HrrrRunMeta,
 } from './providers/registry';
 import { clearBaricTileCache, onTileFieldCached } from './providers/tileHarmonizer';
+import { evaluateTripCorridor, fetchTripCorridor } from './providers/tripCorridor';
 import { fetchPointWeather } from './providers/weather';
 import {
   findMatchingSavedLocation,
@@ -110,6 +112,9 @@ import type {
   StormTracksBundle,
   TdwrProduct,
   TimelineFrame,
+  TripCorridorRaw,
+  TripEndpoint,
+  TripWaypointForecast,
   UnitsSystem,
   WatchdogLogEntry,
   WeatherAlertFeature,
@@ -500,6 +505,17 @@ export function App() {
   const [steeringTick, setSteeringTick] = useState(0);
   // Presets: [0 = live storm steering when available, then 35 mph / 50 mph / 20 mph]
   const [measureSpeedPresetIdx, setMeasureSpeedPresetIdx] = useState(0);
+  // Time-Shifted Trip / Commute Corridor Weather Planner
+  const [tripOpen, setTripOpen] = useState(false);
+  const [tripOrigin, setTripOrigin] = useState<TripEndpoint | null>(null);
+  const [tripDestination, setTripDestination] = useState<TripEndpoint | null>(null);
+  const [tripPickingSlot, setTripPickingSlot] = useState<TripPickSlot>(null);
+  const [tripDepartOffsetHours, setTripDepartOffsetHours] = useState(0);
+  const [tripRaw, setTripRaw] = useState<TripCorridorRaw | null>(null);
+  const [tripNowAnchorMs, setTripNowAnchorMs] = useState<number>(() => Date.now());
+  const [tripLoading, setTripLoading] = useState(false);
+  const [tripError, setTripError] = useState<string | null>(null);
+  const [tripActiveWaypointIdx, setTripActiveWaypointIdx] = useState<number | null>(null);
   const [pointWeather, setPointWeather] = useState<PointWeather | null>(null);
   const [weatherLoading, setWeatherLoading] = useState(false);
   const [weatherError, setWeatherError] = useState<string | null>(null);
@@ -1305,6 +1321,15 @@ export function App() {
           setMeasurePreview(null);
           return;
         }
+        if (tripPickingSlot) {
+          setTripPickingSlot(null);
+          return;
+        }
+        if (tripOpen) {
+          setTripOpen(false);
+          setTripPickingSlot(null);
+          return;
+        }
         if (proMode && proPanelOpen && isCompactViewport()) {
           setProPanelOpen(false);
           return;
@@ -1448,6 +1473,8 @@ export function App() {
     handleToggleVolumetric3D,
     isSingleWsr,
     measureMode,
+    tripOpen,
+    tripPickingSlot,
     proMode,
     proPanelOpen,
     rhiMode,
@@ -2133,11 +2160,184 @@ export function App() {
         setMeasurePreview(null);
         setMeasureSteering(null);
       } else {
+        setTripOpen(false);
+        setTripPickingSlot(null);
         setMeasureSpeedPresetIdx(0);
       }
       return !prev;
     });
   }, []);
+
+  const fitTripToCamera = useCallback((raw: TripCorridorRaw) => {
+    let minLat = Infinity;
+    let maxLat = -Infinity;
+    let minLon = Infinity;
+    let maxLon = -Infinity;
+    for (const [lon, lat] of raw.geometry) {
+      minLat = Math.min(minLat, lat);
+      maxLat = Math.max(maxLat, lat);
+      minLon = Math.min(minLon, lon);
+      maxLon = Math.max(maxLon, lon);
+    }
+    if (!Number.isFinite(minLat) || !Number.isFinite(maxLat)) return;
+    const centerLat = (minLat + maxLat) * 0.5;
+    const centerLon = (minLon + maxLon) * 0.5;
+    const latSpan = Math.max(0.08, (maxLat - minLat) * 1.45);
+    const lonSpan = Math.max(0.1, (maxLon - minLon) * 1.65);
+    const cosLat = Math.max(0.2, Math.cos((centerLat * Math.PI) / 180));
+    const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
+    const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
+    const usableW = vw > 820 ? Math.max(360, vw - 420) : Math.max(260, vw - 48);
+    const usableH = vw > 820 ? Math.max(320, vh - 220) : Math.max(220, vh * 0.45);
+    const zLon = Math.log2((usableW * 360) / (lonSpan * 256));
+    const zLat = Math.log2((usableH * 180) / ((latSpan / cosLat) * 256));
+    const zoom = Math.max(2.6, Math.min(11.5, Math.min(zLon, zLat)));
+    userInteractedCameraRef.current = true;
+    setCameraCommand({
+      center: [centerLon, centerLat],
+      zoom,
+      bottomSheetPadding: true,
+      nonce: Date.now(),
+    });
+  }, []);
+
+  // Fetch OSRM driving route + batched 48h Open-Meteo forecasts whenever both endpoints are set
+  useEffect(() => {
+    if (!tripOpen || !tripOrigin || !tripDestination) {
+      setTripLoading(false);
+      if (!tripOrigin || !tripDestination) {
+        setTripRaw(null);
+        setTripError(null);
+      }
+      return;
+    }
+
+    const ctrl = new AbortController();
+    let active = true;
+    setTripLoading(true);
+    setTripError(null);
+    setTripActiveWaypointIdx(null);
+
+    fetchTripCorridor(tripOrigin, tripDestination, ctrl.signal)
+      .then((res) => {
+        if (!active || ctrl.signal.aborted) return;
+        setTripRaw(res);
+        setTripNowAnchorMs(Date.now());
+        setTripLoading(false);
+        fitTripToCamera(res);
+      })
+      .catch((err) => {
+        if (!active || ctrl.signal.aborted) return;
+        setTripLoading(false);
+        setTripRaw(null);
+        setTripError(err instanceof Error ? err.message : 'Unable to route trip corridor.');
+      });
+
+    return () => {
+      active = false;
+      ctrl.abort();
+    };
+  }, [
+    tripOpen,
+    tripOrigin?.lat,
+    tripOrigin?.lon,
+    tripOrigin?.label,
+    tripDestination?.lat,
+    tripDestination?.lon,
+    tripDestination?.label,
+    fitTripToCamera,
+  ]);
+
+  const tripEvaluation = useMemo(() => {
+    if (!tripOpen || !tripRaw) return null;
+    const departMs = tripNowAnchorMs + tripDepartOffsetHours * 3600_000;
+    return evaluateTripCorridor(tripRaw, departMs, alertsList, units);
+  }, [tripOpen, tripRaw, tripNowAnchorMs, tripDepartOffsetHours, alertsList, units]);
+
+  const handleToggleTripOpen = useCallback(() => {
+    setTripOpen((prev) => {
+      const next = !prev;
+      if (next) {
+        setMeasureMode(false);
+        setMeasurePoints([]);
+        setMeasurePreview(null);
+        closeLocationInspector();
+        setTripNowAnchorMs(Date.now());
+        if (!tripOrigin && userLocation) {
+          setTripOrigin({
+            label: 'My Location',
+            lat: userLocation.lat,
+            lon: userLocation.lon,
+          });
+        }
+      } else {
+        setTripPickingSlot(null);
+      }
+      return next;
+    });
+  }, [closeLocationInspector, tripOrigin, userLocation]);
+
+  const handlePlanTripToPoint = useCallback(
+    (lat: number, lon: number, label: string) => {
+      setMeasureMode(false);
+      setMeasurePoints([]);
+      setMeasurePreview(null);
+      closeLocationInspector();
+      setTripDestination({ label, lat, lon });
+      setTripNowAnchorMs(Date.now());
+      if (!tripOrigin && userLocation) {
+        setTripOrigin({
+          label: 'My Location',
+          lat: userLocation.lat,
+          lon: userLocation.lon,
+        });
+        setTripPickingSlot(null);
+      } else if (!tripOrigin) {
+        setTripPickingSlot('origin');
+      }
+      setTripOpen(true);
+    },
+    [closeLocationInspector, tripOrigin, userLocation],
+  );
+
+  const handleTripMapPick = useCallback(
+    (lat: number, lon: number) => {
+      const label = `${Math.abs(lat).toFixed(2)}°${lat >= 0 ? 'N' : 'S'}, ${Math.abs(lon).toFixed(2)}°${lon >= 0 ? 'E' : 'W'}`;
+      if (tripPickingSlot === 'origin') {
+        setTripOrigin({ label, lat, lon });
+        setTripPickingSlot(tripDestination ? null : 'destination');
+      } else if (tripPickingSlot === 'destination') {
+        setTripDestination({ label, lat, lon });
+        setTripPickingSlot(null);
+      }
+    },
+    [tripPickingSlot, tripDestination],
+  );
+
+  const handleSwapTripEndpoints = useCallback(() => {
+    setTripOrigin(tripDestination);
+    setTripDestination(tripOrigin);
+  }, [tripOrigin, tripDestination]);
+
+  const handleSelectTripWaypoint = useCallback((wp: TripWaypointForecast) => {
+    setTripActiveWaypointIdx(wp.index);
+    userInteractedCameraRef.current = true;
+    setCameraCommand({
+      center: [wp.lon, wp.lat],
+      zoom: Math.max(6.8, cameraViewRef.current.zoom),
+      bottomSheetPadding: true,
+      nonce: Date.now(),
+    });
+  }, []);
+
+  const handleInspectTripWaypointWeather = useCallback(
+    (wp: TripWaypointForecast) => {
+      setTripOpen(false);
+      setTripPickingSlot(null);
+      inspectPoint(wp.lat, wp.lon);
+    },
+    [inspectPoint],
+  );
 
   const handleMeasureClick = useCallback((pt: MeasurePoint) => {
     setMeasurePoints((prev) => {
@@ -2426,8 +2626,22 @@ export function App() {
           onMeasureClick={handleMeasureClick}
           onMeasurePreview={setMeasurePreview}
           onMeasureSteeringChange={setMeasureSteering}
+          tripOpen={tripOpen}
+          tripPickingSlot={tripPickingSlot}
+          tripOrigin={tripOrigin}
+          tripDestination={tripDestination}
+          tripEvaluation={tripEvaluation}
+          tripActiveWaypointIdx={tripActiveWaypointIdx}
+          onToggleTripOpen={handleToggleTripOpen}
+          onTripMapPick={handleTripMapPick}
           cameraCommand={cameraCommand}
-          onMapClick={(lat, lon) => inspectPoint(lat, lon)}
+          onMapClick={(lat, lon) => {
+            if (tripOpen) {
+              setTripOpen(false);
+              setTripPickingSlot(null);
+            }
+            inspectPoint(lat, lon);
+          }}
           onSelectStation={handleSelectStation}
           onSelectAlert={setActiveAlert}
           onSelectStormCell={(cell) => {
@@ -2562,6 +2776,7 @@ export function App() {
               (headlineWatchdog && dismissedBannerKey !== headlineWatchdog.alert.dedupeKey) ||
               selectedStormCell ||
               measureMode ||
+              tripOpen ||
               splitViewActive ||
               rhiMode,
           )
@@ -2722,6 +2937,7 @@ export function App() {
         isSaved={isCurrentPinSaved}
         onToggleSave={handleToggleSaveCurrentPin}
         onOpenAlertCenter={() => setAlertCenterOpen(true)}
+        onPlanTripHere={handlePlanTripToPoint}
         units={units}
         proMode={proMode}
         onClose={() => {
@@ -2733,6 +2949,36 @@ export function App() {
         }}
         onInspectStation={(st) => handleSelectStation(st)}
         onOpenAlert={setActiveAlert}
+      />
+
+      <TripPlannerPanel
+        open={tripOpen}
+        origin={tripOrigin}
+        destination={tripDestination}
+        pickingSlot={tripPickingSlot}
+        departOffsetHours={tripDepartOffsetHours}
+        loading={tripLoading}
+        error={tripError}
+        evaluation={tripEvaluation}
+        activeWaypointIdx={tripActiveWaypointIdx}
+        userLocation={userLocation}
+        stations={stations}
+        units={units}
+        onChangeOrigin={setTripOrigin}
+        onChangeDestination={setTripDestination}
+        onSwapEndpoints={handleSwapTripEndpoints}
+        onChangePickingSlot={setTripPickingSlot}
+        onChangeDepartOffsetHours={setTripDepartOffsetHours}
+        onSelectWaypoint={handleSelectTripWaypoint}
+        onInspectWaypointWeather={handleInspectTripWaypointWeather}
+        onFitRoute={() => {
+          if (tripRaw) fitTripToCamera(tripRaw);
+        }}
+        onOpenAlert={setActiveAlert}
+        onClose={() => {
+          setTripOpen(false);
+          setTripPickingSlot(null);
+        }}
       />
 
       <TelemetryBar

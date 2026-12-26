@@ -1,5 +1,5 @@
 import { Suspense, lazy, useEffect, useRef, useState } from 'react';
-import { Ruler, X } from 'lucide-react';
+import { Route, Ruler, X } from 'lucide-react';
 import * as maplibregl from 'maplibre-gl';
 import maplibreWorkerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url';
 import 'maplibre-gl/dist/maplibre-gl.css';
@@ -74,6 +74,8 @@ import type {
   StormTracksBundle,
   TdwrProduct,
   TimelineFrame,
+  TripCorridorEvaluation,
+  TripEndpoint,
   UnitsSystem,
   WeatherAlertFeature,
   WindAltitude,
@@ -179,6 +181,14 @@ interface RadarMapProps {
   onMeasureClick?: (pt: MeasurePoint) => void;
   onMeasurePreview?: (pt: MeasurePoint | null) => void;
   onMeasureSteeringChange?: (steering: SteeringVector | null) => void;
+  tripOpen?: boolean;
+  tripPickingSlot?: 'origin' | 'destination' | null;
+  tripOrigin?: TripEndpoint | null;
+  tripDestination?: TripEndpoint | null;
+  tripEvaluation?: TripCorridorEvaluation | null;
+  tripActiveWaypointIdx?: number | null;
+  onToggleTripOpen?: () => void;
+  onTripMapPick?: (lat: number, lon: number) => void;
   cameraCommand: CameraCommand | null;
   onMapClick: (lat: number, lon: number) => void;
   onSelectStation: (station: RadarStation) => void;
@@ -249,6 +259,12 @@ const MEASURE_LINE_LAYER = 'baric-measure-line';
 const MEASURE_PTS_SOURCE = 'baric-measure-pts-src';
 const MEASURE_PTS_LAYER = 'baric-measure-pts';
 const MEASURE_PTS_LABEL = 'baric-measure-pts-label';
+const TRIP_LINE_SOURCE = 'baric-trip-line-src';
+const TRIP_LINE_CASING = 'baric-trip-line-casing';
+const TRIP_LINE_LAYER = 'baric-trip-line';
+const TRIP_PTS_SOURCE = 'baric-trip-pts-src';
+const TRIP_PTS_LAYER = 'baric-trip-pts';
+const TRIP_PTS_LABEL = 'baric-trip-pts-label';
 const RHI_LINE_SOURCE = 'baric-rhi-line-src';
 const RHI_LINE_CASING = 'baric-rhi-line-casing';
 const RHI_LINE_LAYER = 'baric-rhi-line';
@@ -347,6 +363,14 @@ export function RadarMap(props: RadarMapProps) {
           measurePreview={props.measurePreview}
           onMeasureClick={props.onMeasureClick}
           onMeasurePreview={props.onMeasurePreview}
+          tripOpen={props.tripOpen}
+          tripPickingSlot={props.tripPickingSlot}
+          tripOrigin={props.tripOrigin}
+          tripDestination={props.tripDestination}
+          tripEvaluation={props.tripEvaluation}
+          tripActiveWaypointIdx={props.tripActiveWaypointIdx}
+          onToggleTripOpen={props.onToggleTripOpen}
+          onTripMapPick={props.onTripMapPick}
           cameraCommand={props.cameraCommand}
           onMapClick={props.onMapClick}
           onSelectAlert={props.onSelectAlert}
@@ -436,6 +460,13 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
     onToggleMeasureMode,
     measurePoints,
     measurePreview,
+    tripOpen,
+    tripPickingSlot,
+    tripOrigin,
+    tripDestination,
+    tripEvaluation,
+    tripActiveWaypointIdx,
+    onToggleTripOpen,
     cameraCommand,
   } = props;
 
@@ -649,6 +680,10 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
       }
       if (cur.measureMode) {
         cur.onMeasureClick?.({ lat: e.lngLat.lat, lon: e.lngLat.lng });
+        return;
+      }
+      if (cur.tripPickingSlot) {
+        cur.onTripMapPick?.(e.lngLat.lat, e.lngLat.lng);
         return;
       }
       // 1. Check active NEXRAD storm cell markers first
@@ -2135,6 +2170,12 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
     measureMode,
     measurePoints,
     measurePreview,
+    tripOpen,
+    tripOrigin,
+    tripDestination,
+    tripEvaluation,
+    tripActiveWaypointIdx,
+    units,
     rhiMode,
     rhiPoints,
     rhiPreview,
@@ -2142,11 +2183,11 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
     rhiHoverCoord,
   ]);
 
-  // 5b. Keep map canvas crosshair & smart steering ETA synchronized with Measure Mode & RHI slice picker
+  // 5b. Keep map canvas crosshair & smart steering ETA synchronized with Measure Mode, Trip picker & RHI slice picker
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return;
-    const wantCrosshair = (rhiMode && !rhiBaseline) || measureMode;
+    const wantCrosshair = (rhiMode && !rhiBaseline) || measureMode || Boolean(tripPickingSlot);
     map.getCanvas().style.cursor = wantCrosshair ? 'crosshair' : '';
     if (measureMode && measurePoints.length === 2) {
       const [p0, p1] = measurePoints;
@@ -2161,7 +2202,7 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
     } else if (!measureMode) {
       latestRef.current.onMeasureSteeringChange?.(null);
     }
-  }, [measureMode, measurePoints, stormTracksBundle, rhiMode, rhiBaseline]);
+  }, [measureMode, measurePoints, stormTracksBundle, rhiMode, rhiBaseline, tripPickingSlot]);
 
   // 6. Camera jump commands (region switch, search result, geolocate)
   useEffect(() => {
@@ -2261,18 +2302,35 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
         </svg>
       </div>
       <div className="canvas-utility-stack">
-        {onToggleMeasureMode && (
-          <button
-            type="button"
-            className={`map-util-btn glass-pill ${measureMode ? 'is-on' : ''}`}
-            onClick={onToggleMeasureMode}
-            aria-pressed={measureMode}
-            aria-label={measureMode ? 'Exit distance and storm ETA ruler' : 'Measure distance and storm ETA (M)'}
-            title="Measure distance & storm ETA (M)"
-          >
-            <Ruler size={15} aria-hidden="true" />
-            <span className="map-util-lbl">Measure</span>
-          </button>
+        {(onToggleTripOpen || onToggleMeasureMode) && (
+          <div className="canvas-utility-row">
+            {onToggleTripOpen && (
+              <button
+                type="button"
+                className={`map-util-btn glass-pill ${tripOpen ? 'is-on' : ''}`}
+                onClick={onToggleTripOpen}
+                aria-pressed={Boolean(tripOpen)}
+                aria-label={tripOpen ? 'Close Trip Corridor weather planner' : 'Plan time-shifted Trip Corridor weather'}
+                title="Time-shifted Trip / Commute Corridor Weather"
+              >
+                <Route size={15} aria-hidden="true" />
+                <span className="map-util-lbl">Trip</span>
+              </button>
+            )}
+            {onToggleMeasureMode && (
+              <button
+                type="button"
+                className={`map-util-btn glass-pill ${measureMode ? 'is-on' : ''}`}
+                onClick={onToggleMeasureMode}
+                aria-pressed={measureMode}
+                aria-label={measureMode ? 'Exit distance and storm ETA ruler' : 'Measure distance and storm ETA (M)'}
+                title="Measure distance & storm ETA (M)"
+              >
+                <Ruler size={15} aria-hidden="true" />
+                <span className="map-util-lbl">Measure</span>
+              </button>
+            )}
+          </div>
         )}
         <button
           type="button"
@@ -3018,6 +3076,82 @@ function setupOverlayLayers(
     });
   }
 
+  // Time-Shifted Trip / Commute Weather Corridor Polyline & Waypoints
+  if (!map.getSource(TRIP_LINE_SOURCE)) {
+    const isDark = theme === 'dark';
+    map.addSource(TRIP_LINE_SOURCE, { type: 'geojson', data: emptyFc });
+    map.addLayer({
+      id: TRIP_LINE_CASING,
+      type: 'line',
+      source: TRIP_LINE_SOURCE,
+      layout: { 'line-cap': 'round', 'line-join': 'round' },
+      paint: {
+        'line-color': isDark ? 'rgba(6, 13, 26, 0.9)' : 'rgba(255, 255, 255, 0.94)',
+        'line-width': 7.5,
+      },
+    });
+    map.addLayer({
+      id: TRIP_LINE_LAYER,
+      type: 'line',
+      source: TRIP_LINE_SOURCE,
+      layout: { 'line-cap': 'round', 'line-join': 'round' },
+      paint: {
+        'line-color': ['coalesce', ['get', 'color'], '#38bdf8'],
+        'line-width': 4.2,
+      },
+    });
+  }
+
+  if (!map.getSource(TRIP_PTS_SOURCE)) {
+    const isDark = theme === 'dark';
+    map.addSource(TRIP_PTS_SOURCE, { type: 'geojson', data: emptyFc });
+    map.addLayer({
+      id: TRIP_PTS_LAYER,
+      type: 'circle',
+      source: TRIP_PTS_SOURCE,
+      paint: {
+        'circle-radius': [
+          'case',
+          ['==', ['get', 'isActive'], 1],
+          10,
+          ['==', ['get', 'isEnd'], 1],
+          9.5,
+          6,
+        ],
+        'circle-color': [
+          'case',
+          ['==', ['get', 'isEnd'], 1],
+          isDark ? '#0b111d' : '#ffffff',
+          ['coalesce', ['get', 'color'], '#38bdf8'],
+        ],
+        'circle-stroke-color': [
+          'case',
+          ['==', ['get', 'isEnd'], 1],
+          ['coalesce', ['get', 'color'], '#38bdf8'],
+          isDark ? '#060d1a' : '#ffffff',
+        ],
+        'circle-stroke-width': ['case', ['==', ['get', 'isActive'], 1], 3, 2.4],
+      },
+    });
+    map.addLayer({
+      id: TRIP_PTS_LABEL,
+      type: 'symbol',
+      source: TRIP_PTS_SOURCE,
+      layout: {
+        'text-field': ['get', 'label'],
+        'text-font': ['Noto Sans Bold'],
+        'text-size': ['case', ['==', ['get', 'isEnd'], 1], 10.5, 9.5],
+        'text-offset': ['case', ['==', ['get', 'isEnd'], 1], ['literal', [0, 0]], ['literal', [0, -1.45]]],
+        'text-allow-overlap': true,
+      },
+      paint: {
+        'text-color': isDark ? '#f1f5f9' : '#0f172a',
+        'text-halo-color': isDark ? 'rgba(6, 13, 26, 0.92)' : 'rgba(255, 255, 255, 0.95)',
+        'text-halo-width': 1.5,
+      },
+    });
+  }
+
   // Interactive 3D Vertical Cross-Section (RHI) A -> B baseline & live synced hover point
   if (!map.getSource(RHI_LINE_SOURCE)) {
     const isDark = theme === 'dark';
@@ -3626,6 +3760,12 @@ function syncOverlaysAndVectors(
     measureMode,
     measurePoints,
     measurePreview,
+    tripOpen,
+    tripOrigin,
+    tripDestination,
+    tripEvaluation,
+    tripActiveWaypointIdx,
+    units,
     rhiMode,
     rhiPoints,
     rhiPreview,
@@ -3825,6 +3965,65 @@ function syncOverlaysAndVectors(
           }
         : { type: 'FeatureCollection', features: [] },
     );
+  }
+
+  // Time-Shifted Trip Corridor Polyline & Waypoint Markers
+  const tripLineSrc = map.getSource(TRIP_LINE_SOURCE) as maplibregl.GeoJSONSource | undefined;
+  const tripPtsSrc = map.getSource(TRIP_PTS_SOURCE) as maplibregl.GeoJSONSource | undefined;
+  if (tripLineSrc && tripPtsSrc) {
+    if (tripOpen && tripEvaluation) {
+      tripLineSrc.setData({
+        type: 'FeatureCollection',
+        features: tripEvaluation.segments.map((seg) => ({
+          type: 'Feature',
+          geometry: { type: 'LineString', coordinates: seg.coordinates },
+          properties: { color: seg.color, tier: seg.tier },
+        })),
+      });
+      const lastWpIdx = tripEvaluation.waypoints.length - 1;
+      tripPtsSrc.setData({
+        type: 'FeatureCollection',
+        features: tripEvaluation.waypoints.map((wp) => {
+          const isEnd = wp.index === 0 || wp.index === lastWpIdx;
+          const tempStr =
+            units === 'imperial'
+              ? `${Math.round((wp.tempC * 9) / 5 + 32)}°`
+              : `${Math.round(wp.tempC)}°`;
+          const label = wp.index === 0 ? 'A' : wp.index === lastWpIdx ? 'B' : tempStr;
+          return {
+            type: 'Feature',
+            geometry: { type: 'Point', coordinates: [wp.lon, wp.lat] },
+            properties: {
+              label,
+              color: wp.color,
+              isEnd: isEnd ? 1 : 0,
+              isActive: tripActiveWaypointIdx === wp.index ? 1 : 0,
+            },
+          };
+        }),
+      });
+    } else if (tripOpen && (tripOrigin || tripDestination)) {
+      tripLineSrc.setData({ type: 'FeatureCollection', features: [] });
+      const pendingPts: GeoJSON.Feature[] = [];
+      if (tripOrigin) {
+        pendingPts.push({
+          type: 'Feature',
+          geometry: { type: 'Point', coordinates: [tripOrigin.lon, tripOrigin.lat] },
+          properties: { label: 'A', color: '#22c55e', isEnd: 1, isActive: 0 },
+        });
+      }
+      if (tripDestination) {
+        pendingPts.push({
+          type: 'Feature',
+          geometry: { type: 'Point', coordinates: [tripDestination.lon, tripDestination.lat] },
+          properties: { label: 'B', color: '#38bdf8', isEnd: 1, isActive: 0 },
+        });
+      }
+      tripPtsSrc.setData({ type: 'FeatureCollection', features: pendingPts });
+    } else {
+      tripLineSrc.setData({ type: 'FeatureCollection', features: [] });
+      tripPtsSrc.setData({ type: 'FeatureCollection', features: [] });
+    }
   }
 
   // Interactive 3D Vertical Cross-Section (RHI) A -> B baseline & live synced hover point
