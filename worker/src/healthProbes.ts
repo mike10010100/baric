@@ -59,6 +59,31 @@ const UPSTREAM_PROBES: ProbeTarget[] = [
     method: 'GET',
   },
   {
+    id: 'open-meteo-aq',
+    url: 'https://air-quality-api.open-meteo.com/v1/air-quality?latitude=34.05&longitude=-118.24&current=us_aqi,uv_index',
+    method: 'GET',
+  },
+  {
+    id: 'epa-airnow',
+    url: 'https://services.arcgis.com/cJ9YHowT8TU7DUyn/arcgis/rest/services/Air_Now_Monitor_Data_Public/FeatureServer/0/query?where=1%3D1&returnCountOnly=true&f=json',
+    method: 'GET',
+  },
+  {
+    id: 'noaa-wpc-fronts',
+    url: 'https://mapservices.weather.noaa.gov/vector/rest/services/outlooks/natl_fcst_wx_chart/MapServer/0/query?where=1%3D1&returnCountOnly=true&f=json',
+    method: 'GET',
+  },
+  {
+    id: 'awc-metars',
+    url: 'https://aviationweather.gov/api/data/metar?ids=KJFK&format=json',
+    method: 'GET',
+  },
+  {
+    id: 'noaa-nhc-tropical',
+    url: 'https://mapservices.weather.noaa.gov/tropical/rest/services/tropical/NHC_tropical_weather/MapServer?f=json',
+    method: 'HEAD',
+  },
+  {
     id: 'eox-sentinel2',
     url: 'https://tiles.maps.eox.at/wmts/1.0.0/s2cloudless-2024_3857/default/GoogleMapsCompatible/4/4/6.jpg',
     method: 'HEAD',

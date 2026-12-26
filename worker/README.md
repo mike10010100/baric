@@ -2,7 +2,7 @@
 
 Zero-dependency TypeScript backend powering:
 1. **Closed-App Web Push (RFC 8291 `aes128gcm` + RFC 8292 VAPID `ES256`)** via Web Crypto (`src/webpush.ts`) for iOS 16.4+ Home Screen PWAs, Android PWAs, and Desktop browsers.
-2. **Autonomous Failure Detection & Cloudflare Workers Observability** (opt-outable zero-PII client error beacons + 15-minute synthetic health checks across 9 upstreams: NOAA OpenGeo, IEM, RealEarth, NWS, Open-Meteo, Open-Meteo Marine, EOX, USGS, and NASA GIBS).
+2. **Autonomous Failure Detection & Cloudflare Workers Observability** (opt-outable zero-PII client error beacons + 15-minute synthetic health checks across 14 upstreams: NOAA OpenGeo, IEM, RealEarth, NWS, Open-Meteo, Open-Meteo Marine, Open-Meteo Air Quality, EPA AirNow, NOAA WPC Fronts, AWC METARs, NOAA NHC Tropical, EOX, USGS, and NASA GIBS).
 3. **Edge-Cached Live NOAA NDBC Buoy & Great Lakes C-MAN Feed (`GET /v1/buoys`)** parsing `latest_obs.txt` with a strict `512 KB` stream cap and 5-minute Cloudflare Edge Cache (`caches.default`) for browser CORS access with zero hammering of NOAA.
 4. **Instant Local Cloudflare Tunnel Failover** (`local-server.mjs`) running the exact same compiled Worker bundle on Node.js 22+ `node:sqlite` if traffic ever outgrows Cloudflare's Free Plan.
 
@@ -18,7 +18,7 @@ Zero-dependency TypeScript backend powering:
   - `client_error_agg` — fingerprint-deduplicated zero-PII client error counts and timestamps (pruned hourly after 30 days).
 - **Schedule (`*/5 * * * *`):**
   - Runs 5-minute spatially-grouped alert checks (1 global NWS active-alerts fetch + deduplicated `0.1°` / ~10 km Open-Meteo 15-minute grid checks for rain/snow onset, gusts, and freeze).
-  - Runs 15-minute synthetic upstream health probes across 9 feeds (`noaa-opengeo`, `iem-nexrad`, `realearth-ssec`, `nws-alerts`, `open-meteo`, `open-meteo-marine`, `eox-sentinel2`, `usgs-imagery`, `nasa-gibs`).
+  - Runs 15-minute synthetic upstream health probes across 14 feeds (`noaa-opengeo`, `iem-nexrad`, `realearth-ssec`, `nws-alerts`, `open-meteo`, `open-meteo-marine`, `open-meteo-aq`, `epa-airnow`, `noaa-wpc-fronts`, `awc-metars`, `noaa-nhc-tropical`, `eox-sentinel2`, `usgs-imagery`, `nasa-gibs`).
   - Prunes `client_error_agg` entries older than 30 days hourly. Each scheduled job runs in its own isolated `try/catch` block so partial failures never stall sibling jobs.
 - **Observability:** Workers Logs (100% structured JSON), Traces (20% sampling), and Real-Time Issues enabled in `cloudflare.config.ts`.
 
@@ -63,7 +63,7 @@ Store sensitive values (`VAPID_PRIVATE_JWK`, `ALERT_WEBHOOK_URL`, `OPS_TOKEN`) e
 | `VAPID_SUBJECT` | Optional | `mailto:alerts@baric.app` | VAPID `sub` contact URI |
 | `ALERT_WEBHOOK_URL` | Optional | — | Secret HTTPS webhook URL (Discord, Slack, or ntfy) notified when any upstream fails ≥ 2 consecutive 15-minute health checks |
 | `OPS_TOKEN` | Optional | — | Secret Bearer token enabling `POST /v1/ops/probe` |
-| `MAX_PUSH_PER_TICK` | Optional | `28` (Worker) / `5000` (local) | Maximum Web Push sends per 5-minute cron tick |
+| `MAX_PUSH_PER_TICK` | Optional | `24` (Worker) / `5000` (local) | Maximum Web Push sends per 5-minute cron tick |
 | `MAX_WEATHER_CELLS_PER_TICK` | Optional | `8` (Worker) / `200` (local) | Maximum unique `0.1°` Open-Meteo grid cells fetched per 5-minute cron tick |
 | `PORT` | Local only | `8787` | Local HTTP bind port on `127.0.0.1` (`local-server.mjs`) |
 | `BARIC_DB_PATH` | Local only | `worker/baric-ops.sqlite` | SQLite database file path for `local-server.mjs` |

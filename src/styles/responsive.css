@@ -515,10 +515,50 @@
     pointer-events: none;
   }
 
-  /* Position overlay status pills & 3D gesture tip below the 2-row mobile top bar */
-  .active-overlay-pills,
+  /* Position overlay status pills as a single-row swipeable strip below the 2-row mobile top bar */
   .gesture-3d-toast {
     top: calc(134px + env(safe-area-inset-top, 0px));
+  }
+
+  .active-overlay-pills {
+    top: calc(130px + env(safe-area-inset-top, 0px));
+    left: 0;
+    right: 0;
+    transform: none;
+    width: fit-content;
+    max-width: 100%;
+    margin-inline: auto;
+    flex-wrap: nowrap;
+    justify-content: flex-start;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+    scroll-snap-type: x proximity;
+    gap: 6px;
+    padding: 0 calc(10px + env(safe-area-inset-right, 0px)) 4px
+      calc(10px + env(safe-area-inset-left, 0px));
+    pointer-events: auto;
+  }
+
+  .active-overlay-pills::-webkit-scrollbar {
+    display: none;
+  }
+
+  .active-overlay-pills .active-overlay-pill {
+    flex-shrink: 0;
+    scroll-snap-align: start;
+    padding: 4px 5px 4px 9px;
+    gap: 6px;
+    font-size: 11px;
+  }
+
+  .active-overlay-pills .wave-legend-scale {
+    min-width: 104px;
+  }
+
+  .active-overlay-pills .temp-legend-scale {
+    min-width: 120px;
   }
 
   .split-pane-hud {
