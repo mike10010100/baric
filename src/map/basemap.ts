@@ -1,6 +1,7 @@
 import * as maplibregl from 'maplibre-gl';
 import type { LayerSpecification, StyleSpecification } from 'maplibre-gl';
 import type { BasemapStyle, ResolvedTheme } from '../types/radar';
+import { buildSkySpecification } from './terrain3d';
 
 const STYLE_URLS: Record<ResolvedTheme, string> = {
   dark: 'https://tiles.openfreemap.org/styles/dark',
@@ -453,6 +454,7 @@ async function fetchAndGradeVectorStyle(
     }
   }
 
+  style.sky = buildSkySpecification(theme);
   styleCache.set(cacheKey, style);
   return style;
 }
@@ -708,6 +710,7 @@ async function fetchAndBuildSatelliteHybridStyle(
   }
 
   style.layers = [...baseLayers, ...overlayLayers];
+  style.sky = buildSkySpecification('dark');
   if (basemap === 'earth') {
     for (const k of styleCache.keys()) {
       if (k.startsWith('sat:earth:') && k !== cacheKey) styleCache.delete(k);
