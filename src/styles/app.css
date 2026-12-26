@@ -365,6 +365,12 @@ body,
   color: var(--accent);
 }
 
+.map-util-btn.is-recording {
+  background: light-dark(rgba(190, 18, 60, 0.14), rgba(244, 63, 94, 0.22));
+  border-color: var(--danger-text);
+  color: var(--danger-text);
+}
+
 .compass-reset-btn {
   min-inline-size: 40px;
   min-block-size: 40px;
@@ -5299,6 +5305,318 @@ input[type="range"].baric-range:focus-visible {
   color: var(--accent);
 }
 
+/* ==========================================================================
+   One-Tap 3D Storm Clip Exporter & Live REC HUD
+   ========================================================================== */
+.clip-body {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+
+.clip-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.clip-section-lbl {
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+}
+
+.clip-mode-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 5px;
+}
+
+.clip-mode-btn {
+  padding: 7px 6px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface-sub);
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 600;
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  cursor: pointer;
+}
+
+.clip-mode-btn:hover {
+  color: var(--text);
+  border-color: var(--accent);
+}
+
+.clip-mode-btn.is-active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.clip-mode-desc {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.38;
+  color: var(--text-muted);
+}
+
+.clip-dur-row {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.clip-dur-btn {
+  padding: 6px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-sub);
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.clip-dur-btn:hover {
+  color: var(--text);
+  border-color: var(--accent);
+}
+
+.clip-dur-btn.is-active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-fg);
+}
+
+.clip-hud-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--surface-sub);
+  border: 1px solid var(--border);
+  font-size: 11.5px;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.clip-hud-toggle input {
+  accent-color: var(--accent);
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+}
+
+.clip-cta-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.clip-primary-btn,
+.clip-secondary-btn,
+.clip-again-btn {
+  width: 100%;
+  min-block-size: 38px;
+  padding: 8px 12px;
+  border-radius: 11px;
+  font-size: 12.5px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  cursor: pointer;
+}
+
+.clip-primary-btn {
+  border: 0;
+  background: var(--accent);
+  color: var(--accent-fg);
+}
+
+.clip-primary-btn.is-record {
+  background: light-dark(#be123c, #e11d48);
+  color: #ffffff;
+}
+
+.clip-primary-btn:disabled,
+.clip-secondary-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.clip-btn-rec-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #ffffff;
+  flex-shrink: 0;
+}
+
+.clip-secondary-btn {
+  border: 1px solid var(--border);
+  background: var(--surface-sub);
+  color: var(--text);
+}
+
+.clip-secondary-btn:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.clip-preview-block {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.clip-preview-frame {
+  border-radius: 11px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  background: #060d1a;
+}
+
+.clip-preview-media {
+  width: 100%;
+  max-height: 220px;
+  display: block;
+  object-fit: contain;
+}
+
+.clip-result-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.clip-format-chip {
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 700;
+}
+
+.clip-result-actions {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.clip-result-actions .clip-primary-btn {
+  flex: 1.4;
+}
+
+.clip-result-actions .clip-secondary-btn {
+  flex: 1;
+}
+
+.clip-again-btn {
+  border: 1px dashed var(--border);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  min-block-size: 34px;
+}
+
+.clip-again-btn:hover {
+  color: var(--text);
+  border-color: var(--accent);
+}
+
+/* Compact Floating REC Pill while capturing (keeps full 3D storm unobstructed) */
+.clip-rec-hud {
+  position: fixed;
+  top: 74px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 28;
+  padding: 7px 11px;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  border-color: color-mix(in srgb, var(--danger-text) 55%, var(--border));
+}
+
+.clip-rec-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: #f43f5e;
+  box-shadow: 0 0 0 3px rgba(244, 63, 94, 0.25);
+  flex-shrink: 0;
+  animation: clipRecPulse 1s ease-in-out infinite;
+}
+
+@keyframes clipRecPulse {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.55;
+    transform: scale(0.86);
+  }
+}
+
+.clip-rec-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 112px;
+}
+
+.clip-rec-time {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+.clip-rec-track {
+  width: 100%;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--surface-hover);
+  overflow: hidden;
+}
+
+.clip-rec-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: #f43f5e;
+}
+
+.clip-rec-stop-btn {
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: 0;
+  background: light-dark(#be123c, #e11d48);
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+}
+
 /* 5-Day Forecast + 115-Member AI Ensemble Consensus (WeatherNext 2 + ECMWF AIFS) */
 .ai-consensus-card {
   padding: 9px 11px;
@@ -6905,6 +7223,17 @@ input[type="range"].baric-range:focus-visible {
   .trip-wp-inspect-btn {
     min-inline-size: 36px;
     min-block-size: 36px;
+  }
+
+  .clip-rec-hud {
+    top: 122px;
+  }
+
+  .clip-mode-btn,
+  .clip-dur-btn,
+  .clip-primary-btn,
+  .clip-secondary-btn {
+    min-block-size: 44px;
   }
 
   .telemetry-pill {

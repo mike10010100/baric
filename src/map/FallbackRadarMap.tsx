@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Minus, Plus, Route, Ruler, ShieldCheck, X } from 'lucide-react';
+import { Minus, Plus, Route, Ruler, ShieldCheck, Video, X } from 'lucide-react';
 import { resolveUpstreamTasks } from '../providers/registry';
 import { buildGeodesicLine } from '../utils/geoMeasure';
 import type {
@@ -48,6 +48,8 @@ export interface FallbackRadarMapProps {
   tripActiveWaypointIdx?: number | null;
   onToggleTripOpen?: () => void;
   onTripMapPick?: (lat: number, lon: number) => void;
+  clipOpen?: boolean;
+  onToggleClipOpen?: () => void;
   cameraCommand: CameraCommand | null;
   onMapClick: (lat: number, lon: number) => void;
   onSelectAlert: (alert: WeatherAlertFeature) => void;
@@ -290,6 +292,8 @@ export default function FallbackRadarMap(props: FallbackRadarMapProps) {
     tripActiveWaypointIdx,
     onToggleTripOpen,
     onTripMapPick,
+    clipOpen,
+    onToggleClipOpen,
     cameraCommand,
     onMapClick,
     onSelectAlert,
@@ -997,8 +1001,21 @@ export default function FallbackRadarMap(props: FallbackRadarMapProps) {
             <Minus size={15} aria-hidden="true" />
           </button>
         </div>
-        {(onToggleTripOpen || onToggleMeasureMode) && (
+        {(onToggleClipOpen || onToggleTripOpen || onToggleMeasureMode) && (
           <div className="canvas-utility-row">
+            {onToggleClipOpen && (
+              <button
+                type="button"
+                className={`map-util-btn glass-pill ${clipOpen ? 'is-on' : ''}`}
+                onClick={onToggleClipOpen}
+                aria-pressed={Boolean(clipOpen)}
+                aria-label={clipOpen ? 'Close Storm Clip exporter' : 'Record 3D Storm Clip or save snapshot'}
+                title="Record 3D Storm Clip or save HD PNG"
+              >
+                <Video size={15} aria-hidden="true" />
+                <span className="map-util-lbl">Clip</span>
+              </button>
+            )}
             {onToggleTripOpen && (
               <button
                 type="button"

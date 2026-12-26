@@ -11,6 +11,7 @@ import { ProDock } from './components/ProDock';
 import { createDualPaneSyncBus, SplitRadarPane } from './components/SplitRadarPane';
 import { hasOpenBlockingOverlay } from './utils/a11y';
 import { StormCellCard } from './components/StormCellCard';
+import { StormClipPanel } from './components/StormClipPanel';
 import { TelemetryBar } from './components/TelemetryBar';
 import { TimelineDock } from './components/TimelineDock';
 import { TopBar } from './components/TopBar';
@@ -87,6 +88,7 @@ import {
   type CameraView,
   type ParsedUrlState,
 } from './utils/urlState';
+import type { ClipHudState, ClipMode, MapCaptureHandle } from './utils/stormClipExporter';
 import type {
   AlertWatchdogRules,
   BasemapStyle,
@@ -516,6 +518,10 @@ export function App() {
   const [tripLoading, setTripLoading] = useState(false);
   const [tripError, setTripError] = useState<string | null>(null);
   const [tripActiveWaypointIdx, setTripActiveWaypointIdx] = useState<number | null>(null);
+  // One-Tap 3D Storm Clip Exporter
+  const [clipOpen, setClipOpen] = useState(false);
+  const [clipRecording, setClipRecording] = useState(false);
+  const mapCaptureRef = useRef<MapCaptureHandle | null>(null);
   const [pointWeather, setPointWeather] = useState<PointWeather | null>(null);
   const [weatherLoading, setWeatherLoading] = useState(false);
   const [weatherError, setWeatherError] = useState<string | null>(null);
@@ -1330,6 +1336,10 @@ export function App() {
           setTripPickingSlot(null);
           return;
         }
+        if (clipOpen) {
+          setClipOpen(false);
+          return;
+        }
         if (proMode && proPanelOpen && isCompactViewport()) {
           setProPanelOpen(false);
           return;
@@ -1475,6 +1485,7 @@ export function App() {
     measureMode,
     tripOpen,
     tripPickingSlot,
+    clipOpen,
     proMode,
     proPanelOpen,
     rhiMode,
@@ -2162,6 +2173,7 @@ export function App() {
       } else {
         setTripOpen(false);
         setTripPickingSlot(null);
+        setClipOpen(false);
         setMeasureSpeedPresetIdx(0);
       }
       return !prev;
@@ -2261,6 +2273,7 @@ export function App() {
         setMeasureMode(false);
         setMeasurePoints([]);
         setMeasurePreview(null);
+        setClipOpen(false);
         closeLocationInspector();
         setTripNowAnchorMs(Date.now());
         if (!tripOrigin && userLocation) {
@@ -2337,6 +2350,98 @@ export function App() {
       inspectPoint(wp.lat, wp.lon);
     },
     [inspectPoint],
+  );
+
+  const handleToggleClipOpen = useCallback(() => {
+    setClipOpen((prev) => {
+      const next = !prev;
+      if (next) {
+        setMeasureMode(false);
+        setMeasurePoints([]);
+        setMeasurePreview(null);
+        setTripOpen(false);
+        setTripPickingSlot(null);
+        closeLocationInspector();
+      }
+      return next;
+    });
+  }, [closeLocationInspector]);
+
+  const handleBeforeStartClip = useCallback(
+    (mode: ClipMode) => {
+      if (mode === 'orbit') {
+        setView3D(true);
+      }
+      if (mode === 'loop' || mode === 'orbit') {
+        if (!isSingleWsr) {
+          setLoopPrimed(true);
+          setCanadaLoopPrimed(true);
+        }
+        setIsPlaying(true);
+      }
+    },
+    [isSingleWsr],
+  );
+
+  // Live HUD snapshot ref read synchronously on every recorded video frame
+  const clipHudLiveRef = useRef<Omit<ClipHudState, 'includeHud'>>({
+    timeLabel: 'LIVE',
+    badgeText: 'LIVE',
+    badgeTone: 'live',
+    theme: resolvedTheme,
+  });
+  useEffect(() => {
+    const activeFrame = frames[activeFrameIndex];
+    const dt = activeFrame ? new Date(activeFrame.timestampMs) : new Date();
+    const timeStr = dt.toLocaleTimeString(undefined, {
+      hour: 'numeric',
+      minute: '2-digit',
+    });
+    let badgeText = 'LIVE';
+    let badgeTone: ClipHudState['badgeTone'] = 'live';
+    if (isSingleWsr && selectedStation) {
+      badgeText = `${selectedStation.id} ${selectedMoment}`;
+      badgeTone = 'pro';
+    } else if (activeFrame && activeFrame.kind !== 'observed') {
+      const fMin = activeFrame.forecastMinutes ?? 0;
+      badgeText = fMin >= 60 ? `+${(fMin / 60).toFixed(fMin % 60 === 0 ? 0 : 1)}H` : `+${fMin}M`;
+      badgeTone = 'forecast';
+    } else if (activeFrame && !activeFrame.isLive) {
+      const agoMin = Math.max(1, Math.round((Date.now() - activeFrame.timestampMs) / 60000));
+      badgeText = `-${agoMin}M`;
+      badgeTone = 'pro';
+    }
+    const subParts: string[] = [];
+    if (view3D) subParts.push('3D Globe');
+    if (overlays.satellite !== 'off') subParts.push('Satellite');
+    if (windEnabled) subParts.push('Wind Flow');
+    if (isSingleWsr && selectedStation) subParts.push(`${selectedElevationDeg.toFixed(1)}° Tilt`);
+    clipHudLiveRef.current = {
+      timeLabel: timeStr,
+      badgeText,
+      badgeTone,
+      subtitle: subParts.length > 0 ? subParts.join(' · ') : undefined,
+      theme: resolvedTheme,
+    };
+  }, [
+    frames,
+    activeFrameIndex,
+    isSingleWsr,
+    selectedStation,
+    selectedMoment,
+    selectedElevationDeg,
+    view3D,
+    overlays.satellite,
+    windEnabled,
+    resolvedTheme,
+  ]);
+
+  const getClipHudState = useCallback(
+    (includeHud: boolean): ClipHudState => ({
+      ...clipHudLiveRef.current,
+      includeHud,
+    }),
+    [],
   );
 
   const handleMeasureClick = useCallback((pt: MeasurePoint) => {
@@ -2634,11 +2739,19 @@ export function App() {
           tripActiveWaypointIdx={tripActiveWaypointIdx}
           onToggleTripOpen={handleToggleTripOpen}
           onTripMapPick={handleTripMapPick}
+          clipOpen={clipOpen}
+          clipRecording={clipRecording}
+          onToggleClipOpen={handleToggleClipOpen}
+          mapCaptureRef={mapCaptureRef}
           cameraCommand={cameraCommand}
           onMapClick={(lat, lon) => {
+            if (clipRecording) return;
             if (tripOpen) {
               setTripOpen(false);
               setTripPickingSlot(null);
+            }
+            if (clipOpen) {
+              setClipOpen(false);
             }
             inspectPoint(lat, lon);
           }}
@@ -2777,6 +2890,7 @@ export function App() {
               selectedStormCell ||
               measureMode ||
               tripOpen ||
+              clipOpen ||
               splitViewActive ||
               rhiMode,
           )
@@ -2979,6 +3093,15 @@ export function App() {
           setTripOpen(false);
           setTripPickingSlot(null);
         }}
+      />
+
+      <StormClipPanel
+        open={clipOpen}
+        mapCaptureRef={mapCaptureRef}
+        getHudState={getClipHudState}
+        onBeforeStartClip={handleBeforeStartClip}
+        onRecordingStateChange={setClipRecording}
+        onClose={() => setClipOpen(false)}
       />
 
       <TelemetryBar
