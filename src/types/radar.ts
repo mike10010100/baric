@@ -239,6 +239,105 @@ export interface MeasurePoint {
   lon: number;
 }
 
+export interface TripEndpoint {
+  label: string;
+  lat: number;
+  lon: number;
+}
+
+export type TripConditionTier =
+  | 'clear'
+  | 'rain'
+  | 'heavy-rain'
+  | 'snow'
+  | 'ice'
+  | 'wind';
+
+export interface TripHourlySlice {
+  /** UTC epoch milliseconds for each forecast hour */
+  timesMs: number[];
+  tempC: number[];
+  precipProb: number[];
+  precipMm: number[];
+  snowfallCm: number[];
+  weatherCode: number[];
+  windSpeedKmh: number[];
+  windGustKmh: number[];
+  visibilityM: number[];
+  temp925C: number[];
+  temp850C: number[];
+}
+
+export interface TripCorridorRaw {
+  origin: TripEndpoint;
+  destination: TripEndpoint;
+  /** Route polyline as [lon, lat][] pairs */
+  geometry: Array<[number, number]>;
+  totalDistanceM: number;
+  totalDurationSec: number;
+  isEstimatedFallback: boolean;
+  waypoints: Array<{
+    index: number;
+    lat: number;
+    lon: number;
+    distFromStartM: number;
+    elapsedSec: number;
+    geometryIdx: number;
+    label: string;
+    hourly: TripHourlySlice;
+  }>;
+  fetchedAtMs: number;
+}
+
+export interface TripWaypointForecast {
+  index: number;
+  lat: number;
+  lon: number;
+  label: string;
+  distFromStartM: number;
+  elapsedSec: number;
+  arrivalMs: number;
+  tempC: number;
+  precipProb: number;
+  precipMm: number;
+  snowfallCm: number;
+  weatherCode: number;
+  windSpeedKmh: number;
+  windGustKmh: number;
+  visibilityM: number;
+  hasWarmNoseIce: boolean;
+  tier: TripConditionTier;
+  color: string;
+  conditionLabel: string;
+  alerts: WeatherAlertFeature[];
+}
+
+export interface TripDepartureRecommendation {
+  bestOffsetHours: number;
+  bestDepartMs: number;
+  bestScore: number;
+  currentScore: number;
+  summary: string;
+}
+
+export interface TripCorridorEvaluation {
+  departMs: number;
+  arrivalMs: number;
+  totalDistanceM: number;
+  totalDurationSec: number;
+  isEstimatedFallback: boolean;
+  worstTier: TripConditionTier;
+  headline: string;
+  waypoints: TripWaypointForecast[];
+  segments: Array<{
+    coordinates: Array<[number, number]>;
+    tier: TripConditionTier;
+    color: string;
+  }>;
+  intersectingAlerts: WeatherAlertFeature[];
+  recommendation: TripDepartureRecommendation | null;
+}
+
 export interface HourlyForecastPoint {
   time: string;
   tempC: number;

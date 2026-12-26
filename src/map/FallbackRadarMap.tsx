@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Minus, Plus, Ruler, ShieldCheck, X } from 'lucide-react';
+import { Minus, Plus, Route, Ruler, ShieldCheck, X } from 'lucide-react';
 import { resolveUpstreamTasks } from '../providers/registry';
 import { buildGeodesicLine } from '../utils/geoMeasure';
 import type {
@@ -10,6 +10,8 @@ import type {
   RadarQualityState,
   ResolvedTheme,
   TimelineFrame,
+  TripCorridorEvaluation,
+  TripEndpoint,
   WeatherAlertFeature,
 } from '../types/radar';
 import type { CameraCommand } from './RadarMap';
@@ -38,6 +40,14 @@ export interface FallbackRadarMapProps {
   measurePreview: MeasurePoint | null;
   onMeasureClick?: (pt: MeasurePoint) => void;
   onMeasurePreview?: (pt: MeasurePoint | null) => void;
+  tripOpen?: boolean;
+  tripPickingSlot?: 'origin' | 'destination' | null;
+  tripOrigin?: TripEndpoint | null;
+  tripDestination?: TripEndpoint | null;
+  tripEvaluation?: TripCorridorEvaluation | null;
+  tripActiveWaypointIdx?: number | null;
+  onToggleTripOpen?: () => void;
+  onTripMapPick?: (lat: number, lon: number) => void;
   cameraCommand: CameraCommand | null;
   onMapClick: (lat: number, lon: number) => void;
   onSelectAlert: (alert: WeatherAlertFeature) => void;
@@ -272,6 +282,14 @@ export default function FallbackRadarMap(props: FallbackRadarMapProps) {
     measurePreview,
     onMeasureClick,
     onMeasurePreview,
+    tripOpen,
+    tripPickingSlot,
+    tripOrigin,
+    tripDestination,
+    tripEvaluation,
+    tripActiveWaypointIdx,
+    onToggleTripOpen,
+    onTripMapPick,
     cameraCommand,
     onMapClick,
     onSelectAlert,
@@ -588,6 +606,8 @@ export default function FallbackRadarMap(props: FallbackRadarMapProps) {
     const pt = unprojectPixel(e.clientX - r.left, e.clientY - r.top);
     if (measureMode) {
       onMeasureClick?.(pt);
+    } else if (tripPickingSlot) {
+      onTripMapPick?.(pt.lat, pt.lon);
     } else {
       onMapClick(pt.lat, pt.lon);
     }
@@ -626,7 +646,7 @@ export default function FallbackRadarMap(props: FallbackRadarMapProps) {
     <div className="split-pane-primary">
       <div
         ref={stageRef}
-        className={`fallback-map-stage ${theme === 'light' && basemap === 'vector' ? 'is-light' : 'is-dark'} ${measureMode ? 'is-measuring' : ''}`}
+        className={`fallback-map-stage ${theme === 'light' && basemap === 'vector' ? 'is-light' : 'is-dark'} ${measureMode || tripPickingSlot ? 'is-measuring' : ''}`}
         role="application"
         aria-label="Interactive 2D weather radar map (WebGL-free privacy mode)"
         onPointerDown={handlePointerDown}
@@ -820,6 +840,89 @@ export default function FallbackRadarMap(props: FallbackRadarMapProps) {
             );
           })()}
 
+          {tripOpen && tripEvaluation && (
+            <g pointerEvents="none">
+              {tripEvaluation.segments.map((seg, idx) => {
+                const pts = seg.coordinates
+                  .map(([lon, lat]) => {
+                    const p = projectCoord(lat, lon);
+                    return `${p.x.toFixed(1)},${p.y.toFixed(1)}`;
+                  })
+                  .join(' ');
+                return (
+                  <g key={`trip-seg-${idx}`}>
+                    <polyline
+                      points={pts}
+                      fill="none"
+                      stroke={theme === 'dark' ? 'rgba(6, 13, 26, 0.9)' : 'rgba(255, 255, 255, 0.94)'}
+                      strokeWidth={7}
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                    <polyline
+                      points={pts}
+                      fill="none"
+                      stroke={seg.color}
+                      strokeWidth={4}
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                  </g>
+                );
+              })}
+              {tripEvaluation.waypoints.map((wp) => {
+                const p = projectCoord(wp.lat, wp.lon);
+                const lastIdx = tripEvaluation.waypoints.length - 1;
+                const isEnd = wp.index === 0 || wp.index === lastIdx;
+                const isActive = tripActiveWaypointIdx === wp.index;
+                return (
+                  <g key={`trip-wp-${wp.index}`} transform={`translate(${p.x}, ${p.y})`}>
+                    <circle
+                      r={isActive ? 10 : isEnd ? 9.5 : 5.5}
+                      fill={isEnd ? (theme === 'dark' ? '#0b111d' : '#ffffff') : wp.color}
+                      stroke={isEnd ? wp.color : theme === 'dark' ? '#060d1a' : '#ffffff'}
+                      strokeWidth={isActive ? 3 : 2.2}
+                    />
+                    {isEnd && (
+                      <text
+                        textAnchor="middle"
+                        dy="0.35em"
+                        fontSize="10"
+                        fontWeight="700"
+                        fill={theme === 'dark' ? '#f1f5f9' : '#0f172a'}
+                      >
+                        {wp.index === 0 ? 'A' : 'B'}
+                      </text>
+                    )}
+                  </g>
+                );
+              })}
+            </g>
+          )}
+
+          {tripOpen && !tripEvaluation && (
+            <g pointerEvents="none">
+              {tripOrigin && (() => {
+                const p = projectCoord(tripOrigin.lat, tripOrigin.lon);
+                return (
+                  <g transform={`translate(${p.x}, ${p.y})`}>
+                    <circle r={9.5} fill={theme === 'dark' ? '#0b111d' : '#ffffff'} stroke="#22c55e" strokeWidth={2.4} />
+                    <text textAnchor="middle" dy="0.35em" fontSize="10" fontWeight="700" fill={theme === 'dark' ? '#f1f5f9' : '#0f172a'}>A</text>
+                  </g>
+                );
+              })()}
+              {tripDestination && (() => {
+                const p = projectCoord(tripDestination.lat, tripDestination.lon);
+                return (
+                  <g transform={`translate(${p.x}, ${p.y})`}>
+                    <circle r={9.5} fill={theme === 'dark' ? '#0b111d' : '#ffffff'} stroke="#38bdf8" strokeWidth={2.4} />
+                    <text textAnchor="middle" dy="0.35em" fontSize="10" fontWeight="700" fill={theme === 'dark' ? '#f1f5f9' : '#0f172a'}>B</text>
+                  </g>
+                );
+              })()}
+            </g>
+          )}
+
           {userPx && (
             <g transform={`translate(${userPx.x}, ${userPx.y})`} pointerEvents="none">
               <circle r={14} fill="#3b82f6" fillOpacity={0.22} stroke="rgba(96, 165, 250, 0.6)" strokeWidth={1.5} />
@@ -894,18 +997,35 @@ export default function FallbackRadarMap(props: FallbackRadarMapProps) {
             <Minus size={15} aria-hidden="true" />
           </button>
         </div>
-        {onToggleMeasureMode && (
-          <button
-            type="button"
-            className={`map-util-btn glass-pill ${measureMode ? 'is-on' : ''}`}
-            onClick={onToggleMeasureMode}
-            aria-pressed={measureMode}
-            aria-label={measureMode ? 'Exit distance and storm ETA ruler' : 'Measure distance and storm ETA (M)'}
-            title="Measure distance & storm ETA (M)"
-          >
-            <Ruler size={15} aria-hidden="true" />
-            <span className="map-util-lbl">Measure</span>
-          </button>
+        {(onToggleTripOpen || onToggleMeasureMode) && (
+          <div className="canvas-utility-row">
+            {onToggleTripOpen && (
+              <button
+                type="button"
+                className={`map-util-btn glass-pill ${tripOpen ? 'is-on' : ''}`}
+                onClick={onToggleTripOpen}
+                aria-pressed={Boolean(tripOpen)}
+                aria-label={tripOpen ? 'Close Trip Corridor weather planner' : 'Plan time-shifted Trip Corridor weather'}
+                title="Time-shifted Trip / Commute Corridor Weather"
+              >
+                <Route size={15} aria-hidden="true" />
+                <span className="map-util-lbl">Trip</span>
+              </button>
+            )}
+            {onToggleMeasureMode && (
+              <button
+                type="button"
+                className={`map-util-btn glass-pill ${measureMode ? 'is-on' : ''}`}
+                onClick={onToggleMeasureMode}
+                aria-pressed={measureMode}
+                aria-label={measureMode ? 'Exit distance and storm ETA ruler' : 'Measure distance and storm ETA (M)'}
+                title="Measure distance & storm ETA (M)"
+              >
+                <Ruler size={15} aria-hidden="true" />
+                <span className="map-util-lbl">Measure</span>
+              </button>
+            )}
+          </div>
         )}
       </div>
 
