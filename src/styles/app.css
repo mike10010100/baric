@@ -396,13 +396,17 @@ select:focus-visible {
   gap: 6px;
 }
 
-/* On desktop, pinned utility actions flow inline inside .actions-cluster */
+.actions-rail-wrap,
 .actions-pinned {
   display: contents;
 }
 
-/* Desktop responsive scaling so Share & Settings never clip on 1440px, 1280px, or 1024px */
-@media (max-width: 1480px) and (min-width: 821px) {
+.rail-scroll-cue {
+  display: none;
+}
+
+/* Desktop responsive scaling so brand+search and actions NEVER collide or clip at any width */
+@media (max-width: 1520px) and (min-width: 1201px) {
   .baric-topbar {
     left: 10px;
     right: 10px;
@@ -420,12 +424,12 @@ select:focus-visible {
   }
 
   .brand-status {
-    max-width: 140px;
+    max-width: 135px;
   }
 
   .search-wrap {
-    min-width: 150px;
-    max-width: 200px;
+    min-width: 148px;
+    max-width: 195px;
   }
 
   .action-btn {
@@ -440,7 +444,7 @@ select:focus-visible {
   }
 }
 
-@media (max-width: 1360px) and (min-width: 821px) {
+@media (max-width: 1440px) and (min-width: 1201px) {
   .sat-btn .action-label,
   .wind-btn .action-label,
   .isobars-btn .action-label,
@@ -467,7 +471,7 @@ select:focus-visible {
   }
 }
 
-@media (max-width: 1120px) and (min-width: 821px) {
+@media (max-width: 1280px) and (min-width: 1201px) {
   .brand-status {
     display: none;
   }
@@ -483,12 +487,115 @@ select:focus-visible {
   }
 
   .search-wrap {
-    min-width: 125px;
-    max-width: 165px;
+    min-width: 130px;
+    max-width: 170px;
   }
 
   .pill-divider {
     margin: 0;
+  }
+}
+
+/* Narrow desktop / half-screen windows & landscape tablets (821px–1200px):
+   Clean two-row stacked TopBar so Brand+Search and Layer Controls never collide */
+@media (max-width: 1200px) and (min-width: 821px) {
+  .baric-topbar {
+    flex-wrap: wrap;
+    top: calc(10px + env(safe-area-inset-top, 0px));
+    left: calc(10px + env(safe-area-inset-left, 0px));
+    right: calc(10px + env(safe-area-inset-right, 0px));
+    gap: 8px;
+  }
+
+  .brand-search-cluster {
+    flex: 1 1 100%;
+    justify-content: space-between;
+  }
+
+  .brand-search-cluster .search-wrap {
+    flex: 1 1 auto;
+    min-width: 0;
+    max-width: none;
+  }
+
+  .actions-cluster {
+    flex: 1 1 100%;
+    max-width: 100%;
+    justify-content: center;
+    padding: 4px 6px;
+    gap: 4px;
+    overflow: hidden;
+  }
+
+  .actions-rail {
+    flex: 0 1 auto;
+    min-width: 0;
+    gap: 4px;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .actions-rail::-webkit-scrollbar {
+    display: none;
+  }
+
+  .actions-rail > * {
+    flex-shrink: 0;
+  }
+
+  .action-btn {
+    padding: 0 8.5px;
+    font-size: 12.5px;
+    gap: 5px;
+  }
+
+  .pro-toggle-btn {
+    padding: 0 10px;
+    font-size: 12.5px;
+  }
+
+  /* Shift floating panels cleanly beneath the two-row TopBar */
+  .settings-popover,
+  .install-banner,
+  .pro-dock,
+  .pro-collapsed-bar,
+  .location-drawer,
+  .storm-card,
+  .measure-bar,
+  .rhi-picker-bar,
+  .split-primary-badge,
+  .split-pane-toolbar {
+    top: calc(118px + env(safe-area-inset-top, 0px));
+  }
+
+  .darksky-banner-region {
+    top: calc(114px + env(safe-area-inset-top, 0px));
+  }
+
+  .settings-popover {
+    max-height: calc(100dvh - 246px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
+  }
+
+  .location-drawer {
+    max-height: calc(100dvh - 246px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
+  }
+}
+
+@media (max-width: 960px) and (min-width: 821px) {
+  .sat-btn .action-label,
+  .wind-btn .action-label,
+  .isobars-btn .action-label,
+  .basemap-btn .action-label,
+  .alerts-btn .action-label {
+    display: none;
+  }
+
+  .sat-btn,
+  .wind-btn,
+  .isobars-btn,
+  .basemap-btn,
+  .alerts-btn {
+    padding: 0 8px;
   }
 }
 
@@ -1626,6 +1733,7 @@ input[type="range"].baric-range:focus-visible {
   max-width: calc(100vw - 28px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px));
 }
 
+.pro-collapsed-rail-wrap,
 .pro-collapsed-rail,
 .pro-collapsed-pinned {
   display: contents;
@@ -4144,6 +4252,16 @@ input[type="range"].baric-range:focus-visible {
     overflow: hidden;
   }
 
+  .actions-rail-wrap,
+  .pro-collapsed-rail-wrap {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
   .actions-rail {
     flex: 1 1 auto;
     min-width: 0;
@@ -4151,9 +4269,32 @@ input[type="range"].baric-range:focus-visible {
     padding: 0;
     overflow-x: auto;
     overscroll-behavior-x: contain;
-    scroll-snap-type: x proximity;
     scrollbar-width: none;
     -webkit-overflow-scrolling: touch;
+  }
+
+  .rail-scroll-cue {
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    min-block-size: 44px;
+    height: 44px;
+    padding: 0;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background: var(--surface-sub);
+    color: var(--accent);
+    transition: background 140ms ease, transform 120ms ease;
+  }
+
+  .rail-scroll-cue:hover {
+    background: var(--surface-hover);
+  }
+
+  .rail-scroll-cue:active {
+    transform: scale(0.94);
   }
 
   .actions-rail::-webkit-scrollbar {
@@ -4362,7 +4503,6 @@ input[type="range"].baric-range:focus-visible {
     min-width: 0;
     overflow-x: auto;
     overscroll-behavior-x: contain;
-    scroll-snap-type: x proximity;
     scrollbar-width: none;
     -webkit-overflow-scrolling: touch;
   }

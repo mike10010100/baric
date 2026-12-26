@@ -3,6 +3,8 @@ import {
   AlertTriangle,
   Box,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   Cloud,
   Columns2,
   Compass,
@@ -244,10 +246,27 @@ export function ProDock(props: ProDockProps) {
       >
         {selectedStation ? (
           <>
-            <div
-              ref={collapsedRailRef}
-              className={`pro-collapsed-rail ${proRailOverflow.left ? 'has-more-left' : ''} ${proRailOverflow.right ? 'has-more-right' : ''}`}
-            >
+            <div className="pro-collapsed-rail-wrap">
+              {proRailOverflow.left && (
+                <button
+                  type="button"
+                  className="rail-scroll-cue is-left"
+                  onClick={() => {
+                    const el = collapsedRailRef.current;
+                    if (!el) return;
+                    const step = Math.max(140, Math.round(el.clientWidth * 0.8));
+                    const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+                    el.scrollTo({ left: Math.max(0, el.scrollLeft - step), behavior: reduced ? 'auto' : 'smooth' });
+                  }}
+                  aria-label="Scroll Pro controls left"
+                >
+                  <ChevronLeft size={15} aria-hidden="true" />
+                </button>
+              )}
+              <div
+                ref={collapsedRailRef}
+                className={`pro-collapsed-rail ${proRailOverflow.left ? 'has-more-left' : ''} ${proRailOverflow.right ? 'has-more-right' : ''}`}
+              >
               <button
                 type="button"
                 className="pro-pill-station"
@@ -347,6 +366,23 @@ export function ProDock(props: ProDockProps) {
                     <span className="show-mobile-lbl">Slice</span>
                   </button>
                 </>
+              )}
+              </div>
+              {proRailOverflow.right && (
+                <button
+                  type="button"
+                  className="rail-scroll-cue is-right"
+                  onClick={() => {
+                    const el = collapsedRailRef.current;
+                    if (!el) return;
+                    const step = Math.max(140, Math.round(el.clientWidth * 0.8));
+                    const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+                    el.scrollTo({ left: el.scrollLeft + step, behavior: reduced ? 'auto' : 'smooth' });
+                  }}
+                  aria-label="More Pro tools — scroll right"
+                >
+                  <ChevronRight size={15} aria-hidden="true" />
+                </button>
               )}
             </div>
 
