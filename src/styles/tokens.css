@@ -567,6 +567,12 @@ body,
   border-color: var(--accent);
 }
 
+.overlay-pill-mode-btn.is-current {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+}
+
 .overlay-swatch-row {
   display: inline-flex;
   align-items: center;

@@ -348,6 +348,10 @@ export interface CursorTelemetry {
   airQualityAqi?: number | null;
   airQualityPm25?: number | null;
   airQualityUv?: number | null;
+  /** Observed 24h / 72h rainfall (mm) or snow depth (m) when QPE / Snow Depth overlay is active */
+  accumRain24Mm?: number | null;
+  accumRain72Mm?: number | null;
+  accumSnowDepthM?: number | null;
   wavePeriodS?: number | null;
   waveDirDeg?: number | null;
   swellHeightM?: number | null;
@@ -814,4 +818,31 @@ export interface WatchdogLogEntry {
   lat: number;
   lon: number;
   firedAtMs: number;
+}
+
+export type PrecipAccumMode = 'off' | 'qpe24' | 'qpe72' | 'snow';
+
+export interface PrecipAccumGrid {
+  west: number;
+  south: number;
+  east: number;
+  north: number;
+  cols: number;
+  rows: number;
+  /** Trailing 24-hour accumulated precipitation (mm) per grid point [rows * cols] */
+  rain24Mm: Float32Array;
+  /** Trailing 72-hour accumulated precipitation (mm) per grid point [rows * cols] */
+  rain72Mm: Float32Array;
+  /** Current snow depth on ground (meters) per grid point [rows * cols] */
+  snowDepthM: Float32Array;
+  hasRainData: boolean;
+  hasSnowData: boolean;
+  fetchedAtMs: number;
+}
+
+export interface PointPrecipAccum {
+  rain24Mm: number;
+  rain72Mm: number;
+  snowDepthM: number;
+  fetchedAtMs: number;
 }

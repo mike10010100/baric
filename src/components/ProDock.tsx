@@ -9,6 +9,7 @@ import type {
   Level2Volume,
   OverlayState,
   PaletteId,
+  PrecipAccumMode,
   RadarStation,
   SingleSiteProduct,
   StormMotionVector,
@@ -44,6 +45,8 @@ interface ProDockProps {
   onToggleMetars: () => void;
   airQualityMode: AirQualityMode;
   onCycleAirQuality: () => void;
+  precipAccumMode: PrecipAccumMode;
+  onCyclePrecipAccum: () => void;
   tempEnabled: boolean;
   onToggleTemp: () => void;
   wavesEnabled: boolean;
@@ -160,6 +163,8 @@ export function ProDock(props: ProDockProps) {
     onToggleMetars,
     airQualityMode,
     onCycleAirQuality,
+    precipAccumMode,
+    onCyclePrecipAccum,
     tempEnabled,
     onToggleTemp,
     wavesEnabled,
@@ -434,6 +439,8 @@ export function ProDock(props: ProDockProps) {
         onToggleMetars={onToggleMetars}
         airQualityMode={airQualityMode}
         onCycleAirQuality={onCycleAirQuality}
+        precipAccumMode={precipAccumMode}
+        onCyclePrecipAccum={onCyclePrecipAccum}
         tempEnabled={tempEnabled}
         onToggleTemp={onToggleTemp}
         wavesEnabled={wavesEnabled}

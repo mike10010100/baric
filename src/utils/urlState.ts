@@ -4,6 +4,7 @@ import type {
   CompositeMode,
   OverlayState,
   PaletteId,
+  PrecipAccumMode,
   SingleSiteProduct,
   SatelliteMode,
   TdwrProduct,
@@ -34,6 +35,7 @@ export interface ParsedUrlState {
   frontsEnabled?: boolean;
   metarsEnabled?: boolean;
   airQualityMode?: AirQualityMode;
+  precipAccumMode?: PrecipAccumMode;
   wavesEnabled?: boolean;
   tempEnabled?: boolean;
   futureEnabled?: boolean;
@@ -79,6 +81,7 @@ export interface ShareableAppState {
   frontsEnabled?: boolean;
   metarsEnabled?: boolean;
   airQualityMode?: AirQualityMode;
+  precipAccumMode?: PrecipAccumMode;
   wavesEnabled: boolean;
   tempEnabled: boolean;
   futureEnabled: boolean;
@@ -314,6 +317,21 @@ function parseOverlayParams(params: URLSearchParams, out: ParsedUrlState): void 
     out.airQualityMode = 'off';
     out.hasAnyParam = true;
   }
+  const accumRaw = params.get('accum')?.toLowerCase();
+  const accumMap: Record<string, PrecipAccumMode> = {
+    '24h': 'qpe24',
+    qpe24: 'qpe24',
+    '1': 'qpe24',
+    '72h': 'qpe72',
+    qpe72: 'qpe72',
+    snow: 'snow',
+    '0': 'off',
+    off: 'off',
+  };
+  if (accumRaw && accumRaw in accumMap) {
+    out.precipAccumMode = accumMap[accumRaw];
+    out.hasAnyParam = true;
+  }
   applyBoolField(params, 'waves', out, (v) => {
     out.wavesEnabled = v;
   });
@@ -531,6 +549,9 @@ function appendOverlayParams(parts: string[], state: ShareableAppState): void {
     [Boolean(state.metarsEnabled), 'metars=1'],
     [state.airQualityMode === 'aqi', 'aqi=1'],
     [state.airQualityMode === 'uv', 'aqi=uv'],
+    [state.precipAccumMode === 'qpe24', 'accum=24h'],
+    [state.precipAccumMode === 'qpe72', 'accum=72h'],
+    [state.precipAccumMode === 'snow', 'accum=snow'],
     [state.wavesEnabled, 'waves=1'],
     [state.tempEnabled, 'temp=1'],
     [state.futureEnabled, 'f=1'],

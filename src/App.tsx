@@ -8,7 +8,18 @@ import {
   useState,
   type ReactNode,
 } from 'react';
-import { Activity, Compass, Plane, Sun, Thermometer, Waves, X, Zap } from 'lucide-react';
+import {
+  Activity,
+  CloudRain,
+  Compass,
+  Plane,
+  Snowflake,
+  Sun,
+  Thermometer,
+  Waves,
+  X,
+  Zap,
+} from 'lucide-react';
 import { DarkSkyBanner } from './components/DarkSkyBanner';
 import { InstallBanner } from './components/InstallBanner';
 import { TelemetryBar } from './components/TelemetryBar';
@@ -40,6 +51,7 @@ import type {
   MetarObservation,
   OverlayState,
   PaletteId,
+  PrecipAccumMode,
   RadarStation,
   RegionPreset,
   SatelliteMode,
@@ -384,12 +396,96 @@ function AirQualityLegendPill({
   );
 }
 
+const QPE_LEGEND_GRADIENT =
+  'linear-gradient(to right, #10b981 0%, #06b6d4 18%, #2563eb 40%, #7c3aed 65%, #db2777 85%, #f97316 100%)';
+const SNOW_LEGEND_GRADIENT =
+  'linear-gradient(to right, #bae6fd 0%, #38bdf8 16%, #3b82f6 35%, #6366f1 58%, #a855f7 80%, #ec4899 100%)';
+
+const ACCUM_PILL_OPTIONS: Array<[Exclude<PrecipAccumMode, 'off'>, string]> = [
+  ['qpe24', '24h'],
+  ['qpe72', '72h'],
+  ['snow', 'Snow'],
+];
+
+function resolveAccumTicks(
+  mode: Exclude<PrecipAccumMode, 'off'>,
+  units: UnitPreferences,
+): string[] {
+  const imp = units.distance === 'mi';
+  if (mode === 'snow') {
+    return imp ? ['1"', '6"', '18"', '36"', '72"+'] : ['2', '15', '45', '90', '180+ cm'];
+  }
+  if (mode === 'qpe72') {
+    return imp ? ['0.1"', '1"', '3"', '6"', '10"+'] : ['2', '25', '75', '150', '250+ mm'];
+  }
+  return imp ? ['0.1"', '0.5"', '1.5"', '3"', '6"+'] : ['2', '15', '40', '75', '150+ mm'];
+}
+
+function PrecipAccumLegendPill({
+  mode,
+  units,
+  onSelectMode,
+  onHide,
+}: {
+  mode: Exclude<PrecipAccumMode, 'off'>;
+  units: UnitPreferences;
+  onSelectMode: (m: Exclude<PrecipAccumMode, 'off'>) => void;
+  onHide: () => void;
+}) {
+  const isSnow = mode === 'snow';
+  const title = isSnow ? 'Snow Depth' : mode === 'qpe72' ? '72h Rain' : '24h Rain';
+  const ticks = resolveAccumTicks(mode, units);
+  return (
+    <div className="active-overlay-pill glass-pill is-waves" aria-label={`${title} color scale`}>
+      {isSnow ? (
+        <Snowflake size={12} aria-hidden="true" />
+      ) : (
+        <CloudRain size={12} aria-hidden="true" />
+      )}
+      <span className="wave-legend-title">{title}</span>
+      <div className="wave-legend-scale">
+        <span
+          className="wave-legend-bar"
+          style={{ background: isSnow ? SNOW_LEGEND_GRADIENT : QPE_LEGEND_GRADIENT }}
+          aria-hidden="true"
+        />
+        <span className="wave-legend-ticks">
+          {ticks.map((t) => (
+            <span key={t}>{t}</span>
+          ))}
+        </span>
+      </div>
+      {ACCUM_PILL_OPTIONS.map(([id, lbl]) => (
+        <button
+          key={id}
+          type="button"
+          className={`overlay-pill-mode-btn${mode === id ? ' is-current' : ''}`}
+          onClick={() => onSelectMode(id)}
+          aria-pressed={mode === id}
+        >
+          {lbl}
+        </button>
+      ))}
+      <button
+        type="button"
+        className="overlay-pill-close"
+        onClick={onHide}
+        aria-label="Hide Rainfall Totals and Snow Depth overlay"
+        title="Hide Rain / Snow Accum (R)"
+      >
+        <X size={11} aria-hidden="true" />
+      </button>
+    </div>
+  );
+}
+
 function ActiveOverlayPills({
   tempEnabled,
   wavesEnabled,
   frontsEnabled,
   metarsEnabled,
   airQualityMode,
+  precipAccumMode,
   units,
   overlays,
   stormTracksBundle,
@@ -399,6 +495,8 @@ function ActiveOverlayPills({
   onHideMetars,
   onSwapAirQuality,
   onHideAirQuality,
+  onSelectPrecipAccum,
+  onHidePrecipAccum,
   onHideStormTracks,
   onHideLightning,
 }: {
@@ -407,6 +505,7 @@ function ActiveOverlayPills({
   frontsEnabled: boolean;
   metarsEnabled: boolean;
   airQualityMode: AirQualityMode;
+  precipAccumMode: PrecipAccumMode;
   units: UnitPreferences;
   overlays: OverlayState;
   stormTracksBundle: StormTracksBundle | null;
@@ -416,6 +515,8 @@ function ActiveOverlayPills({
   onHideMetars: () => void;
   onSwapAirQuality: () => void;
   onHideAirQuality: () => void;
+  onSelectPrecipAccum: (m: Exclude<PrecipAccumMode, 'off'>) => void;
+  onHidePrecipAccum: () => void;
   onHideStormTracks: () => void;
   onHideLightning: () => void;
 }) {
@@ -426,7 +527,8 @@ function ActiveOverlayPills({
     tempEnabled ||
     frontsEnabled ||
     metarsEnabled ||
-    airQualityMode !== 'off';
+    airQualityMode !== 'off' ||
+    precipAccumMode !== 'off';
   if (!anyVisible) return null;
 
   return (
@@ -532,6 +634,14 @@ function ActiveOverlayPills({
           onHide={onHideAirQuality}
         />
       )}
+      {precipAccumMode !== 'off' && (
+        <PrecipAccumLegendPill
+          mode={precipAccumMode}
+          units={units}
+          onSelectMode={onSelectPrecipAccum}
+          onHide={onHidePrecipAccum}
+        />
+      )}
       {overlays.stormTracks && (
         <div className="active-overlay-pill glass-pill">
           <Compass size={12} className="accent" aria-hidden="true" />
@@ -622,6 +732,9 @@ export default function App() {
   );
   const [airQualityMode, setAirQualityMode] = useState<AirQualityMode>(
     () => initialUrl.airQualityMode ?? 'off',
+  );
+  const [precipAccumMode, setPrecipAccumMode] = useState<PrecipAccumMode>(
+    () => initialUrl.precipAccumMode ?? 'off',
   );
   const [tempEnabled, setTempEnabled] = useState<boolean>(() => initialUrl.tempEnabled ?? false);
   const [wavesEnabled, setWavesEnabled] = useState<boolean>(() => initialUrl.wavesEnabled ?? false);
@@ -936,6 +1049,7 @@ export default function App() {
       frontsEnabled,
       metarsEnabled,
       airQualityMode,
+      precipAccumMode,
       tempEnabled,
       wavesEnabled,
       futureEnabled,
@@ -973,6 +1087,7 @@ export default function App() {
       frontsEnabled,
       metarsEnabled,
       airQualityMode,
+      precipAccumMode,
       tempEnabled,
       wavesEnabled,
       futureEnabled,
@@ -1071,6 +1186,12 @@ export default function App() {
 
   const handleCycleAirQuality = useCallback(() => {
     setAirQualityMode((cur) => (cur === 'off' ? 'aqi' : cur === 'aqi' ? 'uv' : 'off'));
+  }, []);
+
+  const handleCyclePrecipAccum = useCallback(() => {
+    setPrecipAccumMode((cur) =>
+      cur === 'off' ? 'qpe24' : cur === 'qpe24' ? 'qpe72' : cur === 'qpe72' ? 'snow' : 'off',
+    );
   }, []);
 
   const handleToggleStormTracks = useCallback(() => {
@@ -1278,6 +1399,7 @@ export default function App() {
     onToggleFronts: () => setFrontsEnabled((v) => !v),
     onToggleMetars: () => setMetarsEnabled((v) => !v),
     onCycleAirQuality: handleCycleAirQuality,
+    onCyclePrecipAccum: handleCyclePrecipAccum,
     onToggleTemp: () => setTempEnabled((v) => !v),
     onToggleWaves: () => setWavesEnabled((v) => !v),
     onToggleMeasureMode: tripClip.handleToggleMeasureMode,
@@ -1347,6 +1469,7 @@ export default function App() {
         frontsEnabled ||
         metarsEnabled ||
         airQualityMode !== 'off' ||
+        precipAccumMode !== 'off' ||
         overlays.stormTracks ||
         overlays.lightning,
     });
@@ -1407,6 +1530,8 @@ export default function App() {
         onToggleMetars={() => setMetarsEnabled((v) => !v)}
         airQualityMode={airQualityMode}
         onCycleAirQuality={handleCycleAirQuality}
+        precipAccumMode={precipAccumMode}
+        onCyclePrecipAccum={handleCyclePrecipAccum}
         tempEnabled={tempEnabled}
         onToggleTemp={() => setTempEnabled((v) => !v)}
         wavesEnabled={wavesEnabled}
@@ -1482,6 +1607,7 @@ export default function App() {
             frontsEnabled={frontsEnabled}
             metarsEnabled={metarsEnabled}
             airQualityMode={airQualityMode}
+            precipAccumMode={precipAccumMode}
             tempEnabled={tempEnabled}
             wavesEnabled={wavesEnabled}
             units={themePrefs.units}
@@ -1606,6 +1732,7 @@ export default function App() {
           frontsEnabled={frontsEnabled}
           metarsEnabled={metarsEnabled}
           airQualityMode={airQualityMode}
+          precipAccumMode={precipAccumMode}
           units={themePrefs.units}
           overlays={overlays}
           stormTracksBundle={stormTracksBundle}
@@ -1615,6 +1742,8 @@ export default function App() {
           onHideMetars={() => setMetarsEnabled(false)}
           onSwapAirQuality={() => setAirQualityMode((m) => (m === 'aqi' ? 'uv' : 'aqi'))}
           onHideAirQuality={() => setAirQualityMode('off')}
+          onSelectPrecipAccum={setPrecipAccumMode}
+          onHidePrecipAccum={() => setPrecipAccumMode('off')}
           onHideStormTracks={() => setOverlays((o) => ({ ...o, stormTracks: false }))}
           onHideLightning={() => setOverlays((o) => ({ ...o, lightning: false }))}
         />
@@ -1669,6 +1798,8 @@ export default function App() {
             onToggleMetars={() => setMetarsEnabled((v) => !v)}
             airQualityMode={airQualityMode}
             onCycleAirQuality={handleCycleAirQuality}
+            precipAccumMode={precipAccumMode}
+            onCyclePrecipAccum={handleCyclePrecipAccum}
             tempEnabled={tempEnabled}
             onToggleTemp={() => setTempEnabled((v) => !v)}
             wavesEnabled={wavesEnabled}

@@ -2,10 +2,12 @@ import { useEffect, useRef, useState } from 'react';
 import {
   Activity,
   Check,
+  CloudRain,
   Compass,
   Download,
   Plane,
   Ruler,
+  Snowflake,
   Sun,
   Thermometer,
   Waves,
@@ -31,6 +33,7 @@ import type {
   ColorSchemePreference,
   DistanceUnit,
   PaletteId,
+  PrecipAccumMode,
   PressureUnit,
   RegionPreset,
   SatelliteMode,
@@ -96,6 +99,8 @@ export interface SettingsPopoverProps {
   onToggleMetars: () => void;
   airQualityMode: AirQualityMode;
   onCycleAirQuality: () => void;
+  precipAccumMode: PrecipAccumMode;
+  onCyclePrecipAccum: () => void;
   telemetryEnabled: boolean;
   onToggleTelemetry: () => void;
 }
@@ -715,6 +720,37 @@ function AirQualitySettingRow(props: {
   );
 }
 
+const ACCUM_MODE_LABELS: Record<PrecipAccumMode, string> = {
+  off: 'Off',
+  qpe24: '24h Rain',
+  qpe72: '72h Rain',
+  snow: 'Snow Depth',
+};
+
+function PrecipAccumSettingRow(props: {
+  precipAccumMode: PrecipAccumMode;
+  onCyclePrecipAccum: () => void;
+}) {
+  const { precipAccumMode, onCyclePrecipAccum } = props;
+  const Icon = precipAccumMode === 'snow' ? Snowflake : CloudRain;
+  return (
+    <div className="setting-label-row">
+      <span className="setting-label">Rain Totals &amp; Snow</span>
+      <button
+        type="button"
+        className={`chip-toggle is-waves ${precipAccumMode !== 'off' ? 'is-on' : ''}`}
+        onClick={onCyclePrecipAccum}
+        aria-pressed={precipAccumMode !== 'off'}
+        title="Cycle 24h Rainfall (QPE), 72h Rainfall (QPE), Ground Snow Depth (NOHRSC + Global), or Off (R)"
+      >
+        <Icon size={12} aria-hidden="true" style={{ marginRight: 4, verticalAlign: -1 }} />
+        {ACCUM_MODE_LABELS[precipAccumMode]}
+        <span className="kbd-hint"> (R)</span>
+      </button>
+    </div>
+  );
+}
+
 function LayersSettingsTab(props: {
   satelliteMode: SatelliteMode;
   onChangeSatelliteMode: (mode: SatelliteMode) => void;
@@ -754,6 +790,8 @@ function LayersSettingsTab(props: {
   onToggleMetars: () => void;
   airQualityMode: AirQualityMode;
   onCycleAirQuality: () => void;
+  precipAccumMode: PrecipAccumMode;
+  onCyclePrecipAccum: () => void;
   onHidePopover: () => void;
 }) {
   const {
@@ -795,6 +833,8 @@ function LayersSettingsTab(props: {
     onToggleMetars,
     airQualityMode,
     onCycleAirQuality,
+    precipAccumMode,
+    onCyclePrecipAccum,
     onHidePopover,
   } = props;
 
@@ -980,6 +1020,10 @@ function LayersSettingsTab(props: {
           airQualityMode={airQualityMode}
           onCycleAirQuality={onCycleAirQuality}
         />
+        <PrecipAccumSettingRow
+          precipAccumMode={precipAccumMode}
+          onCyclePrecipAccum={onCyclePrecipAccum}
+        />
       </div>
     </div>
   );
@@ -1133,6 +1177,8 @@ export default function SettingsPopover(props: SettingsPopoverProps) {
     onToggleMetars,
     airQualityMode,
     onCycleAirQuality,
+    precipAccumMode,
+    onCyclePrecipAccum,
     telemetryEnabled,
     onToggleTelemetry,
   } = props;
@@ -1281,6 +1327,8 @@ export default function SettingsPopover(props: SettingsPopoverProps) {
           onToggleMetars={onToggleMetars}
           airQualityMode={airQualityMode}
           onCycleAirQuality={onCycleAirQuality}
+          precipAccumMode={precipAccumMode}
+          onCyclePrecipAccum={onCyclePrecipAccum}
           onHidePopover={onHidePopover}
         />
       </div>

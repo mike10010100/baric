@@ -22,6 +22,7 @@ import type {
   CursorTelemetry,
   MarineGrid,
   MetarObservation,
+  PrecipAccumGrid,
   SingleSiteProduct,
   TemperatureGrid,
   WindGrid,
@@ -51,6 +52,7 @@ export interface MouseMoveContext {
   marineGrid: MarineGrid | null;
   tempGrid: TemperatureGrid | null;
   aqGrid: AirQualityGrid | null;
+  accumGrid: PrecipAccumGrid | null;
   lastMoveTsRef: { current: number };
   setAlertHoverTip: (
     updater: AlertHoverTip | null | ((prev: AlertHoverTip | null) => AlertHoverTip | null),
@@ -403,6 +405,32 @@ function sampleHoveredAirQuality(
   };
 }
 
+function sampleHoveredAccum(
+  cur: RadarMapProps,
+  grid: PrecipAccumGrid | null,
+  lat: number,
+  lon: number,
+): { rain24Mm: number | null; rain72Mm: number | null; snowDepthM: number | null } {
+  const mode = cur.precipAccumMode ?? 'off';
+  if (mode === 'off' || !grid) return { rain24Mm: null, rain72Mm: null, snowDepthM: null };
+  const lonSpan = Math.max(1e-4, grid.east - grid.west);
+  const latSpan = Math.max(1e-4, grid.north - grid.south);
+  const mid = 0.5 * (grid.west + grid.east);
+  const fx = (lon + Math.round((mid - lon) / 360) * 360 - grid.west) / lonSpan;
+  const fy = (lat - grid.south) / latSpan;
+  if (fx < 0 || fx > 1 || fy < 0 || fy > 1) {
+    return { rain24Mm: null, rain72Mm: null, snowDepthM: null };
+  }
+  const c = Math.min(grid.cols - 1, Math.max(0, Math.round(fx * (grid.cols - 1))));
+  const r = Math.min(grid.rows - 1, Math.max(0, Math.round(fy * (grid.rows - 1))));
+  const idx = r * grid.cols + c;
+  return {
+    rain24Mm: mode === 'qpe24' ? grid.rain24Mm[idx] : null,
+    rain72Mm: mode === 'qpe72' ? grid.rain72Mm[idx] : null,
+    snowDepthM: mode === 'snow' ? grid.snowDepthM[idx] : null,
+  };
+}
+
 function sampleHoveredBuoy(
   map: maplibregl.Map,
   point: maplibregl.Point,
@@ -449,6 +477,7 @@ function buildCompositeTelemetry(
       ? sampleTemperatureAt(ctx.tempGrid, lat, lon, forecastHour)
       : null;
   const aqSample = sampleHoveredAirQuality(cur, ctx.aqGrid, lat, lon, forecastHour);
+  const accumSample = sampleHoveredAccum(cur, ctx.accumGrid, lat, lon);
   const hoveredBuoy = sampleHoveredBuoy(map, e.point, cur.wavesEnabled, ctx.buoysById);
 
   const { echoTopKft, echoTopSource } = resolveCursorEchoTop(
@@ -478,6 +507,9 @@ function buildCompositeTelemetry(
     airQualityAqi: aqSample.aqi,
     airQualityPm25: aqSample.pm25,
     airQualityUv: aqSample.uv,
+    accumRain24Mm: accumSample.rain24Mm,
+    accumRain72Mm: accumSample.rain72Mm,
+    accumSnowDepthM: accumSample.snowDepthM,
     waveHeightM: hoveredBuoy?.waveHeightM ?? marineSample?.waveHeightM ?? null,
     wavePeriodS: hoveredBuoy?.dominantPeriodS ?? marineSample?.wavePeriodS ?? null,
     waveDirDeg: hoveredBuoy?.meanWaveDirDeg ?? marineSample?.waveDirDeg ?? null,
