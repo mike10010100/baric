@@ -157,6 +157,30 @@ export interface AirQualityGrid {
   fetchedAtMs: number;
 }
 
+export type AirPollutant = 'pm25' | 'ozone' | 'pm10';
+
+export interface AirMonitorObservation {
+  id: string;
+  siteName: string;
+  lat: number;
+  lon: number;
+  timeMs: number;
+  aqi: number;
+  pollutantAqi: Record<AirPollutant, number | null>;
+  concentrations: Record<AirPollutant, number | null>;
+}
+
+export interface AirPollutantReading {
+  pollutant: AirPollutant;
+  aqi: number;
+  concentration: number | null;
+  monitor: {
+    siteName: string;
+    distanceKm: number;
+    timeMs: number;
+  } | null;
+}
+
 export interface PointAirQuality {
   usAqi: number | null;
   europeanAqi: number | null;
@@ -166,6 +190,12 @@ export interface PointAirQuality {
   uvMaxToday: number | null;
   dust: number | null;
   timeIso: string;
+  /** Whether headline US AQI comes from a measured EPA AirNow monitor or CAMS model */
+  source?: 'measured' | 'modeled';
+  dominantPollutant?: AirPollutant;
+  readings?: AirPollutantReading[];
+  /** Only populated when no real monitor is within 40 km */
+  modelPeak24hAqi?: number | null;
 }
 
 export interface BuoyObservation {

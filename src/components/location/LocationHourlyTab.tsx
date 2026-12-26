@@ -185,7 +185,7 @@ export function LocationHourlyTab(props: LocationHourlyTabProps) {
     <div className="drawer-tab-content">
       <MetricsGrid weather={weather} units={units} />
 
-      <LocationAirQualityCard weather={weather} />
+      <LocationAirQualityCard weather={weather} units={units} nowMs={nowMs} />
 
       <LocationMarineCard
         weather={weather}

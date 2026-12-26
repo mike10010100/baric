@@ -1,5 +1,13 @@
-import type { AirQualityGrid, AirQualityMode, PointAirQuality } from '../types/radar';
+import type {
+  AirMonitorObservation,
+  AirPollutant,
+  AirPollutantReading,
+  AirQualityGrid,
+  AirQualityMode,
+  PointAirQuality,
+} from '../types/radar';
 import { fetchWithTimeout, safeParseJson } from '../utils/fetchWithTimeout';
+import { haversineKm } from '../utils/geoMeasure';
 
 export interface AirQualityViewport {
   west: number;
@@ -11,12 +19,35 @@ export interface AirQualityViewport {
 const AQ_API_BASE = 'https://air-quality-api.open-meteo.com/v1/air-quality';
 const NOAA_NDGD_SMOKE_URL =
   'https://services9.arcgis.com/RHVPKKiFTONKtxq3/arcgis/rest/services/NDGD_SmokeForecast_v1/FeatureServer/0/query?where=1%3D1&outFields=smoke_classdesc,referencedate,todate&f=geojson&outSR=4326';
+const AIRNOW_QUERY_URL =
+  'https://services.arcgis.com/cJ9YHowT8TU7DUyn/arcgis/rest/services/Air_Now_Monitor_Data_Public/FeatureServer/0/query';
+const AIRNOW_OUT_FIELDS =
+  'AQSID,SiteName,Latitude,Longitude,ValidTime,OZONEPM_AQI,PM25_AQI,OZONE_AQI,PM10_AQI,PM25,OZONE,PM10';
 
 const GRID_CACHE_TTL_MS = 25 * 60 * 1000;
 const POINT_CACHE_TTL_MS = 12 * 60 * 1000;
 const SMOKE_CACHE_TTL_MS = 20 * 60 * 1000;
+const AIRNOW_CACHE_TTL_MS = 10 * 60 * 1000;
+const AIRNOW_MAX_AGE_MS = 4 * 60 * 60 * 1000;
+const MONITOR_MAX_DISTANCE_KM = 40;
+const OZONE_UGM3_PER_PPB = 1.96;
 const MAX_GRID_CACHE = 12;
 const FORECAST_HOURS = 7;
+
+export const POLLUTANT_LABELS: Record<AirPollutant, string> = {
+  pm25: 'PM2.5',
+  ozone: 'Ozone',
+  pm10: 'PM10',
+};
+
+const POLLUTANT_ORDER: readonly AirPollutant[] = ['pm25', 'ozone', 'pm10'];
+
+export function formatPollutantAmount(pollutant: AirPollutant, amount: number | null): string {
+  if (amount === null || !Number.isFinite(amount) || amount < 0) return '—';
+  const unit = pollutant === 'ozone' ? 'ppb' : 'µg/m³';
+  if (amount < 1) return `Under 1 ${unit}`;
+  return pollutant === 'pm25' ? `${amount.toFixed(1)} ${unit}` : `${Math.round(amount)} ${unit}`;
+}
 
 export const AQI_MAX_SCALE = 300;
 export const UV_MAX_SCALE = 12;
@@ -72,6 +103,8 @@ const pointCache = new Map<string, { data: PointAirQuality; fetchedAtMs: number 
 
 let smokeCache: { geojson: GeoJSON.FeatureCollection; fetchedAtMs: number } | null = null;
 let smokeInFlight: Promise<GeoJSON.FeatureCollection | null> | null = null;
+let airNowCache: { monitors: AirMonitorObservation[]; fetchedAtMs: number } | null = null;
+let airNowInFlight: Promise<AirMonitorObservation[]> | null = null;
 
 function resolveQuantStep(spanLon: number): number {
   if (spanLon <= 6) return 0.25;
@@ -455,18 +488,344 @@ export async function fetchNoaaSmokePlumes(
   }
 }
 
+interface RawAirNowFeature {
+  attributes?: Record<string, unknown>;
+}
+
+interface RawAirNowResponse {
+  features?: RawAirNowFeature[];
+}
+
+function cleanAirNowAqi(v: unknown): number | null {
+  const n = numOrNull(v);
+  return n !== null && n >= 0 ? Math.round(n) : null;
+}
+
+function cleanAirNowConcentration(v: unknown): number | null {
+  const n = numOrNull(v);
+  return n !== null && n > -15 ? Math.max(0, n) : null;
+}
+
+function parseAirNowRow(
+  attrs: Record<string, unknown> | undefined,
+  nowMs: number,
+): AirMonitorObservation | null {
+  if (!attrs) return null;
+  const id = typeof attrs.AQSID === 'string' ? attrs.AQSID.trim() : '';
+  const lat = numOrNull(attrs.Latitude);
+  const lon = numOrNull(attrs.Longitude);
+  const timeMs = numOrNull(attrs.ValidTime);
+  const aqi = cleanAirNowAqi(attrs.OZONEPM_AQI);
+  if (!id || lat === null || lon === null || timeMs === null || aqi === null) return null;
+  if (lat < -90 || lat > 90 || lon < -180 || lon > 180) return null;
+  if (nowMs - timeMs > AIRNOW_MAX_AGE_MS || timeMs > nowMs + 60 * 60 * 1000) return null;
+
+  const rawSite = typeof attrs.SiteName === 'string' ? attrs.SiteName.trim() : '';
+  return {
+    id,
+    siteName: rawSite || id,
+    lat,
+    lon,
+    timeMs,
+    aqi,
+    pollutantAqi: {
+      pm25: cleanAirNowAqi(attrs.PM25_AQI),
+      ozone: cleanAirNowAqi(attrs.OZONE_AQI),
+      pm10: cleanAirNowAqi(attrs.PM10_AQI),
+    },
+    concentrations: {
+      pm25: cleanAirNowConcentration(attrs.PM25),
+      ozone: cleanAirNowConcentration(attrs.OZONE),
+      pm10: cleanAirNowConcentration(attrs.PM10),
+    },
+  };
+}
+
+export function parseAirNowMonitors(
+  raw: RawAirNowResponse | null,
+  nowMs: number = Date.now(),
+): AirMonitorObservation[] {
+  if (!raw || !Array.isArray(raw.features)) return [];
+  const newestById = new Map<string, AirMonitorObservation>();
+  for (const feat of raw.features) {
+    const obs = parseAirNowRow(feat.attributes, nowMs);
+    if (!obs) continue;
+    const prev = newestById.get(obs.id);
+    if (!prev || obs.timeMs > prev.timeMs) newestById.set(obs.id, obs);
+  }
+  return Array.from(newestById.values());
+}
+
+function buildAirNowQueryUrl(bbox?: {
+  west: number;
+  south: number;
+  east: number;
+  north: number;
+}): string {
+  const params = new URLSearchParams({
+    where: "OZONEPM_AQI IS NOT NULL AND ValidTime >= CURRENT_TIMESTAMP - INTERVAL '3' HOUR",
+    outFields: AIRNOW_OUT_FIELDS,
+    returnGeometry: 'false',
+    orderByFields: 'ValidTime DESC',
+    f: 'json',
+  });
+  if (bbox) {
+    params.set(
+      'geometry',
+      `${bbox.west.toFixed(3)},${bbox.south.toFixed(3)},${bbox.east.toFixed(3)},${bbox.north.toFixed(3)}`,
+    );
+    params.set('geometryType', 'esriGeometryEnvelope');
+    params.set('inSR', '4326');
+    params.set('spatialRel', 'esriSpatialRelIntersects');
+  }
+  return `${AIRNOW_QUERY_URL}?${params.toString()}`;
+}
+
+export async function fetchAirNowMonitors(signal?: AbortSignal): Promise<AirMonitorObservation[]> {
+  if (airNowCache && Date.now() - airNowCache.fetchedAtMs < AIRNOW_CACHE_TTL_MS) {
+    return airNowCache.monitors;
+  }
+  if (airNowInFlight) return airNowInFlight;
+
+  const job = (async () => {
+    try {
+      const res = await fetchWithTimeout(buildAirNowQueryUrl(), { signal }, 10_000);
+      if (!res.ok) return airNowCache?.monitors ?? [];
+      const raw = await safeParseJson<RawAirNowResponse>(res);
+      const monitors = parseAirNowMonitors(raw);
+      if (monitors.length > 0) {
+        airNowCache = { monitors, fetchedAtMs: Date.now() };
+      }
+      return monitors.length > 0 ? monitors : (airNowCache?.monitors ?? []);
+    } catch {
+      return airNowCache?.monitors ?? [];
+    }
+  })();
+
+  airNowInFlight = job;
+  try {
+    return await job;
+  } finally {
+    if (airNowInFlight === job) airNowInFlight = null;
+  }
+}
+
+export function buildAirNowMonitorsGeoJson(
+  monitors: AirMonitorObservation[],
+): GeoJSON.FeatureCollection {
+  return {
+    type: 'FeatureCollection',
+    features: monitors.map((m) => ({
+      type: 'Feature',
+      geometry: { type: 'Point', coordinates: [m.lon, m.lat] },
+      properties: {
+        id: m.id,
+        siteName: m.siteName,
+        aqi: m.aqi,
+        label: String(m.aqi),
+        color: classifyUsAqi(m.aqi).color,
+      },
+    })),
+  };
+}
+
+function isInAirNowCoverage(lat: number, lon: number): boolean {
+  return lat >= 14 && lat <= 72 && lon >= -180 && lon <= -52;
+}
+
+async function fetchLocalAirNowMonitors(
+  lat: number,
+  lon: number,
+  signal?: AbortSignal,
+): Promise<AirMonitorObservation[]> {
+  if (!isInAirNowCoverage(lat, lon)) return [];
+  if (airNowCache && Date.now() - airNowCache.fetchedAtMs < AIRNOW_CACHE_TTL_MS) {
+    return airNowCache.monitors.filter(
+      (m) => haversineKm({ lat, lon }, { lat: m.lat, lon: m.lon }) <= MONITOR_MAX_DISTANCE_KM,
+    );
+  }
+  const latPad = 0.45;
+  const lonPad = 0.45 / Math.max(0.25, Math.cos((lat * Math.PI) / 180));
+  const url = buildAirNowQueryUrl({
+    west: lon - lonPad,
+    south: lat - latPad,
+    east: lon + lonPad,
+    north: lat + latPad,
+  });
+  try {
+    const res = await fetchWithTimeout(url, { signal }, 6_000);
+    if (!res.ok) return [];
+    const raw = await safeParseJson<RawAirNowResponse>(res);
+    return parseAirNowMonitors(raw);
+  } catch {
+    return [];
+  }
+}
+
+interface ModeledPollutantsInput {
+  aqi: Record<AirPollutant, number | null>;
+  concentrations: Record<AirPollutant, number | null>;
+}
+
+function findNearestMeasuredReading(
+  lat: number,
+  lon: number,
+  monitors: AirMonitorObservation[],
+  pollutant: AirPollutant,
+): AirPollutantReading | null {
+  let best: { obs: AirMonitorObservation; dist: number; aqi: number } | null = null;
+  for (const obs of monitors) {
+    const aqi = obs.pollutantAqi[pollutant];
+    if (aqi === null) continue;
+    const dist = haversineKm({ lat, lon }, { lat: obs.lat, lon: obs.lon });
+    if (dist > MONITOR_MAX_DISTANCE_KM) continue;
+    if (!best || dist < best.dist) best = { obs, dist, aqi };
+  }
+  if (!best) return null;
+  return {
+    pollutant,
+    aqi: best.aqi,
+    concentration: best.obs.concentrations[pollutant],
+    monitor: { siteName: best.obs.siteName, distanceKm: best.dist, timeMs: best.obs.timeMs },
+  };
+}
+
+function findNearestOverallMonitor(
+  lat: number,
+  lon: number,
+  monitors: AirMonitorObservation[],
+): { obs: AirMonitorObservation; dist: number } | null {
+  let best: { obs: AirMonitorObservation; dist: number } | null = null;
+  for (const obs of monitors) {
+    const dist = haversineKm({ lat, lon }, { lat: obs.lat, lon: obs.lon });
+    if (dist <= MONITOR_MAX_DISTANCE_KM && (!best || dist < best.dist)) {
+      best = { obs, dist };
+    }
+  }
+  return best;
+}
+
+export function summarizePointPollutants(
+  lat: number,
+  lon: number,
+  monitors: AirMonitorObservation[],
+  modeled: ModeledPollutantsInput,
+  modelPeak24hAqi: number | null,
+): {
+  usAqi: number | null;
+  source: 'measured' | 'modeled';
+  dominantPollutant?: AirPollutant;
+  readings: AirPollutantReading[];
+  modelPeak24hAqi: number | null;
+} {
+  const readings: AirPollutantReading[] = [];
+  for (const pollutant of POLLUTANT_ORDER) {
+    const measured = findNearestMeasuredReading(lat, lon, monitors, pollutant);
+    if (measured) {
+      readings.push(measured);
+      continue;
+    }
+    const modAqi = modeled.aqi[pollutant];
+    if (modAqi !== null) {
+      readings.push({
+        pollutant,
+        aqi: Math.round(modAqi),
+        concentration: modeled.concentrations[pollutant],
+        monitor: null,
+      });
+    }
+  }
+  readings.sort((a, b) => b.aqi - a.aqi);
+
+  const anyMeasured = readings.some((r) => r.monitor !== null);
+  const top = readings[0];
+  if (top) {
+    return {
+      usAqi: top.aqi,
+      source: top.monitor ? 'measured' : 'modeled',
+      dominantPollutant: top.pollutant,
+      readings,
+      modelPeak24hAqi: anyMeasured ? null : modelPeak24hAqi,
+    };
+  }
+
+  const nearestAny = findNearestOverallMonitor(lat, lon, monitors);
+  if (nearestAny) {
+    return {
+      usAqi: nearestAny.obs.aqi,
+      source: 'measured',
+      readings: [],
+      modelPeak24hAqi: null,
+    };
+  }
+
+  return { usAqi: null, source: 'modeled', readings: [], modelPeak24hAqi };
+}
+
 interface RawPointAqResponse {
   current?: {
     time?: string;
     us_aqi?: number | null;
+    us_aqi_pm2_5?: number | null;
+    us_aqi_ozone?: number | null;
+    us_aqi_pm10?: number | null;
     european_aqi?: number | null;
     pm2_5?: number | null;
+    ozone?: number | null;
     pm10?: number | null;
     uv_index?: number | null;
     dust?: number | null;
   };
   hourly?: {
     uv_index?: Array<number | null>;
+    us_aqi?: Array<number | null>;
+  };
+}
+
+function maxFinite(values: Array<number | null> | undefined): number | null {
+  let maxVal: number | null = null;
+  for (const v of values ?? []) {
+    const n = numOrNull(v);
+    if (n !== null && (maxVal === null || n > maxVal)) maxVal = n;
+  }
+  return maxVal;
+}
+
+async function fetchOpenMeteoPointAq(
+  lat: number,
+  lon: number,
+  signal?: AbortSignal,
+): Promise<RawPointAqResponse | null> {
+  const params = new URLSearchParams({
+    latitude: lat.toFixed(3),
+    longitude: lon.toFixed(3),
+    current:
+      'us_aqi,us_aqi_pm2_5,us_aqi_ozone,us_aqi_pm10,european_aqi,pm2_5,ozone,pm10,uv_index,dust',
+    hourly: 'uv_index,us_aqi',
+    forecast_days: '1',
+    timezone: 'auto',
+  });
+  try {
+    const res = await fetchWithTimeout(`${AQ_API_BASE}?${params.toString()}`, { signal }, 8_000);
+    return res.ok ? await safeParseJson<RawPointAqResponse>(res) : null;
+  } catch {
+    return null;
+  }
+}
+
+function extractModeledPollutants(cur: RawPointAqResponse['current']): ModeledPollutantsInput {
+  const ozoneUgm3 = numOrNull(cur?.ozone);
+  return {
+    aqi: {
+      pm25: numOrNull(cur?.us_aqi_pm2_5),
+      ozone: numOrNull(cur?.us_aqi_ozone),
+      pm10: numOrNull(cur?.us_aqi_pm10),
+    },
+    concentrations: {
+      pm25: numOrNull(cur?.pm2_5),
+      ozone: ozoneUgm3 !== null ? ozoneUgm3 / OZONE_UGM3_PER_PPB : null,
+      pm10: numOrNull(cur?.pm10),
+    },
   };
 }
 
@@ -481,41 +840,41 @@ export async function fetchPointAirQuality(
     return cached.data;
   }
 
-  const params = new URLSearchParams({
-    latitude: lat.toFixed(3),
-    longitude: lon.toFixed(3),
-    current: 'us_aqi,european_aqi,pm2_5,pm10,uv_index,dust',
-    hourly: 'uv_index',
-    forecast_days: '1',
-    timezone: 'auto',
-  });
+  const [raw, monitors] = await Promise.all([
+    fetchOpenMeteoPointAq(lat, lon, signal),
+    fetchLocalAirNowMonitors(lat, lon, signal),
+  ]);
+  const cur = raw?.current;
+  if (!cur && monitors.length === 0) return null;
 
-  try {
-    const res = await fetchWithTimeout(`${AQ_API_BASE}?${params.toString()}`, { signal }, 8_000);
-    if (!res.ok) return null;
-    const raw = await safeParseJson<RawPointAqResponse>(res);
-    const cur = raw?.current;
-    if (!cur) return null;
+  const uvMaxToday = maxFinite(raw?.hourly?.uv_index);
+  const rawPeak24h = maxFinite(raw?.hourly?.us_aqi);
+  const peak24hRounded = rawPeak24h !== null ? Math.round(rawPeak24h) : null;
+  const summary = summarizePointPollutants(
+    lat,
+    lon,
+    monitors,
+    extractModeledPollutants(cur),
+    peak24hRounded,
+  );
+  const pm25Reading = summary.readings.find((r) => r.pollutant === 'pm25');
+  const pm10Reading = summary.readings.find((r) => r.pollutant === 'pm10');
+  const fallbackAqi = numOrNull(cur?.us_aqi);
 
-    let uvMaxToday: number | null = null;
-    for (const v of raw.hourly?.uv_index ?? []) {
-      const n = numOrNull(v);
-      if (n !== null && (uvMaxToday === null || n > uvMaxToday)) uvMaxToday = n;
-    }
-
-    const data: PointAirQuality = {
-      usAqi: numOrNull(cur.us_aqi),
-      europeanAqi: numOrNull(cur.european_aqi),
-      pm25: numOrNull(cur.pm2_5),
-      pm10: numOrNull(cur.pm10),
-      uvIndex: numOrNull(cur.uv_index),
-      uvMaxToday,
-      dust: numOrNull(cur.dust),
-      timeIso: typeof cur.time === 'string' ? cur.time : new Date().toISOString(),
-    };
-    pointCache.set(key, { data, fetchedAtMs: Date.now() });
-    return data;
-  } catch {
-    return null;
-  }
+  const data: PointAirQuality = {
+    usAqi: summary.usAqi ?? fallbackAqi,
+    europeanAqi: numOrNull(cur?.european_aqi),
+    pm25: pm25Reading?.concentration ?? numOrNull(cur?.pm2_5),
+    pm10: pm10Reading?.concentration ?? numOrNull(cur?.pm10),
+    uvIndex: numOrNull(cur?.uv_index),
+    uvMaxToday,
+    dust: numOrNull(cur?.dust),
+    timeIso: typeof cur?.time === 'string' ? cur.time : new Date().toISOString(),
+    source: summary.source,
+    dominantPollutant: summary.dominantPollutant,
+    readings: summary.readings,
+    modelPeak24hAqi: summary.modelPeak24hAqi,
+  };
+  pointCache.set(key, { data, fetchedAtMs: Date.now() });
+  return data;
 }

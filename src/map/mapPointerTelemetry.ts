@@ -28,6 +28,8 @@ import type {
   WindGrid,
 } from '../types/radar';
 import {
+  AIRNOW_MONITORS_DOT,
+  AIRNOW_MONITORS_LABEL,
   ALERTS_FILL,
   BUOYS_DOT,
   METARS_DOT,
@@ -141,6 +143,24 @@ function tryHandleTropicalClick(
   return true;
 }
 
+function tryHandleAirNowClick(
+  map: maplibregl.Map,
+  point: maplibregl.Point,
+  cur: RadarMapProps,
+): boolean {
+  if (cur.airQualityMode !== 'aqi' || !map.getLayer(AIRNOW_MONITORS_DOT)) return false;
+  const layers = map.getLayer(AIRNOW_MONITORS_LABEL)
+    ? [AIRNOW_MONITORS_DOT, AIRNOW_MONITORS_LABEL]
+    : [AIRNOW_MONITORS_DOT];
+  const hit = map.queryRenderedFeatures(point, { layers })[0];
+  if (!hit || hit.geometry.type !== 'Point') return false;
+  const [lon, lat] = hit.geometry.coordinates;
+  if (!Number.isFinite(lat) || !Number.isFinite(lon)) return false;
+  cur.onSelectStormCell(null);
+  cur.onMapClick(lat, lon);
+  return true;
+}
+
 export function handleMapClickInteraction(
   map: maplibregl.Map,
   e: maplibregl.MapMouseEvent,
@@ -173,6 +193,7 @@ export function handleMapClickInteraction(
   if (tryHandleTropicalClick(map, e.point, cur)) return;
   if (tryHandleStationOrBuoyClick(map, e.point, cur, buoysById)) return;
   if (metarsById && tryHandleMetarClick(map, e.point, cur, metarsById)) return;
+  if (tryHandleAirNowClick(map, e.point, cur)) return;
 
   if (cur.overlays.nwsAlerts && map.getLayer(ALERTS_FILL)) {
     const alertId = queryTopFeatureId(map, e.point, [ALERTS_FILL]);
@@ -198,6 +219,9 @@ function getInteractiveHoverLayers(map: maplibregl.Map, cur: RadarMapProps): str
   }
   if (cur.metarsEnabled && map.getLayer(METARS_DOT)) {
     layers.push(METARS_DOT);
+  }
+  if (cur.airQualityMode === 'aqi' && map.getLayer(AIRNOW_MONITORS_DOT)) {
+    layers.push(AIRNOW_MONITORS_DOT);
   }
   if (cur.tropicalEnabled && map.getLayer(TROPICAL_EYES_SYMBOL)) {
     layers.push(TROPICAL_EYES_SYMBOL);
