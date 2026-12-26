@@ -846,3 +846,44 @@ export interface PointPrecipAccum {
   snowDepthM: number;
   fetchedAtMs: number;
 }
+
+export type TropicalCategory = 'TD' | 'TS' | 'C1' | 'C2' | 'C3' | 'C4' | 'C5' | 'INVEST';
+
+export interface TropicalForecastPoint {
+  label: string;
+  lat: number;
+  lon: number;
+  maxWindKt: number | null;
+  category: TropicalCategory;
+}
+
+export interface TropicalCyclone {
+  id: string;
+  name: string;
+  basin: string;
+  source: 'nhc' | 'gdacs';
+  category: TropicalCategory;
+  categoryLabel: string;
+  color: string;
+  lat: number;
+  lon: number;
+  maxWindKt: number | null;
+  gustKt: number | null;
+  pressureHpa: number | null;
+  advisoryNum: string | null;
+  advisoryTime: string | null;
+  summary: string | null;
+  reportUrl: string | null;
+  forecastPoints: TropicalForecastPoint[];
+}
+
+export interface TropicalCyclonesBundle {
+  storms: TropicalCyclone[];
+  eyesGeoJson: GeoJSON.FeatureCollection;
+  conesGeoJson: GeoJSON.FeatureCollection;
+  tracksGeoJson: GeoJSON.FeatureCollection;
+  windRadiiGeoJson: GeoJSON.FeatureCollection;
+  watchesGeoJson: GeoJSON.FeatureCollection;
+  outlooksGeoJson: GeoJSON.FeatureCollection;
+  fetchedAtMs: number;
+}

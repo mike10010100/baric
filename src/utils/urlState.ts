@@ -36,6 +36,7 @@ export interface ParsedUrlState {
   metarsEnabled?: boolean;
   airQualityMode?: AirQualityMode;
   precipAccumMode?: PrecipAccumMode;
+  tropicalEnabled?: boolean;
   wavesEnabled?: boolean;
   tempEnabled?: boolean;
   futureEnabled?: boolean;
@@ -82,6 +83,7 @@ export interface ShareableAppState {
   metarsEnabled?: boolean;
   airQualityMode?: AirQualityMode;
   precipAccumMode?: PrecipAccumMode;
+  tropicalEnabled?: boolean;
   wavesEnabled: boolean;
   tempEnabled: boolean;
   futureEnabled: boolean;
@@ -332,6 +334,9 @@ function parseOverlayParams(params: URLSearchParams, out: ParsedUrlState): void 
     out.precipAccumMode = accumMap[accumRaw];
     out.hasAnyParam = true;
   }
+  applyBoolField(params, 'tropical', out, (v) => {
+    out.tropicalEnabled = v;
+  });
   applyBoolField(params, 'waves', out, (v) => {
     out.wavesEnabled = v;
   });
@@ -552,6 +557,7 @@ function appendOverlayParams(parts: string[], state: ShareableAppState): void {
     [state.precipAccumMode === 'qpe24', 'accum=24h'],
     [state.precipAccumMode === 'qpe72', 'accum=72h'],
     [state.precipAccumMode === 'snow', 'accum=snow'],
+    [Boolean(state.tropicalEnabled), 'tropical=1'],
     [state.wavesEnabled, 'waves=1'],
     [state.tempEnabled, 'temp=1'],
     [state.futureEnabled, 'f=1'],

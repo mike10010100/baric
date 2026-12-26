@@ -36,6 +36,7 @@ export interface UseKeyboardShortcutsOptions {
   onToggleMetars: () => void;
   onCycleAirQuality: () => void;
   onCyclePrecipAccum: () => void;
+  onToggleTropical: () => void;
   onToggleTemp: () => void;
   onToggleWaves: () => void;
   onToggleMeasureMode: () => void;
@@ -141,6 +142,7 @@ function handleSingleKeyShortcut(key: string, ctx: UseKeyboardShortcutsOptions):
     k: ctx.onToggleMetars,
     q: ctx.onCycleAirQuality,
     r: ctx.onCyclePrecipAccum,
+    h: ctx.onToggleTropical,
     e: ctx.onToggleTemp,
     o: ctx.onToggleWaves,
     m: ctx.onToggleMeasureMode,

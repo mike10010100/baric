@@ -56,6 +56,8 @@ interface OverlayAndCompositeSectionsProps {
   onCycleAirQuality: () => void;
   precipAccumMode: PrecipAccumMode;
   onCyclePrecipAccum: () => void;
+  tropicalEnabled: boolean;
+  onToggleTropical: () => void;
   tempEnabled: boolean;
   onToggleTemp: () => void;
   wavesEnabled: boolean;
@@ -126,6 +128,8 @@ function WindAndShadersSection(props: {
   onCycleAirQuality: () => void;
   precipAccumMode: PrecipAccumMode;
   onCyclePrecipAccum: () => void;
+  tropicalEnabled: boolean;
+  onToggleTropical: () => void;
   tempEnabled: boolean;
   onToggleTemp: () => void;
   wavesEnabled: boolean;
@@ -156,6 +160,8 @@ function WindAndShadersSection(props: {
     onCycleAirQuality,
     precipAccumMode,
     onCyclePrecipAccum,
+    tropicalEnabled,
+    onToggleTropical,
     tempEnabled,
     onToggleTemp,
     wavesEnabled,
@@ -247,6 +253,14 @@ function WindAndShadersSection(props: {
             : precipAccumMode === 'snow'
               ? 'Snow Depth'
               : 'Rain · Snow'}
+        </OverlayToggleChip>
+        <OverlayToggleChip
+          active={tropicalEnabled}
+          onClick={onToggleTropical}
+          variant="is-fronts"
+          title="Active Tropical Cyclones, NOAA NHC 5-day Cones & Global GDACS Cyclones (H)"
+        >
+          <Compass size={13} aria-hidden="true" /> Tropical
         </OverlayToggleChip>
         <OverlayToggleChip
           active={wavesEnabled}
@@ -442,6 +456,8 @@ export function OverlayAndCompositeSections(props: OverlayAndCompositeSectionsPr
     onCycleAirQuality,
     precipAccumMode,
     onCyclePrecipAccum,
+    tropicalEnabled,
+    onToggleTropical,
     tempEnabled,
     onToggleTemp,
     wavesEnabled,
@@ -498,6 +514,8 @@ export function OverlayAndCompositeSections(props: OverlayAndCompositeSectionsPr
         onCycleAirQuality={onCycleAirQuality}
         precipAccumMode={precipAccumMode}
         onCyclePrecipAccum={onCyclePrecipAccum}
+        tropicalEnabled={tropicalEnabled}
+        onToggleTropical={onToggleTropical}
         tempEnabled={tempEnabled}
         onToggleTemp={onToggleTemp}
         wavesEnabled={wavesEnabled}

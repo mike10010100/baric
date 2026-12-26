@@ -26,6 +26,8 @@ import type {
   TimelineFrame,
   TripCorridorEvaluation,
   TripEndpoint,
+  TropicalCyclone,
+  TropicalCyclonesBundle,
   UnitPreferences,
   WeatherAlertFeature,
   WindAltitude,
@@ -73,6 +75,8 @@ export interface RadarMapProps {
   metarsEnabled?: boolean;
   airQualityMode?: AirQualityMode;
   precipAccumMode?: PrecipAccumMode;
+  tropicalEnabled?: boolean;
+  tropicalBundle?: TropicalCyclonesBundle | null;
   wavesEnabled: boolean;
   tempEnabled: boolean;
   units: UnitPreferences;
@@ -139,6 +143,7 @@ export interface RadarMapProps {
   onMapClick: (lat: number, lon: number) => void;
   onSelectBuoy?: (buoy: BuoyObservation) => void;
   onSelectMetar?: (metar: MetarObservation) => void;
+  onSelectTropicalCyclone?: (storm: TropicalCyclone) => void;
   onSelectStation: (station: RadarStation) => void;
   onSelectAlert: (alert: WeatherAlertFeature) => void;
   onSelectStormCell: (cell: StormCellAttribute | null) => void;
@@ -225,6 +230,22 @@ export const ACCUM_US_SNOW_SOURCE = 'baric-accum-us-snow-src';
 export const ACCUM_US_SNOW_LAYER = 'baric-accum-us-snow-layer';
 export const ACCUM_LABELS_SOURCE = 'baric-accum-labels-src';
 export const ACCUM_LABELS_LAYER = 'baric-accum-labels-layer';
+export const TROPICAL_OUTLOOK_SOURCE = 'baric-tropical-outlook-src';
+export const TROPICAL_OUTLOOK_FILL = 'baric-tropical-outlook-fill';
+export const TROPICAL_OUTLOOK_LINE = 'baric-tropical-outlook-line';
+export const TROPICAL_WIND_SOURCE = 'baric-tropical-wind-src';
+export const TROPICAL_WIND_FILL = 'baric-tropical-wind-fill';
+export const TROPICAL_CONES_SOURCE = 'baric-tropical-cones-src';
+export const TROPICAL_CONES_FILL = 'baric-tropical-cones-fill';
+export const TROPICAL_CONES_LINE = 'baric-tropical-cones-line';
+export const TROPICAL_WATCHES_SOURCE = 'baric-tropical-watches-src';
+export const TROPICAL_WATCHES_LINE = 'baric-tropical-watches-line';
+export const TROPICAL_TRACKS_SOURCE = 'baric-tropical-tracks-src';
+export const TROPICAL_TRACKS_CASING = 'baric-tropical-tracks-casing';
+export const TROPICAL_TRACKS_LINE = 'baric-tropical-tracks-line';
+export const TROPICAL_EYES_SOURCE = 'baric-tropical-eyes-src';
+export const TROPICAL_EYES_SYMBOL = 'baric-tropical-eyes-symbol';
+export const TROPICAL_EYES_LABEL = 'baric-tropical-eyes-label';
 export const TDWR_SOURCE = 'baric-tdwr-src';
 export const TDWR_LAYER = 'baric-tdwr-layer';
 export const SPC_SOURCE = 'baric-spc-src';

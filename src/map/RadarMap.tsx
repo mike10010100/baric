@@ -1490,6 +1490,8 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
     metarsEnabled = false,
     airQualityMode = 'off',
     precipAccumMode = 'off',
+    tropicalEnabled = false,
+    tropicalBundle = null,
     wavesEnabled,
     tempEnabled,
     units,
@@ -2274,6 +2276,12 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
           refreshMetarsRef.current(cur);
           refreshAqRef.current(cur);
           refreshAccumRef.current(cur);
+          if (cur.tropicalEnabled && cur.tropicalBundle) {
+            const latestTheme: ResolvedTheme = cur.basemap === 'vector' ? cur.theme : 'dark';
+            void import('./tropicalOverlays').then(({ applyTropicalCyclonesToMap }) =>
+              applyTropicalCyclonesToMap(map, cur.tropicalBundle ?? null, true, latestTheme),
+            );
+          }
           syncStormColumnsRef.current(cur);
           setLoadedStyleKey(`${theme}:${basemap}`);
         };
@@ -2603,6 +2611,19 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
       basemap,
     });
   }, [precipAccumMode, units, theme, basemap]);
+
+  // 3b9. Synchronize Active Tropical Cyclones & NOAA NHC 5-day Forecast Cones
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !styleReadyRef.current) return;
+    if (!tropicalEnabled && !tropicalBundle) return;
+    const mapTheme: ResolvedTheme = basemap === 'vector' ? theme : 'dark';
+    void import('./tropicalOverlays').then(({ applyTropicalCyclonesToMap }) => {
+      if (mapRef.current === map) {
+        applyTropicalCyclonesToMap(map, tropicalBundle, tropicalEnabled, mapTheme);
+      }
+    });
+  }, [tropicalEnabled, tropicalBundle, theme, basemap]);
 
   const singleWsrMode =
     proMode &&
