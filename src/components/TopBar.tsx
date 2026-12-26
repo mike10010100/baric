@@ -42,7 +42,6 @@ import type {
   PaletteId,
   RadarStation,
   RegionPreset,
-  ResolvedTheme,
   SatelliteMode,
   SavedLocation,
   SearchResult,
@@ -93,7 +92,7 @@ interface TopBarProps {
   isobarsEnabled: boolean;
   onToggleIsobars: () => void;
   colorSchemePref: ColorSchemePreference;
-  resolvedTheme: ResolvedTheme;
+  systemPrefersDark: boolean;
   onChangeColorScheme: (pref: ColorSchemePreference) => void;
   basemap: BasemapStyle;
   basemapLoading?: boolean;
@@ -106,6 +105,8 @@ interface TopBarProps {
   onChangePalette: (p: PaletteId) => void;
   radarOpacity: number;
   onChangeOpacity: (v: number) => void;
+  cloudOpacity: number;
+  onChangeCloudOpacity: (v: number) => void;
   smoothRadar: boolean;
   onToggleSmooth: () => void;
   winterPrecip: boolean;
@@ -171,7 +172,7 @@ export function TopBar(props: TopBarProps) {
     isobarsEnabled,
     onToggleIsobars,
     colorSchemePref,
-    resolvedTheme,
+    systemPrefersDark,
     onChangeColorScheme,
     basemap,
     basemapLoading = false,
@@ -184,6 +185,8 @@ export function TopBar(props: TopBarProps) {
     onChangePalette,
     radarOpacity,
     onChangeOpacity,
+    cloudOpacity,
+    onChangeCloudOpacity,
     smoothRadar,
     onToggleSmooth,
     winterPrecip,
@@ -206,6 +209,9 @@ export function TopBar(props: TopBarProps) {
   } = props;
 
   const [systemHealth, setSystemHealth] = useState<BaricSystemHealth | null>(null);
+  const [settingsTab, setSettingsTab] = useState<'display' | 'layers' | 'feeds'>('display');
+  const settingsTabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const cloudOpacityRef = useRef<HTMLInputElement | null>(null);
 
   const [query, setQuery] = useState('');
   const [results, setResults] = useState<SearchResult[]>([]);
@@ -332,7 +338,37 @@ export function TopBar(props: TopBarProps) {
     el.style.setProperty('--attr-min', '20');
     el.style.setProperty('--attr-max', '100');
     el.style.setProperty('--control-value', String(Math.round(radarOpacity * 100)));
-  }, [radarOpacity]);
+  }, [radarOpacity, settingsTab]);
+
+  useEffect(() => {
+    const el = cloudOpacityRef.current;
+    if (!el) return;
+    el.style.setProperty('--attr-min', '20');
+    el.style.setProperty('--attr-max', '100');
+    el.style.setProperty('--control-value', String(Math.round(cloudOpacity * 100)));
+  }, [cloudOpacity, settingsTab]);
+
+  const SETTINGS_TABS: Array<{ id: 'display' | 'layers' | 'feeds'; label: string }> = [
+    { id: 'display', label: 'Display' },
+    { id: 'layers', label: 'Layers & 3D' },
+    { id: 'feeds', label: 'Feeds' },
+  ];
+
+  const handleSettingsTabKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const curIdx = SETTINGS_TABS.findIndex((t) => t.id === settingsTab);
+    let nextIdx = -1;
+    if (e.key === 'ArrowRight') nextIdx = (curIdx + 1) % SETTINGS_TABS.length;
+    else if (e.key === 'ArrowLeft')
+      nextIdx = (curIdx - 1 + SETTINGS_TABS.length) % SETTINGS_TABS.length;
+    else if (e.key === 'Home') nextIdx = 0;
+    else if (e.key === 'End') nextIdx = SETTINGS_TABS.length - 1;
+    if (nextIdx >= 0) {
+      e.preventDefault();
+      e.stopPropagation();
+      setSettingsTab(SETTINGS_TABS[nextIdx].id);
+      settingsTabRefs.current[nextIdx]?.focus();
+    }
+  };
 
   // Global "/" shortcut focuses search
   useEffect(() => {
@@ -857,7 +893,8 @@ export function TopBar(props: TopBarProps) {
                 title={`${SATELLITE_LAYERS[satelliteMode].label}: ${SATELLITE_LAYERS[satelliteMode].description} — click to cycle bands`}
                 aria-label={`Cycle satellite band, current ${SATELLITE_LAYERS[satelliteMode].label}`}
               >
-                {SATELLITE_LAYERS[satelliteMode].chipLabel}
+                <span>{SATELLITE_LAYERS[satelliteMode].chipLabel}</span>
+                <span className="chip-cycle-cue" aria-hidden="true">▾</span>
               </button>
             )}
           </div>
@@ -882,7 +919,8 @@ export function TopBar(props: TopBarProps) {
                 title={`Wind altitude: ${WIND_ALTITUDES[windAltitude].label} (${WIND_ALTITUDES[windAltitude].approxHeight}) — click to cycle`}
                 aria-label={`Cycle wind altitude, current ${WIND_ALTITUDES[windAltitude].label}`}
               >
-                {WIND_ALTITUDES[windAltitude].shortLabel}
+                <span>{WIND_ALTITUDES[windAltitude].shortLabel}</span>
+                <span className="chip-cycle-cue" aria-hidden="true">▾</span>
               </button>
             )}
           </div>
@@ -1097,167 +1135,223 @@ export function TopBar(props: TopBarProps) {
           </button>
         </div>
 
-        <div className="setting-group">
-          <span className="setting-label">Appearance</span>
-          <div
-            className="segmented-3"
-            role="radiogroup"
-            aria-label="Color theme"
-            onKeyDown={handleRadioGroupKeyDown}
-          >
-            {(
-              [
-                ['system', `System (${resolvedTheme === 'dark' ? 'Dark' : 'Light'})`],
-                ['dark', 'Dark'],
-                ['light', 'Light'],
-              ] as const
-            ).map(([val, label]) => (
-              <button
-                key={val}
-                type="button"
-                role="radio"
-                aria-checked={colorSchemePref === val}
-                className={`seg-btn ${colorSchemePref === val ? 'is-active' : ''}`}
-                onClick={() => onChangeColorScheme(val)}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-        </div>
-
-        <div className="setting-group">
-          <div className="setting-label-row">
-            <span className="setting-label">Map Basemap</span>
-            <span className="mono-val">{BASEMAP_SPECS[basemap].label}</span>
-          </div>
-          <div
-            className="segmented-4 basemap-grid"
-            role="radiogroup"
-            aria-label="Map basemap imagery"
-            onKeyDown={handleRadioGroupKeyDown}
-          >
-            {BASEMAP_ORDER.map((id) => (
-              <button
-                key={id}
-                type="button"
-                role="radio"
-                aria-checked={basemap === id}
-                className={`seg-btn ${basemap === id ? 'is-active' : ''}`}
-                title={BASEMAP_SPECS[id].description}
-                onClick={() => onChangeBasemap(id)}
-              >
-                {BASEMAP_SPECS[id].shortLabel}
-              </button>
-            ))}
-          </div>
-          <p className="sat-mode-desc">{BASEMAP_SPECS[basemap].description}</p>
-        </div>
-
-        <div className="setting-group">
-          <span className="setting-label">Units</span>
-          <div
-            className="segmented-2"
-            role="radiogroup"
-            aria-label="Measurement units"
-            onKeyDown={handleRadioGroupKeyDown}
-          >
+        {/* Accessible 3-tab settings switcher (modern-web-guidance/tabs) */}
+        <div
+          className="settings-tablist"
+          role="tablist"
+          aria-label="Settings sections"
+          onKeyDown={handleSettingsTabKeyDown}
+        >
+          {SETTINGS_TABS.map((tab, idx) => (
             <button
+              key={tab.id}
+              ref={(el) => {
+                settingsTabRefs.current[idx] = el;
+              }}
+              id={`baric-settings-tab-${tab.id}`}
               type="button"
-              role="radio"
-              aria-checked={units === 'imperial'}
-              className={`seg-btn ${units === 'imperial' ? 'is-active' : ''}`}
-              onClick={() => onChangeUnits('imperial')}
+              role="tab"
+              aria-selected={settingsTab === tab.id}
+              tabIndex={settingsTab === tab.id ? 0 : -1}
+              className="settings-tab-btn"
+              onClick={() => setSettingsTab(tab.id)}
             >
-              °F · mph · inHg
+              {tab.label}
             </button>
-            <button
-              type="button"
-              role="radio"
-              aria-checked={units === 'metric'}
-              className={`seg-btn ${units === 'metric' ? 'is-active' : ''}`}
-              onClick={() => onChangeUnits('metric')}
-            >
-              °C · km/h · hPa
-            </button>
-          </div>
+          ))}
         </div>
 
-        <div className="setting-group">
-          <div className="setting-label-row">
-            <label htmlFor="baric-opacity-slider" className="setting-label">
-              Radar Opacity
-            </label>
-            <span className="mono-val">{Math.round(radarOpacity * 100)}%</span>
-          </div>
-          <input
-            ref={opacityRef}
-            id="baric-opacity-slider"
-            name="radar-opacity"
-            type="range"
-            className="baric-range"
-            min={20}
-            max={100}
-            step={5}
-            value={Math.round(radarOpacity * 100)}
-            aria-valuetext={`${Math.round(radarOpacity * 100)} percent`}
-            onChange={(e) => onChangeOpacity(Number(e.target.value) / 100)}
-          />
-        </div>
-
-        <div className="setting-group">
-          <div className="setting-label-row">
-            <span className="setting-label">Cloud &amp; Satellite Overlay</span>
-            <span className="mono-val">
-              {satelliteMode === 'off'
-                ? 'Off'
-                : `${SATELLITE_LAYERS[satelliteMode].shortLabel} · Synced`}
-            </span>
-          </div>
-          <div
-            className="sat-mode-grid"
-            role="radiogroup"
-            aria-label="Cloud and satellite band"
-            onKeyDown={handleRadioGroupKeyDown}
-          >
-            {(
-              [
-                ['off', 'Off'],
-                ['clouds', 'Clouds'],
-                ['ir', 'Enh IR'],
-                ['geocolor', 'GeoColor'],
-                ['vis', 'Visible'],
-                ['wv', 'Water Vapor'],
-              ] as Array<[SatelliteMode, string]>
-            ).map(([val, lbl]) => (
-              <button
-                key={val}
-                type="button"
-                role="radio"
-                aria-checked={satelliteMode === val}
-                className={`seg-btn ${satelliteMode === val ? 'is-active' : ''}`}
-                title={val === 'off' ? 'Hide satellite clouds' : SATELLITE_LAYERS[val].description}
-                onClick={() => onChangeSatelliteMode(val)}
-              >
-                {lbl}
-              </button>
-            ))}
-          </div>
-          {proMode && (
-            <div className="sat-pro-group">
-              <span className="sat-pro-label">Pro Meteorologist RGBs</span>
+        {/* Tab 1: Display */}
+        <div
+          role="tabpanel"
+          aria-labelledby="baric-settings-tab-display"
+          hidden={settingsTab !== 'display'}
+        >
+          <div className="settings-tab-content">
+            <div className="setting-group">
+              <span className="setting-label">Appearance</span>
               <div
-                className="sat-mode-grid sat-mode-grid-2"
+                className="segmented-3"
                 role="radiogroup"
-                aria-label="Pro satellite RGB composites"
+                aria-label="Color theme"
                 onKeyDown={handleRadioGroupKeyDown}
               >
                 {(
                   [
-                    ['night-fog', 'Night Fog'],
-                    ['convection', 'Convection'],
-                    ['fire', 'Fire / Smoke'],
-                    ['airmass', 'Air Mass'],
+                    ['system', `System (${systemPrefersDark ? 'Dark' : 'Light'})`],
+                    ['dark', 'Dark'],
+                    ['light', 'Light'],
+                  ] as const
+                ).map(([val, label]) => (
+                  <button
+                    key={val}
+                    type="button"
+                    role="radio"
+                    aria-checked={colorSchemePref === val}
+                    className={`seg-btn ${colorSchemePref === val ? 'is-active' : ''}`}
+                    onClick={() => onChangeColorScheme(val)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="setting-group">
+              <div className="setting-label-row">
+                <span className="setting-label">Map Basemap</span>
+                <span className="mono-val">{BASEMAP_SPECS[basemap].label}</span>
+              </div>
+              <div
+                className="segmented-4 basemap-grid"
+                role="radiogroup"
+                aria-label="Map basemap imagery"
+                onKeyDown={handleRadioGroupKeyDown}
+              >
+                {BASEMAP_ORDER.map((id) => (
+                  <button
+                    key={id}
+                    type="button"
+                    role="radio"
+                    aria-checked={basemap === id}
+                    className={`seg-btn ${basemap === id ? 'is-active' : ''}`}
+                    title={BASEMAP_SPECS[id].description}
+                    onClick={() => onChangeBasemap(id)}
+                  >
+                    {BASEMAP_SPECS[id].shortLabel}
+                  </button>
+                ))}
+              </div>
+              <p className="sat-mode-desc">{BASEMAP_SPECS[basemap].description}</p>
+            </div>
+
+            <div className="setting-group">
+              <span className="setting-label">Units</span>
+              <div
+                className="segmented-2"
+                role="radiogroup"
+                aria-label="Measurement units"
+                onKeyDown={handleRadioGroupKeyDown}
+              >
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={units === 'imperial'}
+                  className={`seg-btn ${units === 'imperial' ? 'is-active' : ''}`}
+                  onClick={() => onChangeUnits('imperial')}
+                >
+                  °F · mph · inHg
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={units === 'metric'}
+                  className={`seg-btn ${units === 'metric' ? 'is-active' : ''}`}
+                  onClick={() => onChangeUnits('metric')}
+                >
+                  °C · km/h · hPa
+                </button>
+              </div>
+            </div>
+
+            <div className="setting-group">
+              <div className="setting-label-row">
+                <label htmlFor="baric-opacity-slider" className="setting-label">
+                  Radar Opacity
+                </label>
+                <span className="mono-val">{Math.round(radarOpacity * 100)}%</span>
+              </div>
+              <input
+                ref={opacityRef}
+                id="baric-opacity-slider"
+                name="radar-opacity"
+                type="range"
+                className="baric-range"
+                min={20}
+                max={100}
+                step={5}
+                value={Math.round(radarOpacity * 100)}
+                aria-valuetext={`${Math.round(radarOpacity * 100)} percent`}
+                onChange={(e) => onChangeOpacity(Number(e.target.value) / 100)}
+              />
+            </div>
+
+            <div className="setting-group">
+              <span className="setting-label">Unified Color Palette</span>
+              <div className="palette-grid">
+                {(Object.keys(RADAR_PALETTES) as PaletteId[]).map((pid) => {
+                  const p = RADAR_PALETTES[pid];
+                  return (
+                    <button
+                      key={pid}
+                      type="button"
+                      className={`palette-card ${palette === pid ? 'is-active' : ''}`}
+                      aria-pressed={palette === pid}
+                      onClick={() => onChangePalette(pid)}
+                    >
+                      <span
+                        className="palette-swatch"
+                        style={{ background: buildGradientCss(p.rainStops, 0, 75) }}
+                      />
+                      <span className="palette-name">{p.name}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {(canInstallPwa || isStandalonePwa) && (
+              <div className="setting-group pwa-group">
+                {canInstallPwa ? (
+                  <button
+                    type="button"
+                    className="pwa-install-btn"
+                    onClick={onInstallPwa}
+                  >
+                    <Download size={14} aria-hidden="true" />
+                    <span>Install Baric App</span>
+                  </button>
+                ) : (
+                  <span className="pwa-installed-note">
+                    <Check size={13} aria-hidden="true" />
+                    <span>Running as installed app</span>
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Tab 2: Layers & 3D */}
+        <div
+          role="tabpanel"
+          aria-labelledby="baric-settings-tab-layers"
+          hidden={settingsTab !== 'layers'}
+        >
+          <div className="settings-tab-content">
+            <div className="setting-group">
+              <div className="setting-label-row">
+                <span className="setting-label">Cloud &amp; Satellite Overlay</span>
+                <span className="mono-val">
+                  {satelliteMode === 'off'
+                    ? 'Off'
+                    : `${SATELLITE_LAYERS[satelliteMode].shortLabel} · Synced`}
+                </span>
+              </div>
+              <div
+                className="sat-mode-grid"
+                role="radiogroup"
+                aria-label="Cloud and satellite band"
+                onKeyDown={handleRadioGroupKeyDown}
+              >
+                {(
+                  [
+                    ['off', 'Off'],
+                    ['clouds', 'Clouds'],
+                    ['ir', 'Enh IR'],
+                    ['geocolor', 'GeoColor'],
+                    ['vis', 'Visible'],
+                    ['wv', 'Water Vapor'],
                   ] as Array<[SatelliteMode, string]>
                 ).map(([val, lbl]) => (
                   <button
@@ -1266,266 +1360,320 @@ export function TopBar(props: TopBarProps) {
                     role="radio"
                     aria-checked={satelliteMode === val}
                     className={`seg-btn ${satelliteMode === val ? 'is-active' : ''}`}
-                    title={SATELLITE_LAYERS[val as Exclude<SatelliteMode, 'off'>].description}
+                    title={val === 'off' ? 'Hide satellite clouds' : SATELLITE_LAYERS[val].description}
                     onClick={() => onChangeSatelliteMode(val)}
                   >
                     {lbl}
                   </button>
                 ))}
               </div>
+              {proMode && (
+                <div className="sat-pro-group">
+                  <span className="sat-pro-label">Pro Meteorologist RGBs</span>
+                  <div
+                    className="sat-mode-grid sat-mode-grid-2"
+                    role="radiogroup"
+                    aria-label="Pro satellite RGB composites"
+                    onKeyDown={handleRadioGroupKeyDown}
+                  >
+                    {(
+                      [
+                        ['night-fog', 'Night Fog'],
+                        ['convection', 'Convection'],
+                        ['fire', 'Fire / Smoke'],
+                        ['airmass', 'Air Mass'],
+                      ] as Array<[SatelliteMode, string]>
+                    ).map(([val, lbl]) => (
+                      <button
+                        key={val}
+                        type="button"
+                        role="radio"
+                        aria-checked={satelliteMode === val}
+                        className={`seg-btn ${satelliteMode === val ? 'is-active' : ''}`}
+                        title={SATELLITE_LAYERS[val as Exclude<SatelliteMode, 'off'>].description}
+                        onClick={() => onChangeSatelliteMode(val)}
+                      >
+                        {lbl}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+              {satelliteMode !== 'off' && (
+                <p className="sat-mode-desc">{SATELLITE_LAYERS[satelliteMode].description}</p>
+              )}
+
+              <div className={`setting-subslider ${satelliteMode === 'off' ? 'is-muted' : ''}`}>
+                <div className="setting-label-row">
+                  <label htmlFor="baric-cloud-opacity-slider" className="setting-label">
+                    Cloud Opacity
+                  </label>
+                  <span className="mono-val">{Math.round(cloudOpacity * 100)}%</span>
+                </div>
+                <input
+                  ref={cloudOpacityRef}
+                  id="baric-cloud-opacity-slider"
+                  name="cloud-opacity"
+                  type="range"
+                  className="baric-range"
+                  min={20}
+                  max={100}
+                  step={5}
+                  value={Math.round(cloudOpacity * 100)}
+                  aria-valuetext={`${Math.round(cloudOpacity * 100)} percent`}
+                  onChange={(e) => {
+                    onChangeCloudOpacity(Number(e.target.value) / 100);
+                    if (satelliteMode === 'off') onChangeSatelliteMode('clouds');
+                  }}
+                />
+              </div>
             </div>
-          )}
-          {satelliteMode !== 'off' && (
-            <p className="sat-mode-desc">{SATELLITE_LAYERS[satelliteMode].description}</p>
-          )}
-        </div>
 
-        <div className="setting-group">
-          <div className="setting-label-row">
-            <span className="setting-label">3D Terrain Relief</span>
-            <button
-              type="button"
-              className={`chip-toggle ${view3D ? 'is-on' : ''}`}
-              onClick={onCycleTerrainExaggeration}
-              title="Cycle 3D mountain height exaggeration (1.0×, 1.35×, 2.2×)"
-            >
-              {terrainExaggeration.toFixed(terrainExaggeration % 1 === 0 ? 0 : 2)}× Relief
-            </button>
-          </div>
-          <div className="setting-label-row">
-            <span className="setting-label">3D City Buildings</span>
-            <button
-              type="button"
-              className={`chip-toggle ${buildings3D ? 'is-on' : ''}`}
-              onClick={onToggleBuildings3D}
-              aria-pressed={buildings3D}
-              title="Show subtle translucent 3D building skylines at city zoom when 3D is active"
-            >
-              {buildings3D ? 'On (3D)' : 'Off'}
-            </button>
-          </div>
-          <div className="setting-label-row">
-            <span className="setting-label">3D Storm Heights</span>
-            <button
-              type="button"
-              className={`chip-toggle ${stormRelief3D ? 'is-on' : ''}`}
-              onClick={onToggleStormRelief3D}
-              aria-pressed={stormRelief3D}
-              title="Sculpt 3D radar storm decks across the US using live NOAA 1 km Enhanced Echo Tops (conus_neet_v18) when 3D is active"
-            >
-              {stormRelief3D ? 'Measured (US)' : 'Flat'}
-            </button>
-          </div>
-          <div className="setting-label-row">
-            <span className="setting-label">Estimated 3D Relief</span>
-            <button
-              type="button"
-              className={`chip-toggle ${estimatedRelief3D ? 'is-on' : ''}`}
-              onClick={onToggleEstimatedRelief3D}
-              aria-pressed={estimatedRelief3D}
-              title="Outside NOAA measured Echo Tops coverage (Canada, Europe, Japan, Global) & HRRR forecasts, estimate 3D storm relief from reflectivity"
-            >
-              {estimatedRelief3D ? 'Est. Outside US' : 'Off (Measured Only)'}
-            </button>
-          </div>
-          <div className="setting-label-row">
-            <span className="setting-label">Winter Precip Type</span>
-            <button
-              type="button"
-              className={`chip-toggle ${winterPrecip ? 'is-on' : ''}`}
-              onClick={onToggleWinterPrecip}
-              aria-pressed={winterPrecip}
-              title="Distinguish Rain, Snow, Wintry Mix, and Freezing Rain in Unified & Future Radar"
-            >
-              {winterPrecip ? 'Rain · Snow · Ice' : 'Pure Reflectivity'}
-            </button>
-          </div>
-          <div className="setting-label-row">
-            <span className="setting-label">Gate Filtering</span>
-            <button
-              type="button"
-              className={`chip-toggle ${smoothRadar ? 'is-on' : ''}`}
-              onClick={onToggleSmooth}
-              aria-pressed={smoothRadar}
-            >
-              {smoothRadar ? 'Smooth' : 'Crisp Raw Gates'}
-            </button>
-          </div>
-          <div className="setting-label-row">
-            <span className="setting-label">60 FPS Liquid Flow</span>
-            <button
-              type="button"
-              className={`chip-toggle ${liquidFlow ? 'is-on' : ''}`}
-              onClick={onToggleLiquidFlow}
-              aria-pressed={liquidFlow}
-              title="Smooth optical-flow GPU morphing between radar frames"
-            >
-              {liquidFlow ? 'Optical Flow' : 'Step Frames'}
-            </button>
-          </div>
-          <div className="setting-label-row">
-            <span className="setting-label">Severe-Core Bloom</span>
-            <button
-              type="button"
-              className={`chip-toggle ${stormBloom ? 'is-on' : ''}`}
-              onClick={onToggleStormBloom}
-              aria-pressed={stormBloom}
-              aria-label={`${stormBloom ? 'On' : 'Off'} — Severe-Core Bloom`}
-              title="Subtle GPU glow halo around intense >= 45 dBZ cores in Dark mode"
-            >
-              {stormBloom ? 'On' : 'Off'}
-            </button>
-          </div>
-          <div className="setting-label-row">
-            <span className="setting-label">Distance &amp; Storm ETA</span>
-            <button
-              type="button"
-              className={`chip-toggle ${measureMode ? 'is-on' : ''}`}
-              onClick={() => {
-                onToggleMeasureMode();
-                const pop = document.getElementById('baric-settings-popover') as
-                  | (HTMLElement & { hidePopover?: () => void })
-                  | null;
-                pop?.hidePopover?.();
-              }}
-              aria-pressed={measureMode}
-              title="Measure distance, bearing & storm arrival ETA between two map points (M)"
-            >
-              <Ruler size={12} aria-hidden="true" style={{ marginRight: 4, verticalAlign: -1 }} />
-              {measureMode ? 'Measuring' : 'Measure'}
-              {!measureMode && <span className="kbd-hint"> (M)</span>}
-            </button>
-          </div>
-          <div className="setting-label-row">
-            <span className="setting-label">NEXRAD Storm Tracks</span>
-            <button
-              type="button"
-              className={`chip-toggle ${stormTracksEnabled ? 'is-on' : ''}`}
-              onClick={onToggleStormTracks}
-              aria-pressed={stormTracksEnabled}
-              title="Live NEXRAD storm motion cones (+15m–45m), hail size, Mesocyclone & TVS markers (T)"
-            >
-              <Compass size={12} aria-hidden="true" style={{ marginRight: 4, verticalAlign: -1 }} />
-              {stormTracksEnabled ? 'Active' : 'Off'}
-              <span className="kbd-hint"> (T)</span>
-            </button>
-          </div>
-          <div className="setting-label-row">
-            <span className="setting-label">GOES GLM Lightning</span>
-            <button
-              type="button"
-              className={`chip-toggle is-lightning ${lightningEnabled ? 'is-on' : ''}`}
-              onClick={onToggleLightning}
-              aria-pressed={lightningEnabled}
-              title="Live GOES-19 / GOES-18 GLM 5-min Flash Extent Density lightning overlay (L)"
-            >
-              <Zap size={12} aria-hidden="true" style={{ marginRight: 4, verticalAlign: -1 }} />
-              {lightningEnabled ? 'Live' : 'Off'}
-              <span className="kbd-hint"> (L)</span>
-            </button>
-          </div>
-        </div>
-
-        <div className="setting-group">
-          <span className="setting-label">Unified Color Palette</span>
-          <div className="palette-grid">
-            {(Object.keys(RADAR_PALETTES) as PaletteId[]).map((pid) => {
-              const p = RADAR_PALETTES[pid];
-              return (
+            <div className="setting-group">
+              <div className="setting-label-row">
+                <span className="setting-label">3D Globe &amp; Relief</span>
+                {!view3D && <span className="setting-hint-pill">Requires 3D</span>}
+              </div>
+              <div className="setting-label-row">
+                <span className="setting-label">3D Terrain Relief</span>
                 <button
-                  key={pid}
                   type="button"
-                  className={`palette-card ${palette === pid ? 'is-active' : ''}`}
-                  aria-pressed={palette === pid}
-                  onClick={() => onChangePalette(pid)}
+                  className={`chip-toggle ${view3D ? 'is-on' : ''}`}
+                  onClick={onCycleTerrainExaggeration}
+                  title="Cycle 3D mountain height exaggeration (1.0×, 1.35×, 2.2×)"
                 >
-                  <span
-                    className="palette-swatch"
-                    style={{ background: buildGradientCss(p.rainStops, 0, 75) }}
-                  />
-                  <span className="palette-name">{p.name}</span>
+                  {terrainExaggeration.toFixed(terrainExaggeration % 1 === 0 ? 0 : 2)}× Relief
                 </button>
-              );
-            })}
-          </div>
-        </div>
-
-        {(canInstallPwa || isStandalonePwa) && (
-          <div className="setting-group pwa-group">
-            {canInstallPwa ? (
-              <button
-                type="button"
-                className="pwa-install-btn"
-                onClick={onInstallPwa}
-              >
-                <Download size={14} aria-hidden="true" />
-                <span>Install Baric App</span>
-              </button>
-            ) : (
-              <span className="pwa-installed-note">
-                <Check size={13} aria-hidden="true" />
-                <span>Running as installed app</span>
-              </span>
-            )}
-          </div>
-        )}
-
-        <div className="setting-group">
-          <div className="setting-label-row">
-            <span className="setting-label">Anonymous Error Reporting</span>
-            <button
-              type="button"
-              className={`chip-toggle ${telemetryEnabled ? 'is-on' : ''}`}
-              onClick={onToggleTelemetry}
-              aria-pressed={telemetryEnabled}
-              aria-label={`${telemetryEnabled ? 'On' : 'Off'} — Anonymous Error Reporting`}
-              title="Send anonymized crash & upstream outage counts to Baric Ops (zero location or personal data)"
-            >
-              {telemetryEnabled ? 'On' : 'Off'}
-            </button>
-          </div>
-          <p className="sat-mode-desc">
-            Logs anonymized crash &amp; feed outage counts to auto-detect upstream breaks — zero
-            location or personal data.
-          </p>
-          {systemHealth && systemHealth.upstreams.length > 0 && (
-            <div className="settings-health-row">
-              <span
-                className={`health-dot ${systemHealth.ok ? 'is-ok' : 'is-degraded'}`}
-                aria-hidden="true"
-              />
-              <span className="settings-health-text">
-                {systemHealth.ok
-                  ? `${systemHealth.upstreams.length}/${systemHealth.upstreams.length} Live Feeds Healthy`
-                  : `${systemHealth.upstreams.filter((u) => u.ok === 1).length}/${systemHealth.upstreams.length} Feeds Healthy (${systemHealth.upstreams
-                      .filter((u) => u.ok !== 1)
-                      .map((u) => u.provider)
-                      .join(', ')})`}
-              </span>
+              </div>
+              <div className="setting-label-row">
+                <span className="setting-label">3D City Buildings</span>
+                <button
+                  type="button"
+                  className={`chip-toggle ${buildings3D ? 'is-on' : ''}`}
+                  onClick={onToggleBuildings3D}
+                  aria-pressed={buildings3D}
+                  title="Show subtle translucent 3D building skylines at city zoom when 3D is active"
+                >
+                  {buildings3D ? 'On (3D)' : 'Off'}
+                </button>
+              </div>
+              <div className="setting-label-row">
+                <span className="setting-label">3D Storm Heights</span>
+                <button
+                  type="button"
+                  className={`chip-toggle ${stormRelief3D ? 'is-on' : ''}`}
+                  onClick={onToggleStormRelief3D}
+                  aria-pressed={stormRelief3D}
+                  title="Sculpt 3D radar storm decks across the US using live NOAA 1 km Enhanced Echo Tops (conus_neet_v18) when 3D is active"
+                >
+                  {stormRelief3D ? 'Measured (US)' : 'Flat'}
+                </button>
+              </div>
+              <div className="setting-label-row">
+                <span className="setting-label">Estimated 3D Relief</span>
+                <button
+                  type="button"
+                  className={`chip-toggle ${estimatedRelief3D ? 'is-on' : ''}`}
+                  onClick={onToggleEstimatedRelief3D}
+                  aria-pressed={estimatedRelief3D}
+                  title="Outside NOAA measured Echo Tops coverage (Canada, Europe, Japan, Global) & HRRR forecasts, estimate 3D storm relief from reflectivity"
+                >
+                  {estimatedRelief3D ? 'Est. Outside US' : 'Off (Measured Only)'}
+                </button>
+              </div>
             </div>
-          )}
+
+            <div className="setting-group">
+              <span className="setting-label">Radar &amp; Severe Overlays</span>
+              <div className="setting-label-row">
+                <span className="setting-label">Winter Precip Type</span>
+                <button
+                  type="button"
+                  className={`chip-toggle ${winterPrecip ? 'is-on' : ''}`}
+                  onClick={onToggleWinterPrecip}
+                  aria-pressed={winterPrecip}
+                  title="Distinguish Rain, Snow, Wintry Mix, and Freezing Rain in Unified & Future Radar"
+                >
+                  {winterPrecip ? 'Rain · Snow · Ice' : 'Pure Reflectivity'}
+                </button>
+              </div>
+              <div className="setting-label-row">
+                <span className="setting-label">Radar Detail</span>
+                <button
+                  type="button"
+                  className={`chip-toggle ${smoothRadar ? 'is-on' : ''}`}
+                  onClick={onToggleSmooth}
+                  aria-pressed={smoothRadar}
+                  title="Smooth radar texture interpolation vs. crisp unsmoothed native radar gates"
+                >
+                  {smoothRadar ? 'Smooth' : 'Crisp Raw'}
+                </button>
+              </div>
+              <div className="setting-label-row">
+                <span className="setting-label">60 FPS Liquid Flow</span>
+                <button
+                  type="button"
+                  className={`chip-toggle ${liquidFlow ? 'is-on' : ''}`}
+                  onClick={onToggleLiquidFlow}
+                  aria-pressed={liquidFlow}
+                  title="Smooth optical-flow GPU morphing between radar frames"
+                >
+                  {liquidFlow ? 'Optical Flow' : 'Step Frames'}
+                </button>
+              </div>
+              <div className="setting-label-row">
+                <span className="setting-label">Severe-Core Bloom</span>
+                <button
+                  type="button"
+                  className={`chip-toggle ${stormBloom ? 'is-on' : ''}`}
+                  onClick={onToggleStormBloom}
+                  aria-pressed={stormBloom}
+                  aria-label={`${stormBloom ? 'On' : 'Off'} — Severe-Core Bloom`}
+                  title="Subtle GPU glow halo around intense >= 45 dBZ cores in Dark mode"
+                >
+                  {stormBloom ? 'On' : 'Off'}
+                </button>
+              </div>
+              <div className="setting-label-row">
+                <span className="setting-label">Distance &amp; Storm ETA</span>
+                <button
+                  type="button"
+                  className={`chip-toggle ${measureMode ? 'is-on' : ''}`}
+                  onClick={() => {
+                    onToggleMeasureMode();
+                    const pop = document.getElementById('baric-settings-popover') as
+                      | (HTMLElement & { hidePopover?: () => void })
+                      | null;
+                    pop?.hidePopover?.();
+                  }}
+                  aria-pressed={measureMode}
+                  title="Measure distance, bearing & storm arrival ETA between two map points (M)"
+                >
+                  <Ruler size={12} aria-hidden="true" style={{ marginRight: 4, verticalAlign: -1 }} />
+                  {measureMode ? 'Measuring' : 'Measure'}
+                  {!measureMode && <span className="kbd-hint"> (M)</span>}
+                </button>
+              </div>
+              <div className="setting-label-row">
+                <span className="setting-label">NEXRAD Storm Tracks</span>
+                <button
+                  type="button"
+                  className={`chip-toggle ${stormTracksEnabled ? 'is-on' : ''}`}
+                  onClick={onToggleStormTracks}
+                  aria-pressed={stormTracksEnabled}
+                  title="Live NEXRAD storm motion cones (+15m–45m), hail size, Mesocyclone & TVS markers (T)"
+                >
+                  <Compass size={12} aria-hidden="true" style={{ marginRight: 4, verticalAlign: -1 }} />
+                  {stormTracksEnabled ? 'Active' : 'Off'}
+                  <span className="kbd-hint"> (T)</span>
+                </button>
+              </div>
+              <div className="setting-label-row">
+                <span className="setting-label">GOES GLM Lightning</span>
+                <button
+                  type="button"
+                  className={`chip-toggle is-lightning ${lightningEnabled ? 'is-on' : ''}`}
+                  onClick={onToggleLightning}
+                  aria-pressed={lightningEnabled}
+                  title="Live GOES-19 / GOES-18 GLM 5-min Flash Extent Density lightning overlay (L)"
+                >
+                  <Zap size={12} aria-hidden="true" style={{ marginRight: 4, verticalAlign: -1 }} />
+                  {lightningEnabled ? 'Live' : 'Off'}
+                  <span className="kbd-hint"> (L)</span>
+                </button>
+              </div>
+            </div>
+          </div>
         </div>
 
-        <details className="sources-details">
-          <summary>Live Public Radar Feeds ({RADAR_PROVIDERS.length})</summary>
-          <ul className="sources-list">
-            {RADAR_PROVIDERS.map((src) => (
-              <li key={src.id}>
-                <span className="source-title">
-                  {src.agency}{' '}
-                  {src.status === 'beta' && <span className="micro-badge">Beta</span>}
-                </span>
-                <span className="source-meta">
-                  {src.region} · {src.resolution}
-                </span>
-              </li>
-            ))}
-          </ul>
-          <p className="sources-note">
-            100% browser-direct open government &amp; academic feeds (plus Mapterhorn 3D
-            terrain DEM) — zero backend, zero tracking, zero API paywalls.
-          </p>
-        </details>
+        {/* Tab 3: Feeds & Privacy */}
+        <div
+          role="tabpanel"
+          aria-labelledby="baric-settings-tab-feeds"
+          hidden={settingsTab !== 'feeds'}
+        >
+          <div className="settings-tab-content">
+            <div className="setting-group">
+              <div className="setting-label-row">
+                <span className="setting-label">Anonymous Error Reporting</span>
+                <button
+                  type="button"
+                  className={`chip-toggle ${telemetryEnabled ? 'is-on' : ''}`}
+                  onClick={onToggleTelemetry}
+                  aria-pressed={telemetryEnabled}
+                  aria-label={`${telemetryEnabled ? 'On' : 'Off'} — Anonymous Error Reporting`}
+                  title="Send anonymized crash & upstream outage counts to Baric Ops (zero location or personal data)"
+                >
+                  {telemetryEnabled ? 'On' : 'Off'}
+                </button>
+              </div>
+              <p className="sat-mode-desc">
+                Logs anonymized crash &amp; feed outage counts to auto-detect upstream breaks — zero
+                location or personal data.
+              </p>
+              {systemHealth && systemHealth.upstreams.length > 0 && (
+                <details className="settings-health-details">
+                  <summary className="settings-health-row">
+                    <span
+                      className={`health-dot ${systemHealth.ok ? 'is-ok' : 'is-degraded'}`}
+                      aria-hidden="true"
+                    />
+                    <span className="settings-health-text">
+                      {systemHealth.ok
+                        ? `${systemHealth.upstreams.length}/${systemHealth.upstreams.length} Live Feeds Healthy`
+                        : `${systemHealth.upstreams.filter((u) => u.ok === 1).length}/${systemHealth.upstreams.length} Feeds Healthy (${systemHealth.upstreams
+                            .filter((u) => u.ok !== 1)
+                            .map((u) => u.provider)
+                            .join(', ')})`}
+                    </span>
+                  </summary>
+                  <ul className="health-upstream-list">
+                    {systemHealth.upstreams.map((u) => (
+                      <li key={u.provider}>
+                        <span className="health-up-name">
+                          <span
+                            className={`health-dot ${u.ok === 1 ? 'is-ok' : 'is-degraded'}`}
+                            aria-hidden="true"
+                          />
+                          {u.provider}
+                        </span>
+                        <span className="mono-val">
+                          {u.ok === 1
+                            ? u.latency_ms
+                              ? `${u.latency_ms}ms`
+                              : 'OK'
+                            : `HTTP ${u.status_code || 'Err'}`}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                </details>
+              )}
+            </div>
+
+            <details className="sources-details" open>
+              <summary>Live Public Radar Feeds ({RADAR_PROVIDERS.length})</summary>
+              <ul className="sources-list">
+                {RADAR_PROVIDERS.map((src) => (
+                  <li key={src.id}>
+                    <span className="source-title">
+                      {src.agency}{' '}
+                      {src.status === 'beta' && <span className="micro-badge">Beta</span>}
+                    </span>
+                    <span className="source-meta">
+                      {src.region} · {src.resolution}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+              <p className="sources-note">
+                Browser-direct open government &amp; academic feeds (plus Mapterhorn 3D terrain
+                DEM) — optional anonymous outage counts &amp; encrypted push, zero accounts or ad
+                tracking.
+              </p>
+            </details>
+          </div>
+        </div>
       </div>
     </header>
   );

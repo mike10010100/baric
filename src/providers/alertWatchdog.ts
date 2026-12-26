@@ -1134,8 +1134,8 @@ export async function evaluateAllWatchedPlaces(opts: {
         });
       }
 
-      // 5. Freezing Temperature Alert
-      if (rules.freezeAlert && wx && (wx.temperatureC <= 0 || wx.apparentTempC <= 0)) {
+      // 5. Freezing Temperature Alert (air temperature only — wind chill does not freeze liquid water on roads)
+      if (rules.freezeAlert && wx && wx.temperatureC <= 0) {
         activeAlerts.push({
           id: `freeze:${place.id}`,
           dedupeKey: `freeze:${place.id}`,
@@ -1145,7 +1145,7 @@ export async function evaluateAllWatchedPlaces(opts: {
           lon: place.lon,
           category: 'advisory',
           title: `Freezing (${fmtTemp(wx.temperatureC, units)}) · ${place.name}`,
-          body: `Feels like ${fmtTemp(wx.apparentTempC, units)} — watch for slick roads & black ice.`,
+          body: `Air temp at or below freezing (feels like ${fmtTemp(wx.apparentTempC, units)}) — watch for slick roads & black ice.`,
           timestampMs: nowMs,
         });
       }
@@ -1180,11 +1180,18 @@ export async function evaluateAllWatchedPlaces(opts: {
  */
 export function pickHeadlineAlert(
   statuses: WatchedPlaceStatus[],
+  rules?: AlertWatchdogRules,
 ): { alert: WatchdogAlertItem; status: WatchedPlaceStatus } | null {
+  const quiet =
+    Boolean(rules?.quietHoursEnabled) &&
+    isInQuietHours(rules?.quietStartHour, rules?.quietEndHour);
   let best: { alert: WatchdogAlertItem; status: WatchedPlaceStatus } | null = null;
   for (const st of statuses) {
     if (st.isMuted) continue;
     for (const alert of st.activeAlerts) {
+      if (quiet && !(alert.category === 'extreme' && rules?.quietBypassExtreme)) {
+        continue;
+      }
       if (
         !best ||
         CATEGORY_RANK[alert.category] < CATEGORY_RANK[best.alert.category] ||

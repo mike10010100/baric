@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react';
 import * as maplibregl from 'maplibre-gl';
 import { X } from 'lucide-react';
+import { buildGradientCss, getMomentColorSpec } from '../data/palettes';
 import { PolarRadarLayer, type PolarSweepRef } from '../nexrad/PolarRadarLayer';
 import { resolveRawMoment, selectSweepForMoment } from '../nexrad/level2Parser';
 import {
@@ -88,7 +89,7 @@ interface SplitRadarPaneProps {
   syncBus: DualPaneSyncBus;
 }
 
-const SPLIT_MOMENTS: SingleSiteProduct[] = ['REF', 'VEL', 'SRV', 'RHO', 'ZDR', 'SW'];
+const SPLIT_MOMENTS: SingleSiteProduct[] = ['REF', 'VEL', 'SRV', 'RHO', 'ZDR', 'SW', 'PHI'];
 const RINGS_SOURCE = 'baric-split-rings-src';
 const RINGS_LINE = 'baric-split-rings-line';
 const STATION_SOURCE = 'baric-split-station-src';
@@ -111,7 +112,7 @@ function momentUnit(m: SingleSiteProduct): string {
     case 'SRV':
       return 'kt';
     case 'RHO':
-      return 'CC';
+      return 'ρhv';
     case 'ZDR':
       return 'dB';
     case 'SW':
@@ -648,6 +649,8 @@ export function SplitRadarPane(props: SplitRadarPaneProps) {
     map.getCanvas().style.cursor = rhiMode && !rhiBaseline ? 'crosshair' : '';
   }, [rhiMode, rhiBaseline]);
 
+  const secondarySpec = getMomentColorSpec(secondaryMoment, palette);
+
   return (
     <div
       className="split-pane-secondary"
@@ -668,34 +671,63 @@ export function SplitRadarPane(props: SplitRadarPaneProps) {
         </svg>
       </div>
 
-      {/* Compact Pane 2 moment selector pill */}
-      <div className="split-pane-toolbar glass-pill" role="group" aria-label="Pane 2 radar moment">
-        <span className="split-pane-tag">
-          Pane 2 · {selectedElevationDeg.toFixed(1)}°
-        </span>
-        <div className="pro-pill-moments">
-          {SPLIT_MOMENTS.map((m) => (
-            <button
-              key={m}
-              type="button"
-              className={`pro-pill-moment ${secondaryMoment === m ? 'is-active' : ''}`}
-              onClick={() => onChangeSecondaryMoment(m)}
-              aria-pressed={secondaryMoment === m}
-            >
-              {m === 'RHO' ? 'CC' : m}
-            </button>
-          ))}
+      {/* Compact Pane 2 moment selector pill + matching color scale */}
+      <div className="split-pane-hud">
+        <div className="split-pane-toolbar glass-pill" role="group" aria-label="Pane 2 radar moment">
+          <span className="split-pane-tag">
+            Pane 2 · {selectedElevationDeg.toFixed(1)}°
+          </span>
+          <div className="pro-pill-moments">
+            {SPLIT_MOMENTS.map((m) => (
+              <button
+                key={m}
+                type="button"
+                className={`pro-pill-moment ${secondaryMoment === m ? 'is-active' : ''}`}
+                onClick={() => onChangeSecondaryMoment(m)}
+                aria-pressed={secondaryMoment === m}
+              >
+                {m === 'RHO' ? 'CC' : m}
+              </button>
+            ))}
+          </div>
+          <button
+            type="button"
+            className="pro-pill-close"
+            onClick={onCloseSplit}
+            aria-label="Close dual-pane split view"
+            title="Close Split View"
+          >
+            <X size={13} aria-hidden="true" />
+            <span className="show-mobile-lbl">Exit</span>
+          </button>
         </div>
-        <button
-          type="button"
-          className="pro-pill-close"
-          onClick={onCloseSplit}
-          aria-label="Close dual-pane split view"
-          title="Close Split View"
+        <div
+          className="split-pane-legend glass-pill"
+          aria-label={`Pane 2 ${secondarySpec.label} color scale`}
         >
-          <X size={13} aria-hidden="true" />
-          <span className="show-mobile-lbl">Exit</span>
-        </button>
+          <span className="split-legend-lbl">
+            {secondarySpec.shortLabel} ({secondarySpec.unit})
+          </span>
+          <div className="split-legend-track">
+            <div
+              className="split-legend-bar"
+              style={{
+                background: buildGradientCss(
+                  secondarySpec.stops,
+                  secondarySpec.minVal,
+                  secondarySpec.maxVal,
+                ),
+              }}
+            />
+            <div className="split-legend-ticks">
+              {secondarySpec.ticks.map((t) => (
+                <span key={t.label} style={{ left: `${t.pct}%` }}>
+                  {t.label}
+                </span>
+              ))}
+            </div>
+          </div>
+        </div>
       </div>
     </div>
   );

@@ -500,7 +500,7 @@ export function ProDock(props: ProDockProps) {
                     type="button"
                     className={`dome-chip ${st.stationType === 'TDWR' ? 'is-tdwr' : ''}`}
                     onClick={() => onSelectStation(st)}
-                    title={`${st.name}, ${st.state} (${st.stationType})`}
+                    title={`${st.name}${st.state ? `, ${st.state}` : ''} (${st.stationType})`}
                   >
                     {code}
                   </button>
@@ -591,7 +591,7 @@ export function ProDock(props: ProDockProps) {
                         3D Volume Cloud
                       </span>
                       <span className="micro-badge">
-                        {level2Volume.tilts.length} Tilts · GPU 3D
+                        {uniqueElevs.length} angles · {level2Volume.tilts.length} sweeps
                       </span>
                     </div>
                     <div className="srv-slider-grid">
@@ -744,12 +744,12 @@ export function ProDock(props: ProDockProps) {
                         )}
                       </div>
                     </div>
-                    {stormMotion.source === 'bunkers-rm' &&
-                      typeof stormMotion.shearKt === 'number' && (
-                        <div className="srv-shear-note">
-                          0–6 km shear: {stormMotion.shearKt} kt · Right-Mover
-                        </div>
-                      )}
+                    {typeof stormMotion.shearKt === 'number' && (
+                      <div className="srv-shear-note">
+                        0–6 km shear: {stormMotion.shearKt} kt ·{' '}
+                        {stormMotion.source === 'manual' ? 'Manual Override' : 'Right-Mover'}
+                      </div>
+                    )}
                     <div className="srv-slider-grid">
                       <label className="srv-slider-row" htmlFor="pro-srv-from">
                         <span>From</span>
@@ -1013,40 +1013,47 @@ export function ProDock(props: ProDockProps) {
           </button>
         </div>
 
-        <div className="pro-sublabel">Wind Altitude Level</div>
-        <div
-          className="segmented-4"
-          role="radiogroup"
-          aria-label="Wind streamline altitude"
-          onKeyDown={handleRadioGroupKeyDown}
-        >
-          {(
-            [
-              ['10m', 'SFC'],
-              ['850hPa', '850'],
-              ['250hPa', 'Jet'],
-              ['stacked', 'Shear'],
-            ] as Array<[WindAltitude, string]>
-          ).map(([alt, lbl]) => (
-            <button
-              key={alt}
-              type="button"
-              role="radio"
-              aria-checked={windAltitude === alt}
-              className={`seg-btn ${windAltitude === alt ? 'is-active' : ''}`}
-              title={
-                alt === 'stacked'
-                  ? 'Render Surface (10 m) cyan and Jet Stream (250 hPa) gold ribbons simultaneously in 3D to expose vertical wind shear'
-                  : undefined
-              }
-              onClick={() => {
-                onChangeWindAltitude(alt);
-                if (!windEnabled) onToggleWind();
-              }}
-            >
-              {lbl}
-            </button>
-          ))}
+        <div className={`pro-wind-alt-wrap ${!windEnabled ? 'is-inactive' : ''}`}>
+          <div className="setting-label-row" style={{ marginTop: 6 }}>
+            <span className="pro-sublabel" style={{ marginTop: 0 }}>
+              Wind Altitude Level
+            </span>
+            {!windEnabled && <span className="setting-hint-pill">Turns on Wind</span>}
+          </div>
+          <div
+            className="segmented-4"
+            role="radiogroup"
+            aria-label="Wind streamline altitude"
+            onKeyDown={handleRadioGroupKeyDown}
+          >
+            {(
+              [
+                ['10m', 'SFC'],
+                ['850hPa', '850'],
+                ['250hPa', 'Jet'],
+                ['stacked', 'Shear'],
+              ] as Array<[WindAltitude, string]>
+            ).map(([alt, lbl]) => (
+              <button
+                key={alt}
+                type="button"
+                role="radio"
+                aria-checked={windAltitude === alt}
+                className={`seg-btn ${windAltitude === alt ? 'is-active' : ''}`}
+                title={
+                  alt === 'stacked'
+                    ? 'Render Surface (10 m) cyan and Jet Stream (250 hPa) gold ribbons simultaneously in 3D to expose vertical wind shear'
+                    : undefined
+                }
+                onClick={() => {
+                  onChangeWindAltitude(alt);
+                  if (!windEnabled) onToggleWind();
+                }}
+              >
+                {lbl}
+              </button>
+            ))}
+          </div>
         </div>
 
         <div className="setting-label-row" style={{ marginTop: 4 }}>

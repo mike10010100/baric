@@ -10,8 +10,10 @@ import {
   MapPin,
   Moon,
   Navigation,
+  Plus,
   Radio,
   RefreshCw,
+  Search,
   Send,
   ShieldAlert,
   Snowflake,
@@ -36,10 +38,12 @@ import {
   type WatchedPlaceInput,
   type WatchedPlaceStatus,
 } from '../providers/alertWatchdog';
+import { searchLocations } from '../providers/weather';
 import { handleRadioGroupKeyDown } from '../utils/a11y';
 import type {
   AlertWatchdogRules,
   PrecipMinIntensity,
+  SearchResult,
   UnitsSystem,
   WarningTier,
   WatchdogLogEntry,
@@ -66,6 +70,7 @@ interface AlertCenterPanelProps {
   selectedSpotName: string | null;
   onPinSelectedSpot: () => void;
   onFlyToPlace: (lat: number, lon: number, name: string) => void;
+  onAddWatchedPlace?: (place: { name: string; lat: number; lon: number }) => void;
   onRemoveSavedLocation: (id: string) => void;
   onOpenOfficialAlert: (alert: WeatherAlertFeature) => void;
 }
@@ -126,6 +131,7 @@ export function AlertCenterPanel(props: AlertCenterPanelProps) {
     selectedSpotName,
     onPinSelectedSpot,
     onFlyToPlace,
+    onAddWatchedPlace,
     onRemoveSavedLocation,
     onOpenOfficialAlert,
   } = props;
@@ -137,6 +143,9 @@ export function AlertCenterPanel(props: AlertCenterPanelProps) {
   const [pushBusy, setPushBusy] = useState(false);
   const [pushError, setPushError] = useState<string | null>(null);
   const [pushTestState, setPushTestState] = useState<'idle' | 'sending' | 'sent' | 'failed'>('idle');
+  const [addCityOpen, setAddCityOpen] = useState(false);
+  const [addCityQuery, setAddCityQuery] = useState('');
+  const [addCityResults, setAddCityResults] = useState<SearchResult[]>([]);
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const pressedOutsideRef = useRef(false);
   const onCloseRef = useRef(onClose);
@@ -174,8 +183,33 @@ export function AlertCenterPanel(props: AlertCenterPanelProps) {
       }
     } else if (el.open) {
       el.close();
+      setAddCityOpen(false);
+      setAddCityQuery('');
+      setAddCityResults([]);
     }
   }, [open]);
+
+  // Debounced inline city search inside Watched Places
+  useEffect(() => {
+    if (!addCityOpen || !addCityQuery.trim()) {
+      setAddCityResults([]);
+      return;
+    }
+    const ctrl = new AbortController();
+    const timer = window.setTimeout(() => {
+      searchLocations(addCityQuery, [], ctrl.signal)
+        .then((items) => {
+          if (!ctrl.signal.aborted) {
+            setAddCityResults(items.filter((i) => i.kind === 'place').slice(0, 5));
+          }
+        })
+        .catch(() => {});
+    }, 200);
+    return () => {
+      window.clearTimeout(timer);
+      ctrl.abort();
+    };
+  }, [addCityOpen, addCityQuery]);
 
   if (!open) {
     return <dialog ref={dialogRef} className="alert-center-dialog glass-surface" />;
@@ -183,6 +217,8 @@ export function AlertCenterPanel(props: AlertCenterPanelProps) {
 
   const totalActiveAlerts = statuses.reduce((sum, s) => sum + s.activeAlerts.length, 0);
   const activePreset = detectAlertPreset(rules);
+  const activePresetMeta = ALERT_PRESETS.find((p) => p.id === activePreset);
+  const lastUpdatedMs = statuses.reduce((max, s) => Math.max(max, s.updatedAtMs ?? 0), 0);
 
   const handleEnableOsNotifications = async () => {
     if (permState === 'granted') {
@@ -360,20 +396,25 @@ export function AlertCenterPanel(props: AlertCenterPanelProps) {
                 My Weather Alerts
               </h2>
               <p className="alert-center-sub">
-                Hyperlocal rain onset, lightning &amp; severe warnings
+                {checking
+                  ? 'Checking live radar & alerts…'
+                  : lastUpdatedMs > 0
+                    ? `Checked ${fmtRelativeTime(lastUpdatedMs)} · rain, lightning & warnings`
+                    : 'Hyperlocal rain onset, lightning & severe warnings'}
               </p>
             </div>
           </div>
           <div className="alert-center-header-actions">
             <button
               type="button"
-              className="icon-mini-btn"
+              className="alert-inline-btn"
               onClick={onRefreshNow}
               disabled={checking}
               aria-label="Check watched locations now"
               title="Check watched locations now"
             >
-              <RefreshCw size={14} className={checking ? 'spin' : ''} aria-hidden="true" />
+              <RefreshCw size={12} className={checking ? 'spin' : ''} aria-hidden="true" />
+              <span>{checking ? 'Checking…' : 'Check'}</span>
             </button>
             <button
               type="button"
@@ -402,9 +443,9 @@ export function AlertCenterPanel(props: AlertCenterPanelProps) {
                 </span>
                 <span className="alert-card-meta">
                   {permState === 'unsupported'
-                    ? 'Live in-app Dark Sky banner active (browser lacks Web Notifications).'
+                    ? 'Live in-app alerts & history remain active while Baric is open (browser lacks Web Notifications).'
                     : permState === 'denied'
-                      ? 'Re-enable notifications in browser site settings to unlock OS alerts.'
+                      ? 'In-app alerts & history still work while open. To unlock OS & background push, allow Notifications in your browser address-bar site settings.'
                       : 'Instant rain onset, lightning & warning popups while Baric is open.'}
                 </span>
               </div>
@@ -456,8 +497,8 @@ export function AlertCenterPanel(props: AlertCenterPanelProps) {
                     : !pushCap.supported
                       ? 'Push API unavailable in this browser.'
                       : rules.backgroundPush && permState === 'granted'
-                        ? 'Encrypted Web Push active · checks every 5 min when app is closed.'
-                        : 'Get NWS warnings & rain onset alerts even when Baric is closed. Zero account.'}
+                        ? 'Encrypted Web Push active · checks NWS/ECCC warnings & rain onset every 5 min while closed.'
+                        : 'Closed-app NWS/ECCC warnings & rain onset (zero account). Lightning, wind & freeze run while Baric is open.'}
                 </span>
               </div>
               {pushCap.supported && permState !== 'denied' && (
@@ -482,7 +523,7 @@ export function AlertCenterPanel(props: AlertCenterPanelProps) {
               )}
             </div>
 
-            {pushError && (
+            {pushError && permState !== 'denied' && (
               <p className="alert-push-error" role="alert">
                 {pushError}
               </p>
@@ -565,6 +606,11 @@ export function AlertCenterPanel(props: AlertCenterPanelProps) {
                 </button>
               ))}
             </div>
+            <p className="alert-preset-summary">
+              {activePresetMeta
+                ? activePresetMeta.description
+                : 'Custom rule mix — tap any preset above to reset.'}
+            </p>
           </section>
 
           {/* Watched Locations Live Dark Sky Status */}
@@ -572,6 +618,17 @@ export function AlertCenterPanel(props: AlertCenterPanelProps) {
             <div className="alert-section-head">
               <span className="alert-section-title">Watched Places ({statuses.length})</span>
               <div className="alert-section-actions">
+                {onAddWatchedPlace && (
+                  <button
+                    type="button"
+                    className={`alert-inline-btn ${addCityOpen ? 'is-accent' : ''}`}
+                    onClick={() => setAddCityOpen((v) => !v)}
+                    aria-expanded={addCityOpen}
+                  >
+                    <Plus size={12} aria-hidden="true" />
+                    <span>Add City</span>
+                  </button>
+                )}
                 {!hasUserLocation && (
                   <button
                     type="button"
@@ -595,6 +652,53 @@ export function AlertCenterPanel(props: AlertCenterPanelProps) {
                 )}
               </div>
             </div>
+
+            {addCityOpen && onAddWatchedPlace && (
+              <div className="alert-add-city-box">
+                <div className="alert-add-city-input-wrap">
+                  <Search size={13} className="search-icon" aria-hidden="true" />
+                  <input
+                    id="baric-alert-add-city"
+                    name="watch-city-search"
+                    type="search"
+                    className="search-input"
+                    value={addCityQuery}
+                    onChange={(e) => setAddCityQuery(e.target.value)}
+                    placeholder="Type a city to watch…"
+                    aria-label="Search city to watch in My Weather Alerts"
+                    autoComplete="off"
+                  />
+                </div>
+                {addCityResults.length > 0 && (
+                  <ul className="alert-add-city-results" aria-label="Matching cities">
+                    {addCityResults.map((item) => {
+                      const label = item.subtitle ? `${item.title}, ${item.subtitle}` : item.title;
+                      return (
+                        <li key={item.id}>
+                          <button
+                            type="button"
+                            className="menu-row"
+                            onClick={() => {
+                              onAddWatchedPlace({ name: label, lat: item.lat, lon: item.lon });
+                              setAddCityQuery('');
+                              setAddCityResults([]);
+                              setAddCityOpen(false);
+                            }}
+                          >
+                            <MapPin size={13} className="row-icon" aria-hidden="true" />
+                            <span className="row-text">
+                              <span className="row-title">{item.title}</span>
+                              <span className="row-sub">{item.subtitle}</span>
+                            </span>
+                            <span className="micro-badge">Watch</span>
+                          </button>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+              </div>
+            )}
 
             {statuses.length === 0 ? (
               <div className="alert-empty-box">
@@ -740,7 +844,7 @@ export function AlertCenterPanel(props: AlertCenterPanelProps) {
               <span className="alert-section-title">Fine-Tune Triggers</span>
               <button
                 type="button"
-                className={`chip-toggle ${rules.enabled ? 'is-on' : ''}`}
+                className={`chip-toggle ${rules.enabled && statuses.length > 0 ? 'is-on' : ''}`}
                 onClick={() => onUpdateRules({ enabled: !rules.enabled })}
                 aria-pressed={rules.enabled}
                 aria-label={rules.enabled ? 'Active — All alert triggers' : 'Paused — All alert triggers'}
@@ -974,7 +1078,7 @@ export function AlertCenterPanel(props: AlertCenterPanelProps) {
                         to
                       </span>
                       <label className="quiet-hour-field" htmlFor="baric-quiet-end">
-                        <span>Until</span>
+                        <span className="sr-only">Until</span>
                         <select
                           id="baric-quiet-end"
                           name="quiet-end-hour"

@@ -37,6 +37,19 @@ export function AlertDialog({ alert, onClose }: AlertDialogProps) {
         timeZoneName: 'short',
       }).format(new Date(expiresMs))
     : null;
+  const expiresRelative = (() => {
+    if (!Number.isFinite(expiresMs)) return null;
+    const diffMin = Math.round((expiresMs - Date.now()) / 60_000);
+    if (diffMin <= 0) return 'Expiring';
+    if (diffMin < 60) return `Ends in ${diffMin}m`;
+    const hrs = Math.floor(diffMin / 60);
+    const rem = diffMin % 60;
+    return rem > 0 ? `Ends in ${hrs}h ${rem}m` : `Ends in ${hrs}h`;
+  })();
+  // Unwrap hard 70-col NWS line breaks inside paragraphs while preserving blank-line paragraphs and bullet items
+  const formattedDescription = alert.description
+    .replace(/\r\n/g, '\n')
+    .replace(/(?<!\n)\n(?!\n|\*|-|•|\.\.\.|\s{2,}|WHAT|WHERE|WHEN|IMPACTS|ADDITIONAL)/g, ' ');
 
   return (
     <dialog
@@ -90,6 +103,7 @@ export function AlertDialog({ alert, onClose }: AlertDialogProps) {
           {expiresLabel && (
             <span className="expires-chip">
               <Clock size={12} aria-hidden="true" /> Until {expiresLabel}
+              {expiresRelative ? ` (${expiresRelative})` : ''}
             </span>
           )}
         </div>
@@ -108,7 +122,7 @@ export function AlertDialog({ alert, onClose }: AlertDialogProps) {
           </div>
         )}
 
-        <pre className="alert-description">{alert.description}</pre>
+        <div className="alert-description">{formattedDescription}</div>
       </div>
     </dialog>
   );

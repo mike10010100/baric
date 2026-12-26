@@ -117,7 +117,7 @@ export function TelemetryBar({ telemetry, units, proMode, winterPrecip }: Teleme
         <span>
           {rangeStr} @ {Math.round(telemetry.azimuthDeg ?? 0)}°
         </span>
-        <span>Beam {beamStr}</span>
+        <span>Beam {beamStr} AGL</span>
         {windReadout && <span className="tel-wind">{windReadout}</span>}
         {pressureReadout && <span className="tel-pressure">{pressureReadout}</span>}
         <span className="tel-coords">
@@ -158,6 +158,7 @@ export function TelemetryBar({ telemetry, units, proMode, winterPrecip }: Teleme
               : 'Measured NOAA MRMS 18 dBZ Enhanced Echo Top altitude (MSL)'
           }
         >
+          {telemetry.compositeDbz != null ? '· ' : ''}
           {echoTopReadout}
         </span>
       )}

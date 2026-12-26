@@ -378,7 +378,7 @@ export function getMomentColorSpec(
       return {
         minVal: 0.2,
         maxVal: 1.02,
-        unit: 'CC',
+        unit: 'ρhv',
         label: 'Correlation Coeff.',
         shortLabel: 'CC',
         description: 'Tornado debris & haildrop uniformity',
