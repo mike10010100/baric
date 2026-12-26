@@ -31,6 +31,8 @@ import type {
   MarineGrid,
   MetarObservation,
   OverlayState,
+  PrecipAccumGrid,
+  PrecipAccumMode,
   RadarQualityState,
   ResolvedTheme,
   StormTracksBundle,
@@ -44,6 +46,7 @@ import type {
 import type { AirQualityLayer } from './AirQualityLayer';
 import { GpuRadarLayer } from './GpuRadarLayer';
 import { GpuSatelliteLayer } from './GpuSatelliteLayer';
+import type { PrecipAccumLayer } from './PrecipAccumLayer';
 import type { StormColumns3DLayer } from './StormColumns3DLayer';
 import type { StormReliefLayer } from './StormReliefLayer';
 import type { TemperatureLayer } from './TemperatureLayer';
@@ -222,6 +225,13 @@ interface AirQualityRefreshInput {
   frames: TimelineFrame[];
   activeFrameIndex: number;
   airQualityMode?: AirQualityMode;
+  basemap: BasemapStyle;
+  theme: ResolvedTheme;
+}
+
+interface PrecipAccumRefreshInput {
+  precipAccumMode?: PrecipAccumMode;
+  units: UnitPreferences;
   basemap: BasemapStyle;
   theme: ResolvedTheme;
 }
@@ -1007,6 +1017,80 @@ function scheduleMoveEndRefreshes(
   }
 }
 
+interface PrecipAccumControllerDeps {
+  map: maplibregl.Map;
+  accumLayerRef: { current: PrecipAccumLayer | null };
+  ensureAccumLayer: () => void;
+  accumGridRef: { current: PrecipAccumGrid | null };
+  accumAbortRef: { current: AbortController | null };
+  getLatest: () => RadarMapProps;
+}
+
+function applyAccumOverlayVisuals(
+  deps: Pick<PrecipAccumControllerDeps, 'map' | 'accumLayerRef'>,
+  grid: PrecipAccumGrid | null,
+  mode: PrecipAccumMode,
+  theme: ResolvedTheme,
+  units: UnitPreferences,
+): void {
+  deps.accumLayerRef.current?.setConfig({ mode, theme, grid });
+  if (mode === 'off') {
+    if (!grid && !deps.accumLayerRef.current) return;
+    void import('./precipAccumOverlays').then(({ applyPrecipAccumOverlaysToMap }) =>
+      applyPrecipAccumOverlaysToMap(deps.map, 'off', null, theme),
+    );
+    return;
+  }
+  void Promise.all([import('../providers/precipAccum'), import('./precipAccumOverlays')])
+    .then(([{ buildPrecipAccumLabelsGeoJson }, { applyPrecipAccumOverlaysToMap }]) => {
+      const labels = grid ? buildPrecipAccumLabelsGeoJson(grid, mode, units) : null;
+      applyPrecipAccumOverlaysToMap(deps.map, mode, labels, theme);
+    })
+    .catch(() => {});
+}
+
+async function fetchAccumForViewport(
+  deps: PrecipAccumControllerDeps,
+  vp: { west: number; south: number; east: number; north: number },
+  signal: AbortSignal,
+): Promise<void> {
+  const { fetchPrecipAccumGrid, precipAccumGridCoversViewport } =
+    await import('../providers/precipAccum');
+  if (precipAccumGridCoversViewport(deps.accumGridRef.current, vp)) return;
+  const nextGrid = await fetchPrecipAccumGrid(vp, signal);
+  if (signal.aborted) return;
+  deps.accumGridRef.current = nextGrid;
+  const latest = deps.getLatest();
+  const latestMode: PrecipAccumMode = latest.precipAccumMode ?? 'off';
+  const latestTheme: ResolvedTheme = latest.basemap === 'vector' ? latest.theme : 'dark';
+  applyAccumOverlayVisuals(deps, nextGrid, latestMode, latestTheme, latest.units);
+  deps.map.triggerRepaint();
+}
+
+function createPrecipAccumRefreshController(deps: PrecipAccumControllerDeps) {
+  return (cur: PrecipAccumRefreshInput) => {
+    const mode: PrecipAccumMode = cur.precipAccumMode ?? 'off';
+    const mapTheme: ResolvedTheme = cur.basemap === 'vector' ? cur.theme : 'dark';
+
+    if (mode === 'off') {
+      deps.accumAbortRef.current?.abort();
+      deps.accumAbortRef.current = null;
+      applyAccumOverlayVisuals(deps, deps.accumGridRef.current, 'off', mapTheme, cur.units);
+      return;
+    }
+
+    if (!deps.accumLayerRef.current) deps.ensureAccumLayer();
+    applyAccumOverlayVisuals(deps, deps.accumGridRef.current, mode, mapTheme, cur.units);
+
+    const b = deps.map.getBounds();
+    const vp = { west: b.getWest(), south: b.getSouth(), east: b.getEast(), north: b.getNorth() };
+    deps.accumAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    deps.accumAbortRef.current = ctrl;
+    void fetchAccumForViewport(deps, vp, ctrl.signal).catch(() => {});
+  };
+}
+
 function getCompassDisplayState(isRotated: boolean, isPitched: boolean) {
   if (isRotated) {
     return {
@@ -1405,6 +1489,7 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
     frontsEnabled = false,
     metarsEnabled = false,
     airQualityMode = 'off',
+    precipAccumMode = 'off',
     wavesEnabled,
     tempEnabled,
     units,
@@ -1503,6 +1588,9 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
   const aqGridRef = useRef<AirQualityGrid | null>(null);
   const smokeGeoRef = useRef<GeoJSON.FeatureCollection | null>(null);
   const aqAbortRef = useRef<AbortController | null>(null);
+  const accumLayerRef = useRef<PrecipAccumLayer | null>(null);
+  const accumGridRef = useRef<PrecipAccumGrid | null>(null);
+  const accumAbortRef = useRef<AbortController | null>(null);
   const isobarWorkerRef = useRef<Worker | null>(null);
   const isobarReqIdRef = useRef(0);
   const isobarBundleRef = useRef<IsobarGeoJsonBundle | null>(null);
@@ -1548,6 +1636,7 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
     }) => void
   >(() => {});
   const refreshAqRef = useRef<(input: AirQualityRefreshInput) => void>(() => {});
+  const refreshAccumRef = useRef<(input: PrecipAccumRefreshInput) => void>(() => {});
   const syncStormColumnsRef = useRef<(input: StormColumnsSyncInput) => void>(() => {});
   const lazyLayerPendingRef = useRef<Set<string>>(new Set());
   const currentStyleKey = `${theme}:${basemap}`;
@@ -1725,6 +1814,20 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
       });
     };
 
+    const ensureAccumLayer = () => {
+      ensureLazyCustomLayer({
+        map,
+        layerRef: accumLayerRef,
+        pendingSet: lazyLayerPendingRef.current,
+        key: 'accum',
+        load: () => import('./PrecipAccumLayer').then((m) => new m.PrecipAccumLayer()),
+        getBeforeId: () => (map.getLayer('baric-wave-gpu') ? 'baric-wave-gpu' : getWaterBeforeId()),
+        isStyleReady: () => styleReadyRef.current,
+        isAlive: isMapAlive,
+        onAttached: () => refreshAccumRef.current(latestRef.current),
+      });
+    };
+
     const refreshWind = createWindRefreshController({
       map,
       windLayerRef,
@@ -1791,6 +1894,16 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
     });
     refreshAqRef.current = refreshAq;
 
+    const refreshAccum = createPrecipAccumRefreshController({
+      map,
+      accumLayerRef,
+      ensureAccumLayer,
+      accumGridRef,
+      accumAbortRef,
+      getLatest: () => latestRef.current,
+    });
+    refreshAccumRef.current = refreshAccum;
+
     const syncStormColumns = (input: StormColumnsSyncInput) => {
       syncStormColumnsLayer(stormColumnsLayerRef.current, input);
     };
@@ -1829,6 +1942,7 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
         marineGrid: marineGridRef.current,
         tempGrid: tempGridRef.current,
         aqGrid: aqGridRef.current,
+        accumGrid: accumGridRef.current,
         lastMoveTsRef,
         setAlertHoverTip,
       });
@@ -1933,6 +2047,7 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
     const tempTimerRef = { current: null as number | null };
     const metarsTimerRef = { current: null as number | null };
     const aqTimerRef = { current: null as number | null };
+    const accumTimerRef = { current: null as number | null };
     const scheduleDebounced = (
       ref: { current: number | null },
       fn: () => void,
@@ -1988,6 +2103,12 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
           run: () => refreshAq(latestRef.current),
           delayMs: 650,
         },
+        {
+          enabled: Boolean(cur.precipAccumMode && cur.precipAccumMode !== 'off'),
+          timerRef: accumTimerRef,
+          run: () => refreshAccum(latestRef.current),
+          delayMs: 700,
+        },
       ]);
     });
     map.on('idle', () => {
@@ -2009,6 +2130,7 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
         tempTimerRef,
         metarsTimerRef,
         aqTimerRef,
+        accumTimerRef,
       ]) {
         clearTimerRef(ref);
       }
@@ -2026,6 +2148,7 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
         frontsAbortRef,
         metarsAbortRef,
         aqAbortRef,
+        accumAbortRef,
       ]) {
         abortRef.current?.abort();
         abortRef.current = null;
@@ -2045,6 +2168,7 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
       gpuSatLayerRef.current = null;
       tempLayerRef.current = null;
       aqLayerRef.current = null;
+      accumLayerRef.current = null;
       waveLayerRef.current = null;
       windLayerRef.current = null;
     };
@@ -2107,6 +2231,7 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
           const customLayers: OverlayCustomLayers = {
             tempLayer: tempLayerRef.current,
             aqLayer: aqLayerRef.current,
+            accumLayer: accumLayerRef.current,
             waveLayer: waveLayerRef.current,
             gpuSatLayer: gpuSatLayerRef.current!,
             gpuLayer: gpuLayerRef.current!,
@@ -2148,6 +2273,7 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
           refreshFrontsRef.current(cur);
           refreshMetarsRef.current(cur);
           refreshAqRef.current(cur);
+          refreshAccumRef.current(cur);
           syncStormColumnsRef.current(cur);
           setLoadedStyleKey(`${theme}:${basemap}`);
         };
@@ -2466,6 +2592,17 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
       frames,
     });
   }, [airQualityMode, theme, basemap, activeFrameIndex, frames]);
+
+  // 3b8. Synchronize Observed 24h / 72h Rainfall Totals (QPE) & Snow Depth layer
+  useEffect(() => {
+    if (!styleReadyRef.current) return;
+    refreshAccumRef.current({
+      precipAccumMode,
+      units,
+      theme,
+      basemap,
+    });
+  }, [precipAccumMode, units, theme, basemap]);
 
   const singleWsrMode =
     proMode &&

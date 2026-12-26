@@ -3,6 +3,7 @@ import {
   Activity,
   AlertTriangle,
   Cloud,
+  CloudRain,
   Compass,
   Flame,
   Layers,
@@ -10,6 +11,7 @@ import {
   Radar,
   Radio,
   Ruler,
+  Snowflake,
   Sparkles,
   Sun,
   Target,
@@ -26,6 +28,7 @@ import type {
   CompositeMode,
   OverlayState,
   PaletteId,
+  PrecipAccumMode,
   SatelliteMode,
   WindAltitude,
 } from '../../types/radar';
@@ -51,6 +54,8 @@ interface OverlayAndCompositeSectionsProps {
   onToggleMetars: () => void;
   airQualityMode: AirQualityMode;
   onCycleAirQuality: () => void;
+  precipAccumMode: PrecipAccumMode;
+  onCyclePrecipAccum: () => void;
   tempEnabled: boolean;
   onToggleTemp: () => void;
   wavesEnabled: boolean;
@@ -119,6 +124,8 @@ function WindAndShadersSection(props: {
   onToggleMetars: () => void;
   airQualityMode: AirQualityMode;
   onCycleAirQuality: () => void;
+  precipAccumMode: PrecipAccumMode;
+  onCyclePrecipAccum: () => void;
   tempEnabled: boolean;
   onToggleTemp: () => void;
   wavesEnabled: boolean;
@@ -147,6 +154,8 @@ function WindAndShadersSection(props: {
     onToggleMetars,
     airQualityMode,
     onCycleAirQuality,
+    precipAccumMode,
+    onCyclePrecipAccum,
     tempEnabled,
     onToggleTemp,
     wavesEnabled,
@@ -221,6 +230,23 @@ function WindAndShadersSection(props: {
         >
           <Sun size={13} aria-hidden="true" />{' '}
           {airQualityMode === 'uv' ? 'UV Index' : 'AQI · Smoke'}
+        </OverlayToggleChip>
+        <OverlayToggleChip
+          active={precipAccumMode !== 'off'}
+          onClick={onCyclePrecipAccum}
+          variant="is-waves"
+          title="Cycle 24h Rain (QPE), 72h Rain (QPE), Ground Snow Depth, or Off (R)"
+        >
+          {precipAccumMode === 'snow' ? (
+            <Snowflake size={13} aria-hidden="true" />
+          ) : (
+            <CloudRain size={13} aria-hidden="true" />
+          )}{' '}
+          {precipAccumMode === 'qpe72'
+            ? '72h Rain'
+            : precipAccumMode === 'snow'
+              ? 'Snow Depth'
+              : 'Rain · Snow'}
         </OverlayToggleChip>
         <OverlayToggleChip
           active={wavesEnabled}
@@ -414,6 +440,8 @@ export function OverlayAndCompositeSections(props: OverlayAndCompositeSectionsPr
     onToggleMetars,
     airQualityMode,
     onCycleAirQuality,
+    precipAccumMode,
+    onCyclePrecipAccum,
     tempEnabled,
     onToggleTemp,
     wavesEnabled,
@@ -468,6 +496,8 @@ export function OverlayAndCompositeSections(props: OverlayAndCompositeSectionsPr
         onToggleMetars={onToggleMetars}
         airQualityMode={airQualityMode}
         onCycleAirQuality={onCycleAirQuality}
+        precipAccumMode={precipAccumMode}
+        onCyclePrecipAccum={onCyclePrecipAccum}
         tempEnabled={tempEnabled}
         onToggleTemp={onToggleTemp}
         wavesEnabled={wavesEnabled}

@@ -42,6 +42,23 @@ function formatAqTelemetry(telemetry: CursorTelemetry): string | null {
   return null;
 }
 
+function formatAccumTelemetry(telemetry: CursorTelemetry, units: UnitPreferences): string | null {
+  if (telemetry.accumSnowDepthM != null && telemetry.accumSnowDepthM >= 0.005) {
+    const val =
+      units.distance === 'mi'
+        ? `${(telemetry.accumSnowDepthM * 39.3701).toFixed(1)}"`
+        : `${(telemetry.accumSnowDepthM * 100).toFixed(1)} cm`;
+    return `Snow ${val}`;
+  }
+  const mm = telemetry.accumRain24Mm ?? telemetry.accumRain72Mm;
+  if (mm != null && mm >= 0.2) {
+    const lbl = telemetry.accumRain24Mm != null ? '24h Rain' : '72h Rain';
+    const val = units.distance === 'mi' ? `${(mm / 25.4).toFixed(2)}"` : `${mm.toFixed(1)} mm`;
+    return `${lbl} ${val}`;
+  }
+  return null;
+}
+
 export function TelemetryBar({
   telemetry,
   units,
@@ -57,8 +74,9 @@ export function TelemetryBar({
   const hasBuoy = Boolean(telemetry.buoyId);
   const hasTemp = telemetry.tempC != null;
   const aqReadout = formatAqTelemetry(telemetry);
+  const accumReadout = formatAccumTelemetry(telemetry, units);
 
-  // In default mode, show telemetry when hovering active precipitation OR when Wind / Isobars / Temp / Waves / Buoy / AQI is active
+  // In default mode, show telemetry when hovering active precipitation OR when Wind / Isobars / Temp / Waves / Buoy / AQI / Accum is active
   if (
     !proMode &&
     telemetry.compositeDbz == null &&
@@ -67,7 +85,8 @@ export function TelemetryBar({
     !hasWaves &&
     !hasBuoy &&
     !hasTemp &&
-    !aqReadout
+    !aqReadout &&
+    !accumReadout
   ) {
     return null;
   }
@@ -171,6 +190,7 @@ export function TelemetryBar({
         {windReadout && <span className="tel-wind">{windReadout}</span>}
         {tempReadout && <span className="tel-temp">{tempReadout}</span>}
         {aqReadout && <span className="tel-aq">{aqReadout}</span>}
+        {accumReadout && <span className="tel-waves">{accumReadout}</span>}
         {buoyReadout && <span className="tel-buoy">{buoyReadout}</span>}
         {waveReadout && <span className="tel-waves">{waveReadout}</span>}
         {pressureReadout && <span className="tel-pressure">{pressureReadout}</span>}
@@ -245,6 +265,14 @@ export function TelemetryBar({
           title="Live Air Quality (US EPA AQI / PM2.5) or UV Index (Open-Meteo Air Quality)"
         >
           {aqReadout}
+        </span>
+      )}
+      {accumReadout && (
+        <span
+          className="tel-waves"
+          title="Observed 24h / 72h Precipitation Accumulation (QPE) or Ground Snow Depth"
+        >
+          {accumReadout}
         </span>
       )}
       {buoyReadout && (

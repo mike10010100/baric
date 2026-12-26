@@ -4,6 +4,7 @@ import type {
   BasemapStyle,
   ColorSchemePreference,
   PaletteId,
+  PrecipAccumMode,
   RadarStation,
   RegionPreset,
   SatelliteMode,
@@ -65,6 +66,8 @@ interface TopBarProps {
   onToggleMetars: () => void;
   airQualityMode: AirQualityMode;
   onCycleAirQuality: () => void;
+  precipAccumMode: PrecipAccumMode;
+  onCyclePrecipAccum: () => void;
   tempEnabled: boolean;
   onToggleTemp: () => void;
   wavesEnabled: boolean;
@@ -155,6 +158,8 @@ export function TopBar(props: TopBarProps) {
     onToggleMetars,
     airQualityMode,
     onCycleAirQuality,
+    precipAccumMode,
+    onCyclePrecipAccum,
     tempEnabled,
     onToggleTemp,
     wavesEnabled,
@@ -337,6 +342,8 @@ export function TopBar(props: TopBarProps) {
               onToggleMetars={onToggleMetars}
               airQualityMode={airQualityMode}
               onCycleAirQuality={onCycleAirQuality}
+              precipAccumMode={precipAccumMode}
+              onCyclePrecipAccum={onCyclePrecipAccum}
               telemetryEnabled={telemetryEnabled}
               onToggleTelemetry={onToggleTelemetry}
             />

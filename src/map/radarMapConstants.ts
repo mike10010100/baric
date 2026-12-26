@@ -14,6 +14,7 @@ import type {
   MetarObservation,
   OverlayState,
   PaletteId,
+  PrecipAccumMode,
   RadarQualityState,
   RadarStation,
   ResolvedTheme,
@@ -71,6 +72,7 @@ export interface RadarMapProps {
   frontsEnabled?: boolean;
   metarsEnabled?: boolean;
   airQualityMode?: AirQualityMode;
+  precipAccumMode?: PrecipAccumMode;
   wavesEnabled: boolean;
   tempEnabled: boolean;
   units: UnitPreferences;
@@ -215,6 +217,14 @@ export const SMOKE_FILL = 'baric-smoke-fill';
 export const SMOKE_LINE = 'baric-smoke-line';
 export const AQI_LABELS_SOURCE = 'baric-aqi-labels-src';
 export const AQI_LABELS_LAYER = 'baric-aqi-labels-layer';
+export const ACCUM_US_24H_SOURCE = 'baric-accum-us-24h-src';
+export const ACCUM_US_24H_LAYER = 'baric-accum-us-24h-layer';
+export const ACCUM_US_72H_SOURCE = 'baric-accum-us-72h-src';
+export const ACCUM_US_72H_LAYER = 'baric-accum-us-72h-layer';
+export const ACCUM_US_SNOW_SOURCE = 'baric-accum-us-snow-src';
+export const ACCUM_US_SNOW_LAYER = 'baric-accum-us-snow-layer';
+export const ACCUM_LABELS_SOURCE = 'baric-accum-labels-src';
+export const ACCUM_LABELS_LAYER = 'baric-accum-labels-layer';
 export const TDWR_SOURCE = 'baric-tdwr-src';
 export const TDWR_LAYER = 'baric-tdwr-layer';
 export const SPC_SOURCE = 'baric-spc-src';
