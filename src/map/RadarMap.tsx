@@ -1,5 +1,5 @@
 import { Suspense, lazy, useEffect, useRef, useState } from 'react';
-import { Route, Ruler, X } from 'lucide-react';
+import { Route, Ruler, Video, X } from 'lucide-react';
 import * as maplibregl from 'maplibre-gl';
 import maplibreWorkerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url';
 import 'maplibre-gl/dist/maplibre-gl.css';
@@ -56,6 +56,7 @@ import {
   windGridCoversViewport,
 } from '../providers/wind';
 import { buildGeodesicLine } from '../utils/geoMeasure';
+import type { MapCaptureHandle } from '../utils/stormClipExporter';
 import type {
   BasemapStyle,
   CompositeMode,
@@ -189,6 +190,10 @@ interface RadarMapProps {
   tripActiveWaypointIdx?: number | null;
   onToggleTripOpen?: () => void;
   onTripMapPick?: (lat: number, lon: number) => void;
+  clipOpen?: boolean;
+  clipRecording?: boolean;
+  onToggleClipOpen?: () => void;
+  mapCaptureRef?: React.MutableRefObject<MapCaptureHandle | null>;
   cameraCommand: CameraCommand | null;
   onMapClick: (lat: number, lon: number) => void;
   onSelectStation: (station: RadarStation) => void;
@@ -336,6 +341,15 @@ export function RadarMap(props: RadarMapProps) {
     return probe.supported ? null : (probe.reason ?? 'WebGL2 is disabled in this browser.');
   });
 
+  useEffect(() => {
+    if (fallbackReason !== null && props.mapCaptureRef) {
+      props.mapCaptureRef.current = {
+        getMap: () => null,
+        isWebGLActive: () => false,
+      };
+    }
+  }, [fallbackReason, props.mapCaptureRef]);
+
   if (fallbackReason !== null) {
     return (
       <Suspense fallback={<div className="split-pane-primary" />}>
@@ -371,6 +385,8 @@ export function RadarMap(props: RadarMapProps) {
           tripActiveWaypointIdx={props.tripActiveWaypointIdx}
           onToggleTripOpen={props.onToggleTripOpen}
           onTripMapPick={props.onTripMapPick}
+          clipOpen={props.clipOpen}
+          onToggleClipOpen={props.onToggleClipOpen}
           cameraCommand={props.cameraCommand}
           onMapClick={props.onMapClick}
           onSelectAlert={props.onSelectAlert}
@@ -467,6 +483,10 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
     tripEvaluation,
     tripActiveWaypointIdx,
     onToggleTripOpen,
+    clipOpen,
+    clipRecording,
+    onToggleClipOpen,
+    mapCaptureRef,
     cameraCommand,
   } = props;
 
@@ -619,6 +639,12 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
     gpuSatLayerRef.current = new GpuSatelliteLayer();
     windLayerRef.current = new WindParticleLayer();
     mapRef.current = map;
+    if (mapCaptureRef) {
+      mapCaptureRef.current = {
+        getMap: () => mapRef.current,
+        isWebGLActive: () => Boolean(mapRef.current),
+      };
+    }
 
     const resizeObserver = new ResizeObserver(() => {
       map.resize();
@@ -1578,6 +1604,9 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
       styleReadyRef.current = false;
       map.remove();
       mapRef.current = null;
+      if (mapCaptureRef) {
+        mapCaptureRef.current = null;
+      }
       polarLayerRef.current = null;
       volumetricLayerRef.current = null;
       stormReliefLayerRef.current = null;
@@ -2302,8 +2331,21 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
         </svg>
       </div>
       <div className="canvas-utility-stack">
-        {(onToggleTripOpen || onToggleMeasureMode) && (
+        {(onToggleClipOpen || onToggleTripOpen || onToggleMeasureMode) && (
           <div className="canvas-utility-row">
+            {onToggleClipOpen && (
+              <button
+                type="button"
+                className={`map-util-btn glass-pill ${clipOpen ? 'is-on' : ''} ${clipRecording ? 'is-recording' : ''}`}
+                onClick={onToggleClipOpen}
+                aria-pressed={Boolean(clipOpen)}
+                aria-label={clipOpen ? 'Close Storm Clip exporter' : 'Record 3D Storm Clip or save snapshot'}
+                title="Record 3D Storm Clip or save HD PNG"
+              >
+                <Video size={15} aria-hidden="true" />
+                <span className="map-util-lbl">Clip</span>
+              </button>
+            )}
             {onToggleTripOpen && (
               <button
                 type="button"
