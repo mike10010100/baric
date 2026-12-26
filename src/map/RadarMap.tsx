@@ -480,10 +480,25 @@ export function RadarMap(props: RadarMapProps) {
       }),
       'bottom-right',
     );
-    // Keep attribution cleanly collapsed to its compact info pill on desktop so it never touches the timeline dock
+    // Keep attribution cleanly collapsed to its compact info pill on desktop so it never touches
+    // the timeline dock, and sync native <details open> + Escape dismissal for keyboard/SR users
+    let attribKeyEl: HTMLElement | null = null;
+    const onAttribKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && attribKeyEl) {
+        attribKeyEl.removeAttribute('open');
+        attribKeyEl.classList.remove('maplibregl-compact-show');
+        const btn = attribKeyEl.querySelector<HTMLElement>('summary, .maplibregl-ctrl-attrib-button');
+        btn?.focus();
+      }
+    };
     const attribRaf = requestAnimationFrame(() => {
-      const el = containerRef.current?.querySelector('.maplibregl-ctrl-attrib');
-      el?.classList.remove('maplibregl-compact-show');
+      const el = containerRef.current?.querySelector<HTMLElement>('.maplibregl-ctrl-attrib');
+      if (el) {
+        el.removeAttribute('open');
+        el.classList.remove('maplibregl-compact-show');
+        attribKeyEl = el;
+        el.addEventListener('keydown', onAttribKeyDown);
+      }
     });
 
     polarLayerRef.current = new PolarRadarLayer();
@@ -1371,6 +1386,10 @@ export function RadarMap(props: RadarMapProps) {
 
     return () => {
       cancelAnimationFrame(attribRaf);
+      if (attribKeyEl) {
+        attribKeyEl.removeEventListener('keydown', onAttribKeyDown);
+        attribKeyEl = null;
+      }
       unsubField();
       unsubEchoTops();
       unsubGlm();

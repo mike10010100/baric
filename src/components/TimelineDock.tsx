@@ -251,6 +251,8 @@ export function TimelineDock(props: TimelineDockProps) {
         >
           <input
             ref={sliderRef}
+            id="baric-timeline-scrubber"
+            name="radar-timeline"
             type="range"
             className="baric-range timeline-range"
             min={0}
@@ -411,7 +413,7 @@ export function TimelineDock(props: TimelineDockProps) {
               className="speed-btn"
               onClick={onCycleSpeed}
               title="Change playback speed"
-              aria-label={`Playback speed ${speed}x`}
+              aria-label={`Playback speed ${speed}×`}
             >
               {speed}×
             </button>
@@ -419,8 +421,8 @@ export function TimelineDock(props: TimelineDockProps) {
               type="button"
               className="icon-mini-btn timeline-refresh-btn"
               onClick={onRefresh}
-              title="Refresh live radar timestamps"
-              aria-label="Refresh radar feed"
+              title="Sync and refresh live radar timestamps"
+              aria-label="Sync and refresh radar feed"
             >
               <RefreshCw size={14} aria-hidden="true" />
               <span className="show-mobile-lbl">Sync</span>

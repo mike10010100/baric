@@ -402,10 +402,19 @@ export class WindParticleLayer implements maplibregl.CustomLayerInterface {
   private vertexData = new Float32Array(TOTAL_VERTS * FLOATS_PER_VERTEX);
   private lastTickMs = 0;
   private reducedMotion = false;
+  private reducedMotionMq: MediaQueryList | null = null;
+  private onReducedMotionChange: ((e: MediaQueryListEvent) => void) | null = null;
 
   constructor() {
     if (typeof window !== 'undefined' && window.matchMedia) {
-      this.reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
+      this.reducedMotion = mq.matches;
+      this.reducedMotionMq = mq;
+      this.onReducedMotionChange = (e: MediaQueryListEvent) => {
+        this.reducedMotion = e.matches;
+        this.map?.triggerRepaint();
+      };
+      mq.addEventListener('change', this.onReducedMotionChange);
     }
   }
 
@@ -470,6 +479,11 @@ export class WindParticleLayer implements maplibregl.CustomLayerInterface {
 
   onRemove(_map: maplibregl.Map, gl: WebGL2RenderingContext): void {
     this.disposeGlResources(gl);
+    if (this.reducedMotionMq && this.onReducedMotionChange) {
+      this.reducedMotionMq.removeEventListener('change', this.onReducedMotionChange);
+      this.reducedMotionMq = null;
+      this.onReducedMotionChange = null;
+    }
     this.gl = null;
     this.map = null;
     this.seeded = false;

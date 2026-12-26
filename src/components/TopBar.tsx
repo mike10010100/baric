@@ -35,6 +35,7 @@ import { SATELLITE_LAYERS } from '../providers/satellite';
 import { fetchBaricSystemHealth, type BaricSystemHealth } from '../providers/telemetry';
 import { searchLocations } from '../providers/weather';
 import { WIND_ALTITUDES } from '../providers/wind';
+import { handleRadioGroupKeyDown } from '../utils/a11y';
 import type {
   BasemapStyle,
   ColorSchemePreference,
@@ -209,6 +210,7 @@ export function TopBar(props: TopBarProps) {
   const [query, setQuery] = useState('');
   const [results, setResults] = useState<SearchResult[]>([]);
   const [searchOpen, setSearchOpen] = useState(false);
+  const [activeResultIdx, setActiveResultIdx] = useState(-1);
   const [regionOpen, setRegionOpen] = useState(false);
   const [regionAnchor, setRegionAnchor] = useState<{ top: number; left: number } | null>(null);
   const [railOverflow, setRailOverflow] = useState<{ left: boolean; right: boolean }>({
@@ -376,6 +378,7 @@ export function TopBar(props: TopBarProps) {
 
   // Debounced search against local radar stations + Open-Meteo geocoder
   useEffect(() => {
+    setActiveResultIdx(-1);
     if (!query.trim()) {
       setResults([]);
       return;
@@ -386,6 +389,7 @@ export function TopBar(props: TopBarProps) {
         .then((items) => {
           if (!ctrl.signal.aborted) {
             setResults(items);
+            setActiveResultIdx(-1);
             setSearchOpen(true);
           }
         })
@@ -402,6 +406,129 @@ export function TopBar(props: TopBarProps) {
 
   const activeRegion =
     REGION_PRESETS.find((r) => r.id === activeRegionId) ?? REGION_PRESETS[0];
+
+  const showingSaved = searchOpen && !query.trim() && savedLocations.length > 0;
+  const showingResults = searchOpen && query.trim().length > 0 && results.length > 0;
+  const searchListVisible = showingResults || showingSaved;
+  const searchListCount = showingResults
+    ? results.length
+    : showingSaved
+      ? savedLocations.length
+      : 0;
+  const activeOptionId =
+    searchListVisible && activeResultIdx >= 0 && activeResultIdx < searchListCount
+      ? `baric-search-opt-${activeResultIdx}`
+      : undefined;
+
+  const commitSearchResult = (item: SearchResult) => {
+    onSelectSearchResult(item);
+    setSearchOpen(false);
+    setQuery('');
+    setActiveResultIdx(-1);
+    searchInputRef.current?.blur();
+  };
+
+  const commitSavedLocation = (loc: SavedLocation) => {
+    onSelectSavedLocation(loc);
+    setSearchOpen(false);
+    setActiveResultIdx(-1);
+    searchInputRef.current?.blur();
+  };
+
+  const handleSearchKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === 'ArrowDown') {
+      if (!searchOpen && (results.length > 0 || (!query.trim() && savedLocations.length > 0))) {
+        setSearchOpen(true);
+        setActiveResultIdx(0);
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
+      if (searchListCount > 0) {
+        e.preventDefault();
+        e.stopPropagation();
+        setActiveResultIdx((prev) => (prev + 1) % searchListCount);
+      }
+    } else if (e.key === 'ArrowUp') {
+      if (searchListCount > 0) {
+        e.preventDefault();
+        e.stopPropagation();
+        setActiveResultIdx((prev) => (prev <= 0 ? searchListCount - 1 : prev - 1));
+      }
+    } else if (e.key === 'Home' && searchListVisible && searchListCount > 0) {
+      e.preventDefault();
+      setActiveResultIdx(0);
+    } else if (e.key === 'End' && searchListVisible && searchListCount > 0) {
+      e.preventDefault();
+      setActiveResultIdx(searchListCount - 1);
+    } else if (e.key === 'Enter') {
+      if (showingResults) {
+        e.preventDefault();
+        const target = results[activeResultIdx >= 0 ? activeResultIdx : 0];
+        if (target) commitSearchResult(target);
+      } else if (showingSaved && activeResultIdx >= 0 && savedLocations[activeResultIdx]) {
+        e.preventDefault();
+        commitSavedLocation(savedLocations[activeResultIdx]);
+      }
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      setSearchOpen(false);
+      setActiveResultIdx(-1);
+      searchInputRef.current?.blur();
+    }
+  };
+
+  const openRegionMenu = (focusItem: boolean) => {
+    if (regionBtnRef.current) {
+      const rect = regionBtnRef.current.getBoundingClientRect();
+      const menuW = 220;
+      const left = Math.max(10, Math.min(rect.left, window.innerWidth - menuW - 10));
+      setRegionAnchor({ top: rect.bottom + 10, left });
+    }
+    setRegionOpen(true);
+    if (focusItem) {
+      requestAnimationFrame(() => {
+        const menu = regionMenuRef.current;
+        if (!menu) return;
+        const active =
+          menu.querySelector<HTMLButtonElement>('[role="menuitem"].is-active') ??
+          menu.querySelector<HTMLButtonElement>('[role="menuitem"]');
+        active?.focus();
+      });
+    }
+  };
+
+  const handleRegionMenuKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const menu = regionMenuRef.current;
+    if (!menu) return;
+    const items = Array.from(menu.querySelectorAll<HTMLButtonElement>('[role="menuitem"]'));
+    if (items.length === 0) return;
+    const idx = items.findIndex((el) => el === document.activeElement);
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      e.stopPropagation();
+      items[(idx + 1) % items.length]?.focus();
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      e.stopPropagation();
+      items[idx <= 0 ? items.length - 1 : idx - 1]?.focus();
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      e.stopPropagation();
+      items[0]?.focus();
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      e.stopPropagation();
+      items[items.length - 1]?.focus();
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      setRegionOpen(false);
+      regionBtnRef.current?.focus();
+    } else if (e.key === 'Tab') {
+      setRegionOpen(false);
+    }
+  };
 
   return (
     <header className="baric-topbar" aria-label="Primary controls">
@@ -447,13 +574,13 @@ export function TopBar(props: TopBarProps) {
             </g>
           </svg>
           <div className="brand-text">
-            <span className="brand-name">
+            <h1 className="brand-name">
               <span>Baric</span>
               <span
                 className={`status-dot brand-dot-mobile ${isLoading ? 'is-loading' : 'is-live'}`}
                 aria-hidden="true"
               />
-            </span>
+            </h1>
             <span className="brand-status">
               <span
                 className={`status-dot ${isLoading ? 'is-loading' : 'is-live'}`}
@@ -470,10 +597,14 @@ export function TopBar(props: TopBarProps) {
           <Search className="search-icon" size={15} aria-hidden="true" />
           <input
             ref={searchInputRef}
+            id="baric-search-input"
+            name="location-search"
             type="search"
+            role="combobox"
             className="search-input"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={handleSearchKeyDown}
             onFocus={() => {
               if (results.length > 0 || (!query.trim() && savedLocations.length > 0)) {
                 setSearchOpen(true);
@@ -481,6 +612,10 @@ export function TopBar(props: TopBarProps) {
             }}
             placeholder="City, ZIP, radar…"
             aria-label="Search city, ZIP code, or radar station"
+            aria-autocomplete="list"
+            aria-expanded={searchListVisible}
+            aria-controls={searchListVisible ? 'baric-search-listbox' : undefined}
+            aria-activedescendant={activeOptionId}
             autoComplete="off"
           />
           {query ? (
@@ -491,6 +626,7 @@ export function TopBar(props: TopBarProps) {
                 setQuery('');
                 setResults([]);
                 setSearchOpen(false);
+                setActiveResultIdx(-1);
               }}
               aria-label="Clear search"
             >
@@ -502,19 +638,24 @@ export function TopBar(props: TopBarProps) {
             </kbd>
           )}
 
-          {searchOpen && !query.trim() && savedLocations.length > 0 && (
+          {showingSaved && (
             <div className="floating-menu search-results saved-places-menu" role="region" aria-label="Saved places">
               <div className="menu-heading">Saved Places</div>
-              <ul className="saved-places-list">
-                {savedLocations.map((loc) => (
-                  <li key={loc.id} className="saved-place-row">
+              <ul id="baric-search-listbox" role="listbox" aria-label="Saved places" className="saved-places-list">
+                {savedLocations.map((loc, idx) => (
+                  <li
+                    key={loc.id}
+                    id={`baric-search-opt-${idx}`}
+                    role="option"
+                    aria-selected={idx === activeResultIdx}
+                    className="saved-place-row"
+                  >
                     <button
                       type="button"
-                      className="menu-row saved-place-btn"
-                      onClick={() => {
-                        onSelectSavedLocation(loc);
-                        setSearchOpen(false);
-                      }}
+                      tabIndex={-1}
+                      className={`menu-row saved-place-btn ${idx === activeResultIdx ? 'is-highlighted' : ''}`}
+                      onMouseEnter={() => setActiveResultIdx(idx)}
+                      onClick={() => commitSavedLocation(loc)}
                     >
                       <Star size={14} className="row-icon saved-star" fill="currentColor" aria-hidden="true" />
                       <span className="row-text">
@@ -543,18 +684,26 @@ export function TopBar(props: TopBarProps) {
             </div>
           )}
 
-          {searchOpen && query.trim().length > 0 && results.length > 0 && (
-            <ul className="floating-menu search-results" aria-label="Search results">
-              {results.map((item) => (
-                <li key={item.id}>
+          {showingResults && (
+            <ul
+              id="baric-search-listbox"
+              role="listbox"
+              className="floating-menu search-results"
+              aria-label="Search results"
+            >
+              {results.map((item, idx) => (
+                <li
+                  key={item.id}
+                  id={`baric-search-opt-${idx}`}
+                  role="option"
+                  aria-selected={idx === activeResultIdx}
+                >
                   <button
                     type="button"
-                    className="menu-row"
-                    onClick={() => {
-                      onSelectSearchResult(item);
-                      setSearchOpen(false);
-                      setQuery('');
-                    }}
+                    tabIndex={-1}
+                    className={`menu-row ${idx === activeResultIdx ? 'is-highlighted' : ''}`}
+                    onMouseEnter={() => setActiveResultIdx(idx)}
+                    onClick={() => commitSearchResult(item)}
                   >
                     {item.kind === 'station' ? (
                       <Radio size={15} className="row-icon accent" aria-hidden="true" />
@@ -582,9 +731,9 @@ export function TopBar(props: TopBarProps) {
           title={
             hasUserLocation
               ? 'Re-center on your location & open local forecast'
-              : 'Detect my location'
+              : 'Locate me on map'
           }
-          aria-label="Center on my location"
+          aria-label={locating ? 'Finding my location' : 'Locate me on map'}
         >
           <Crosshair size={16} aria-hidden="true" />
           <span className="show-mobile-lbl">{locating ? 'Finding…' : 'Locate'}</span>
@@ -619,29 +768,69 @@ export function TopBar(props: TopBarProps) {
             ref={actionsRailRef}
             className={`actions-rail ${railOverflow.left ? 'has-more-left' : ''} ${railOverflow.right ? 'has-more-right' : ''}`}
           >
-          {/* Region switcher */}
+          {/* Region switcher (menu mounted adjacent in DOM for 1-Tab / ArrowDown keyboard flow) */}
           <div className="dropdown-wrap action-item-region">
             <button
               ref={regionBtnRef}
               type="button"
               className="action-btn region-btn"
               onClick={() => {
-                if (!regionOpen && regionBtnRef.current) {
-                  const rect = regionBtnRef.current.getBoundingClientRect();
-                  const menuW = 220;
-                  const left = Math.max(10, Math.min(rect.left, window.innerWidth - menuW - 10));
-                  setRegionAnchor({ top: rect.bottom + 10, left });
+                if (regionOpen) {
+                  setRegionOpen(false);
+                } else {
+                  openRegionMenu(false);
                 }
-                setRegionOpen((v) => !v);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  openRegionMenu(true);
+                }
               }}
               aria-expanded={regionOpen}
               aria-haspopup="menu"
-              aria-label={`Region: ${activeRegion.label}`}
+              aria-controls={regionOpen ? 'baric-region-menu' : undefined}
+              aria-label={`Region: ${activeRegion.shortLabel} — ${activeRegion.label}`}
               title={`Region: ${activeRegion.label}`}
             >
               <Globe2 size={15} aria-hidden="true" />
               <span className="region-label">{activeRegion.shortLabel}</span>
             </button>
+            {regionOpen && (
+              <div
+                ref={regionMenuRef}
+                id="baric-region-menu"
+                className="floating-menu region-menu"
+                role="menu"
+                aria-label="Jump to Region"
+                onKeyDown={handleRegionMenuKeyDown}
+                style={
+                  regionAnchor
+                    ? { top: `${regionAnchor.top}px`, left: `${regionAnchor.left}px`, right: 'auto' }
+                    : undefined
+                }
+              >
+                <div className="menu-heading">Jump to Region</div>
+                {REGION_PRESETS.map((r) => (
+                  <button
+                    key={r.id}
+                    type="button"
+                    role="menuitem"
+                    className={`menu-row ${r.id === activeRegionId ? 'is-active' : ''}`}
+                    onClick={() => {
+                      onSelectRegion(r);
+                      setRegionOpen(false);
+                      regionBtnRef.current?.focus();
+                    }}
+                  >
+                    <span className="row-title">{r.label}</span>
+                    {r.badge && <span className="micro-badge">{r.badge}</span>}
+                    {r.id === activeRegionId && <Check size={14} className="accent" aria-hidden="true" />}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
 
           {/* Global Cloud Coverage & Satellite Overlay toggle + Band quick-cycle */}
@@ -878,38 +1067,6 @@ export function TopBar(props: TopBarProps) {
         </div>
       </div>
 
-      {/* Region Dropdown Menu (rendered outside scrollable rail so overflow-x never clips it) */}
-      {regionOpen && (
-        <div
-          ref={regionMenuRef}
-          className="floating-menu region-menu"
-          role="menu"
-          style={
-            regionAnchor
-              ? { top: `${regionAnchor.top}px`, left: `${regionAnchor.left}px`, right: 'auto' }
-              : undefined
-          }
-        >
-          <div className="menu-heading">Jump to Region</div>
-          {REGION_PRESETS.map((r) => (
-            <button
-              key={r.id}
-              type="button"
-              role="menuitem"
-              className={`menu-row ${r.id === activeRegionId ? 'is-active' : ''}`}
-              onClick={() => {
-                onSelectRegion(r);
-                setRegionOpen(false);
-              }}
-            >
-              <span className="row-title">{r.label}</span>
-              {r.badge && <span className="micro-badge">{r.badge}</span>}
-              {r.id === activeRegionId && <Check size={14} className="accent" aria-hidden="true" />}
-            </button>
-          ))}
-        </div>
-      )}
-
       {/* Share Live-Region Status Bubble (rendered outside toolbar per modern-web-guidance/toolbar) */}
       <span
         className={`copy-tip ${shareState !== 'idle' ? 'is-visible' : ''} ${shareState === 'failed' ? 'is-failed' : ''}`}
@@ -923,11 +1080,12 @@ export function TopBar(props: TopBarProps) {
         ref={settingsPopoverRef}
         id="baric-settings-popover"
         popover="auto"
+        role="dialog"
+        aria-labelledby="baric-settings-title"
         className="settings-popover glass-surface"
-        aria-label="Settings and open data sources"
       >
         <div className="popover-header">
-          <span className="popover-title">Display &amp; Feeds</span>
+          <h2 id="baric-settings-title" className="popover-title">Display &amp; Feeds</h2>
           <button
             type="button"
             className="icon-mini-btn"
@@ -941,7 +1099,12 @@ export function TopBar(props: TopBarProps) {
 
         <div className="setting-group">
           <span className="setting-label">Appearance</span>
-          <div className="segmented-3" role="radiogroup" aria-label="Color theme">
+          <div
+            className="segmented-3"
+            role="radiogroup"
+            aria-label="Color theme"
+            onKeyDown={handleRadioGroupKeyDown}
+          >
             {(
               [
                 ['system', `System (${resolvedTheme === 'dark' ? 'Dark' : 'Light'})`],
@@ -968,7 +1131,12 @@ export function TopBar(props: TopBarProps) {
             <span className="setting-label">Map Basemap</span>
             <span className="mono-val">{BASEMAP_SPECS[basemap].label}</span>
           </div>
-          <div className="segmented-4 basemap-grid" role="radiogroup" aria-label="Map basemap imagery">
+          <div
+            className="segmented-4 basemap-grid"
+            role="radiogroup"
+            aria-label="Map basemap imagery"
+            onKeyDown={handleRadioGroupKeyDown}
+          >
             {BASEMAP_ORDER.map((id) => (
               <button
                 key={id}
@@ -988,7 +1156,12 @@ export function TopBar(props: TopBarProps) {
 
         <div className="setting-group">
           <span className="setting-label">Units</span>
-          <div className="segmented-2" role="radiogroup" aria-label="Measurement units">
+          <div
+            className="segmented-2"
+            role="radiogroup"
+            aria-label="Measurement units"
+            onKeyDown={handleRadioGroupKeyDown}
+          >
             <button
               type="button"
               role="radio"
@@ -1020,6 +1193,7 @@ export function TopBar(props: TopBarProps) {
           <input
             ref={opacityRef}
             id="baric-opacity-slider"
+            name="radar-opacity"
             type="range"
             className="baric-range"
             min={20}
@@ -1040,7 +1214,12 @@ export function TopBar(props: TopBarProps) {
                 : `${SATELLITE_LAYERS[satelliteMode].shortLabel} · Synced`}
             </span>
           </div>
-          <div className="sat-mode-grid" role="radiogroup" aria-label="Cloud and satellite band">
+          <div
+            className="sat-mode-grid"
+            role="radiogroup"
+            aria-label="Cloud and satellite band"
+            onKeyDown={handleRadioGroupKeyDown}
+          >
             {(
               [
                 ['off', 'Off'],
@@ -1067,7 +1246,12 @@ export function TopBar(props: TopBarProps) {
           {proMode && (
             <div className="sat-pro-group">
               <span className="sat-pro-label">Pro Meteorologist RGBs</span>
-              <div className="sat-mode-grid sat-mode-grid-2" role="radiogroup" aria-label="Pro satellite RGB composites">
+              <div
+                className="sat-mode-grid sat-mode-grid-2"
+                role="radiogroup"
+                aria-label="Pro satellite RGB composites"
+                onKeyDown={handleRadioGroupKeyDown}
+              >
                 {(
                   [
                     ['night-fog', 'Night Fog'],
@@ -1186,6 +1370,7 @@ export function TopBar(props: TopBarProps) {
               className={`chip-toggle ${stormBloom ? 'is-on' : ''}`}
               onClick={onToggleStormBloom}
               aria-pressed={stormBloom}
+              aria-label={`${stormBloom ? 'On' : 'Off'} — Severe-Core Bloom`}
               title="Subtle GPU glow halo around intense >= 45 dBZ cores in Dark mode"
             >
               {stormBloom ? 'On' : 'Off'}
@@ -1293,6 +1478,7 @@ export function TopBar(props: TopBarProps) {
               className={`chip-toggle ${telemetryEnabled ? 'is-on' : ''}`}
               onClick={onToggleTelemetry}
               aria-pressed={telemetryEnabled}
+              aria-label={`${telemetryEnabled ? 'On' : 'Off'} — Anonymous Error Reporting`}
               title="Send anonymized crash & upstream outage counts to Baric Ops (zero location or personal data)"
             >
               {telemetryEnabled ? 'On' : 'Off'}

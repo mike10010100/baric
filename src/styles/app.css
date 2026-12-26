@@ -164,6 +164,10 @@ body,
   overflow: hidden;
 }
 
+.baric-main {
+  display: contents;
+}
+
 .map-stage {
   position: fixed;
   inset: 0;
@@ -630,6 +634,7 @@ select:focus-visible {
 }
 
 .brand-name {
+  margin: 0;
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -714,7 +719,17 @@ select:focus-visible {
 .search-input:focus {
   background: var(--surface-strong);
   border-color: var(--accent);
-  outline: none;
+}
+
+.search-input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.menu-row.is-highlighted {
+  background: var(--surface-hover);
+  outline: 1px solid var(--accent);
+  outline-offset: -1px;
 }
 
 .search-input::-webkit-search-cancel-button {
@@ -1383,6 +1398,7 @@ select:focus-visible {
 }
 
 .popover-title {
+  margin: 0;
   font-weight: 600;
   font-size: 14px;
 }
@@ -2616,6 +2632,8 @@ input[type="range"].baric-range:focus-visible {
     opacity: 0.7;
   }
   .spin,
+  .status-dot.is-loading,
+  .locate-btn.is-locating svg,
   .l2-buf-seg.is-loading,
   .frame-tick.is-l2-dot.is-loading {
     animation: none;
@@ -2833,6 +2851,7 @@ input[type="range"].baric-range:focus-visible {
   justify-content: center;
   gap: 3px;
   inline-size: 52px;
+  min-block-size: 26px;
   flex-shrink: 0;
   font-family: var(--font-mono);
   font-size: 10.5px;
@@ -2902,6 +2921,7 @@ input[type="range"].baric-range:focus-visible {
   align-items: center;
   justify-content: center;
   inline-size: 36px;
+  min-block-size: 26px;
   flex-shrink: 0;
   font-family: var(--font-mono);
   font-size: 11px;
@@ -4068,6 +4088,14 @@ input[type="range"].baric-range:focus-visible {
   .dock-progress-shimmer {
     background: Highlight;
   }
+
+  .search-input:focus,
+  button:focus-visible,
+  input:focus-visible,
+  select:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
 }
 
 /* ==========================================================================
@@ -5168,26 +5196,52 @@ input[type="range"].baric-range:focus-visible {
   }
 }
 
-.alert-center-backdrop {
-  position: fixed;
-  inset: 0;
-  z-index: 60;
-  display: flex;
-  justify-content: flex-end;
-  align-items: flex-start;
-  padding: calc(64px + env(safe-area-inset-top, 0px)) 16px calc(16px + env(safe-area-inset-bottom, 0px));
-  background: rgba(2, 6, 16, 0.34);
-  backdrop-filter: blur(2px);
+/* Native modal <dialog> for My Weather Alerts (modern-web-guidance/dialog) */
+.alert-center-dialog {
+  padding: 0;
+  margin: 0;
+  color: var(--text);
+  background: var(--surface-strong);
 }
 
-.alert-center-panel {
-  width: min(410px, 100%);
+.alert-center-dialog:not([open]) {
+  display: none;
+}
+
+.alert-center-dialog[open] {
+  position: fixed;
+  inset: auto;
+  top: calc(64px + env(safe-area-inset-top, 0px));
+  right: calc(16px + env(safe-area-inset-right, 0px));
+  width: min(410px, calc(100dvw - 32px));
+  max-width: none;
   max-height: calc(100dvh - 88px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
   display: flex;
   flex-direction: column;
   border-radius: 18px;
   overflow: hidden;
   box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+  overscroll-behavior: contain;
+}
+
+.alert-center-dialog:focus:not(:focus-visible) {
+  outline: none;
+}
+
+.alert-center-dialog::backdrop {
+  background: rgba(2, 6, 16, 0.34);
+  backdrop-filter: blur(2px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
 }
 
 .alert-center-header {
@@ -5837,13 +5891,13 @@ input[type="range"].baric-range:focus-visible {
     max-width: calc(100vw - 16px);
   }
 
-  .alert-center-backdrop {
-    align-items: flex-end;
-    padding: 0;
-  }
-
-  .alert-center-panel {
+  .alert-center-dialog[open] {
+    top: auto;
+    right: 0;
+    left: 0;
+    bottom: 0;
     width: 100%;
+    max-width: 100%;
     max-height: 82dvh;
     border-radius: 18px 18px 0 0;
     padding-bottom: env(safe-area-inset-bottom, 0px);
