@@ -955,10 +955,17 @@ export function App() {
 
   // Dedicated NEXRAD Level II Progressive Multi-Scan Loop Web Worker
   useEffect(() => {
-    const worker = new Worker(
-      new URL('./nexrad/level2Worker.ts', import.meta.url),
-      { type: 'module' },
-    );
+    if (typeof Worker === 'undefined') return;
+    let worker: Worker;
+    try {
+      worker = new Worker(
+        new URL('./nexrad/level2Worker.ts', import.meta.url),
+        { type: 'module' },
+      );
+    } catch {
+      workerRef.current = null;
+      return;
+    }
     worker.onmessage = (ev: MessageEvent<WorkerResponse>) => {
       const msg = ev.data;
       if (msg.requestId !== requestIdRef.current) return;

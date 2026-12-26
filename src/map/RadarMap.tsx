@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import { Ruler, X } from 'lucide-react';
 import * as maplibregl from 'maplibre-gl';
 import maplibreWorkerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url';
@@ -90,6 +90,9 @@ import {
   registerBaricUsgsProtocol,
 } from './basemap';
 import { apply3DWorldState } from './terrain3d';
+import { detectWebGL2Support } from './webglSupport';
+
+const LazyFallbackRadarMap = lazy(() => import('./FallbackRadarMap'));
 
 export interface CameraCommand {
   center: [number, number];
@@ -312,6 +315,59 @@ function buildStationsGeoJson(
 }
 
 export function RadarMap(props: RadarMapProps) {
+  const [fallbackReason, setFallbackReason] = useState<string | null>(() => {
+    const probe = detectWebGL2Support();
+    return probe.supported ? null : (probe.reason ?? 'WebGL2 is disabled in this browser.');
+  });
+
+  if (fallbackReason !== null) {
+    return (
+      <Suspense fallback={<div className="split-pane-primary" />}>
+        <LazyFallbackRadarMap
+          theme={props.theme}
+          basemap={props.basemap}
+          initialCenter={props.initialCenter}
+          initialZoom={props.initialZoom}
+          compositeMode={props.compositeMode}
+          radarOpacity={props.radarOpacity}
+          cloudOpacity={props.cloudOpacity}
+          smoothRadar={props.smoothRadar}
+          frames={props.frames}
+          activeFrameIndex={props.activeFrameIndex}
+          isPlaying={props.isPlaying}
+          speed={props.speed}
+          overlays={props.overlays}
+          alertsGeoJson={props.alertsGeoJson}
+          alertsList={props.alertsList}
+          selectedPin={props.selectedPin}
+          userLocation={props.userLocation}
+          measureMode={props.measureMode}
+          onToggleMeasureMode={props.onToggleMeasureMode}
+          measurePoints={props.measurePoints}
+          measurePreview={props.measurePreview}
+          onMeasureClick={props.onMeasureClick}
+          onMeasurePreview={props.onMeasurePreview}
+          cameraCommand={props.cameraCommand}
+          onMapClick={props.onMapClick}
+          onSelectAlert={props.onSelectAlert}
+          onFrameReadinessChange={props.onFrameReadinessChange}
+          onPlaybackFrameChange={props.onPlaybackFrameChange}
+          onQualityChange={props.onQualityChange}
+          onCameraChange={props.onCameraChange}
+          fallbackReason={fallbackReason}
+        />
+      </Suspense>
+    );
+  }
+
+  return <WebGLRadarMap {...props} onWebGLFailed={setFallbackReason} />;
+}
+
+interface WebGLRadarMapProps extends RadarMapProps {
+  onWebGLFailed: (reason: string) => void;
+}
+
+function WebGLRadarMap(props: WebGLRadarMapProps) {
   const {
     theme,
     basemap,
@@ -459,29 +515,37 @@ export function RadarMap(props: RadarMapProps) {
     registerBaricUsgsProtocol();
     if (!containerRef.current) return;
 
-    const map = new maplibregl.Map({
-      container: containerRef.current,
-      style: {
-        version: 8,
-        sources: {},
-        layers: [
-          {
-            id: 'background',
-            type: 'background',
-            paint: { 'background-color': theme === 'dark' ? '#060d1a' : '#f4f7fb' },
-          },
-        ],
-      },
-      center: initialCenter,
-      zoom: initialZoom,
-      bearing: initialBearing,
-      pitch: view3D ? initialPitch : 0,
-      minZoom: 1.6,
-      maxZoom: 15,
-      maxPitch: view3D ? 75 : 0,
-      pitchWithRotate: true,
-      attributionControl: false,
-    });
+    let map: maplibregl.Map;
+    try {
+      map = new maplibregl.Map({
+        container: containerRef.current,
+        style: {
+          version: 8,
+          sources: {},
+          layers: [
+            {
+              id: 'background',
+              type: 'background',
+              paint: { 'background-color': theme === 'dark' ? '#060d1a' : '#f4f7fb' },
+            },
+          ],
+        },
+        center: initialCenter,
+        zoom: initialZoom,
+        bearing: initialBearing,
+        pitch: view3D ? initialPitch : 0,
+        minZoom: 1.6,
+        maxZoom: 15,
+        maxPitch: view3D ? 75 : 0,
+        pitchWithRotate: true,
+        attributionControl: false,
+      });
+    } catch (err) {
+      latestRef.current.onWebGLFailed(
+        err instanceof Error ? err.message : 'WebGL2 map context failed to initialize.',
+      );
+      return;
+    }
 
     if (!view3D) {
       map.touchPitch.disable();
@@ -553,23 +617,27 @@ export function RadarMap(props: RadarMapProps) {
     };
 
     if (typeof Worker !== 'undefined') {
-      const isoWorker = new Worker(
-        new URL('../providers/isobarWorker.ts', import.meta.url),
-        { type: 'module' },
-      );
-      isoWorker.onmessage = (ev: MessageEvent<IsobarWorkerResponse>) => {
-        const msg = ev.data;
-        if (msg.requestId !== isobarReqIdRef.current) return;
-        isobarBundleRef.current = msg.bundle;
-        applyIsobarBundleToMap(map, msg.bundle, latestRef.current.isobarsEnabled);
-      };
-      isoWorker.onerror = () => {
-        isoWorker.terminate();
-        if (isobarWorkerRef.current === isoWorker) {
-          isobarWorkerRef.current = null;
-        }
-      };
-      isobarWorkerRef.current = isoWorker;
+      try {
+        const isoWorker = new Worker(
+          new URL('../providers/isobarWorker.ts', import.meta.url),
+          { type: 'module' },
+        );
+        isoWorker.onmessage = (ev: MessageEvent<IsobarWorkerResponse>) => {
+          const msg = ev.data;
+          if (msg.requestId !== isobarReqIdRef.current) return;
+          isobarBundleRef.current = msg.bundle;
+          applyIsobarBundleToMap(map, msg.bundle, latestRef.current.isobarsEnabled);
+        };
+        isoWorker.onerror = () => {
+          isoWorker.terminate();
+          if (isobarWorkerRef.current === isoWorker) {
+            isobarWorkerRef.current = null;
+          }
+        };
+        isobarWorkerRef.current = isoWorker;
+      } catch {
+        isobarWorkerRef.current = null;
+      }
     }
 
     // Interactive click handler (RHI slice picker > measure mode > storm cells > stations > alerts > point weather)

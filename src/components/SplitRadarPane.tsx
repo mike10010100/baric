@@ -276,29 +276,34 @@ export function SplitRadarPane(props: SplitRadarPaneProps) {
     const container = containerRef.current;
     if (!container) return;
 
-    const map = new maplibregl.Map({
-      container,
-      style: {
-        version: 8,
-        sources: {},
-        layers: [
-          {
-            id: 'background',
-            type: 'background',
-            paint: { 'background-color': theme === 'dark' ? '#060d1a' : '#f4f7fb' },
-          },
-        ],
-      },
-      center: initialCenter,
-      zoom: initialZoom,
-      bearing: initialBearing,
-      pitch: view3D ? initialPitch : 0,
-      minZoom: 1.6,
-      maxZoom: 15,
-      maxPitch: view3D ? 75 : 0,
-      pitchWithRotate: true,
-      attributionControl: false,
-    });
+    let map: maplibregl.Map;
+    try {
+      map = new maplibregl.Map({
+        container,
+        style: {
+          version: 8,
+          sources: {},
+          layers: [
+            {
+              id: 'background',
+              type: 'background',
+              paint: { 'background-color': theme === 'dark' ? '#060d1a' : '#f4f7fb' },
+            },
+          ],
+        },
+        center: initialCenter,
+        zoom: initialZoom,
+        bearing: initialBearing,
+        pitch: view3D ? initialPitch : 0,
+        minZoom: 1.6,
+        maxZoom: 15,
+        maxPitch: view3D ? 75 : 0,
+        pitchWithRotate: true,
+        attributionControl: false,
+      });
+    } catch {
+      return;
+    }
 
     if (!view3D) {
       map.touchPitch.disable();
