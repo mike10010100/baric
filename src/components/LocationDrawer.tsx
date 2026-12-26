@@ -14,9 +14,16 @@ import {
   Snowflake,
   Sparkles,
   Star,
+  Sun,
+  ThermometerSnowflake,
+  Umbrella,
   Wind,
   X,
 } from 'lucide-react';
+import {
+  analyzeAirColumn24h,
+  computeBestDryWindow,
+} from '../providers/airColumnPhysics';
 import {
   fetchAiEnsembleForecast,
   formatEnsembleScenarioText,
@@ -25,6 +32,7 @@ import {
 import type { PrecipEtaSummary } from '../providers/precipEta';
 import { compassFromDeg, describeWmoCode } from '../providers/weather';
 import { formatPressure } from '../providers/wind';
+import { AirColumnCard } from './AirColumnCard';
 import type {
   AiEnsembleDay,
   AiEnsembleForecast,
@@ -45,6 +53,7 @@ interface LocationDrawerProps {
   onToggleSave: () => void;
   onOpenAlertCenter?: () => void;
   units: UnitsSystem;
+  proMode?: boolean;
   onClose: () => void;
   onInspectStation: (station: RadarStation) => void;
   onOpenAlert: (alert: WeatherAlertFeature) => void;
@@ -153,6 +162,7 @@ export function LocationDrawer(props: LocationDrawerProps) {
     onToggleSave,
     onOpenAlertCenter,
     units,
+    proMode = false,
     onClose,
     onInspectStation,
     onOpenAlert,
@@ -164,14 +174,31 @@ export function LocationDrawer(props: LocationDrawerProps) {
   const [ensemble, setEnsemble] = useState<AiEnsembleForecast | null>(null);
   const [ensembleLoading, setEnsembleLoading] = useState(false);
   const [ensembleFailed, setEnsembleFailed] = useState(false);
+  const [soundingOpen, setSoundingOpen] = useState(proMode);
+  const [soundingHourIdx, setSoundingHourIdx] = useState(0);
 
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const hourlyRailRef = useRef<HTMLDivElement | null>(null);
+  const soundingWrapRef = useRef<HTMLDivElement | null>(null);
 
-  // Reset mobile sheet height & expanded day whenever inspected location changes
+  // Compute vertical air-column physics (Warm Nose / Sleet / Severe Shear / Sounding)
+  const airColumnAnalysis = useMemo(() => {
+    if (!weather?.airColumn || weather.airColumn.length === 0) return null;
+    return analyzeAirColumn24h(weather.airColumn, weather.hourly, weather.lat, units);
+  }, [weather?.airColumn, weather?.hourly, weather?.lat, units]);
+
+  // Everyday Best Dry Window helper over the next 24h
+  const dryWindow = useMemo(() => {
+    if (!weather?.hourly || weather.hourly.length === 0) return null;
+    return computeBestDryWindow(weather.hourly, units);
+  }, [weather?.hourly, units]);
+
+  // Reset mobile sheet height, expanded day, and sounding focus whenever inspected location changes
   useEffect(() => {
     setExpanded(false);
     setExpandedDayDate(null);
+    setSoundingOpen(proMode);
+    setSoundingHourIdx(airColumnAnalysis?.suggestedHourIdx ?? 0);
     if (!weather) {
       setActiveTab('24h');
       setEnsemble(null);
@@ -182,7 +209,21 @@ export function LocationDrawer(props: LocationDrawerProps) {
     const cached = getCachedAiEnsemble(weather.lat, weather.lon);
     setEnsemble(cached);
     setEnsembleFailed(false);
+    // Intentionally reset only when the inspected point changes (proMode synced in separate effect)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [weather?.lat, weather?.lon]);
+
+  // Sync sounding disclosure default when toggling Pro Mode without resetting other drawer state
+  useEffect(() => {
+    setSoundingOpen(proMode);
+  }, [proMode]);
+
+  // Keep sounding hour index aligned if airColumn analysis loads after initial render
+  useEffect(() => {
+    if (airColumnAnalysis) {
+      setSoundingHourIdx(airColumnAnalysis.suggestedHourIdx);
+    }
+  }, [weather?.lat, weather?.lon, airColumnAnalysis?.suggestedHourIdx]);
 
   // Lazy-fetch Google DeepMind WeatherNext 2 (64) + ECMWF AIFS (51) ONLY when user views 5-Day AI tab
   useEffect(() => {
@@ -581,6 +622,64 @@ export function LocationDrawer(props: LocationDrawerProps) {
                 )}
               </div>
 
+              {/* Plain-English Best Dry Window Helper */}
+              {dryWindow && (
+                <div className={`dry-window-strip is-${dryWindow.status}`}>
+                  <span className="dry-window-icon" aria-hidden="true">
+                    {dryWindow.status === 'wet-all-day' ? (
+                      <Umbrella size={13} />
+                    ) : (
+                      <Sun size={13} />
+                    )}
+                  </span>
+                  <div className="dry-window-copy">
+                    <strong>{dryWindow.headline}</strong>
+                    <span>{dryWindow.detail}</span>
+                  </div>
+                </div>
+              )}
+
+              {/* Automatic Vertical Air-Column Hazard Banner (Warm Nose / Sleet / Severe / All-Snow) */}
+              {airColumnAnalysis?.hazard && (
+                <div
+                  className={`air-hazard-banner is-${airColumnAnalysis.hazard.severity}`}
+                  role={airColumnAnalysis.hazard.severity === 'danger' ? 'alert' : 'status'}
+                >
+                  <div className="air-hazard-head">
+                    <span className="air-hazard-title">
+                      {airColumnAnalysis.hazard.kind === 'all-snow' ? (
+                        <Snowflake size={13} aria-hidden="true" />
+                      ) : airColumnAnalysis.hazard.kind === 'severe-shear' ? (
+                        <AlertTriangle size={13} aria-hidden="true" />
+                      ) : (
+                        <ThermometerSnowflake size={13} aria-hidden="true" />
+                      )}
+                      <strong>{airColumnAnalysis.hazard.headline}</strong>
+                    </span>
+                    <button
+                      type="button"
+                      className="air-hazard-jump-btn"
+                      onClick={() => {
+                        setSoundingHourIdx(airColumnAnalysis.hazard!.peakHourIdx);
+                        setSoundingOpen(true);
+                        window.requestAnimationFrame(() => {
+                          const reduced = window.matchMedia?.(
+                            '(prefers-reduced-motion: reduce)',
+                          ).matches;
+                          soundingWrapRef.current?.scrollIntoView({
+                            behavior: reduced ? 'auto' : 'smooth',
+                            block: 'nearest',
+                          });
+                        });
+                      }}
+                    >
+                      View Sounding
+                    </button>
+                  </div>
+                  <p className="air-hazard-detail">{airColumnAnalysis.hazard.detail}</p>
+                </div>
+              )}
+
               {/* Full 24-Hour Scrollable Precip & Temp Timeline */}
               {weather.hourly.length > 0 && (
                 <div className="hourly-block">
@@ -662,6 +761,22 @@ export function LocationDrawer(props: LocationDrawerProps) {
                       );
                     })}
                   </div>
+                </div>
+              )}
+
+              {/* Collapsible Vertical Air Column Sounding (Mini Log-P + Hodograph + SRH/Shear) */}
+              {weather.airColumn && weather.airColumn.length > 0 && airColumnAnalysis && (
+                <div ref={soundingWrapRef}>
+                  <AirColumnCard
+                    airColumn={weather.airColumn}
+                    analysis={airColumnAnalysis}
+                    elevationM={weather.elevationM}
+                    units={units}
+                    open={soundingOpen}
+                    onToggleOpen={setSoundingOpen}
+                    selectedHourIdx={soundingHourIdx}
+                    onSelectHourIdx={setSoundingHourIdx}
+                  />
                 </div>
               )}
 

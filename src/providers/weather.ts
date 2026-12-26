@@ -1,4 +1,5 @@
 import { findNearestStation } from '../data/stations';
+import { buildHourlyAirColumns } from './airColumnPhysics';
 import { fetchWithTimeout, safeParseJson } from '../utils/fetchWithTimeout';
 import type {
   DailyForecastPoint,
@@ -124,7 +125,7 @@ export async function fetchPointWeather(
     `https://api.open-meteo.com/v1/forecast?latitude=${lat.toFixed(4)}&longitude=${lon.toFixed(4)}` +
     `&current=temperature_2m,relative_humidity_2m,apparent_temperature,is_day,precipitation,pressure_msl,weather_code,wind_speed_10m,wind_direction_10m,wind_gusts_10m` +
     `&minutely_15=precipitation,rain,snowfall,weather_code&forecast_minutely_15=24` +
-    `&hourly=temperature_2m,precipitation_probability,precipitation,snowfall,weather_code,pressure_msl,wind_speed_700hPa,wind_direction_700hPa&forecast_hours=26` +
+    `&hourly=temperature_2m,relative_humidity_2m,precipitation_probability,precipitation,snowfall,weather_code,pressure_msl,wind_speed_10m,wind_direction_10m,temperature_925hPa,relative_humidity_925hPa,wind_speed_925hPa,wind_direction_925hPa,temperature_850hPa,relative_humidity_850hPa,wind_speed_850hPa,wind_direction_850hPa,temperature_700hPa,relative_humidity_700hPa,wind_speed_700hPa,wind_direction_700hPa,temperature_500hPa,relative_humidity_500hPa,wind_speed_500hPa,wind_direction_500hPa,freezing_level_height,cape&forecast_hours=26` +
     `&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_sum,snowfall_sum,precipitation_probability_max,wind_speed_10m_max&forecast_days=5&timezone=auto`;
 
   const [omRes, nwsPoint] = await Promise.all([
@@ -197,7 +198,10 @@ export async function fetchPointWeather(
   }));
 
   const curTempC = finiteOr(rawCur.temperature_2m, 0);
+  const curHumidityPct = finiteOr(rawCur.relative_humidity_2m, 50);
   const curWindSpd = finiteOr(rawCur.wind_speed_10m, 0);
+  const curWindDir = finiteOr(rawCur.wind_direction_10m, 0);
+  const elevationM = finiteOr(omRes?.elevation, 0);
 
   const pressureHpa =
     typeof rawCur.pressure_msl === 'number' && Number.isFinite(rawCur.pressure_msl)
@@ -219,6 +223,42 @@ export async function fetchPointWeather(
     snowfallCm: finiteOr(hourlySnow[idx], 0),
     weatherCode: finiteOr(hourlyCode[idx], 0),
   }));
+
+  const arr = (key: string): unknown[] => (Array.isArray(rawHourly[key]) ? (rawHourly[key] as unknown[]) : []);
+  const airColumn = buildHourlyAirColumns(
+    {
+      times: hourlyTimes,
+      temp2m: hourlyTemp,
+      rh2m: arr('relative_humidity_2m'),
+      windSpd10m: arr('wind_speed_10m'),
+      windDir10m: arr('wind_direction_10m'),
+      pressureMsl: hourlyPress,
+      temp925: arr('temperature_925hPa'),
+      rh925: arr('relative_humidity_925hPa'),
+      windSpd925: arr('wind_speed_925hPa'),
+      windDir925: arr('wind_direction_925hPa'),
+      temp850: arr('temperature_850hPa'),
+      rh850: arr('relative_humidity_850hPa'),
+      windSpd850: arr('wind_speed_850hPa'),
+      windDir850: arr('wind_direction_850hPa'),
+      temp700: arr('temperature_700hPa'),
+      rh700: arr('relative_humidity_700hPa'),
+      windSpd700: hourly700Spd,
+      windDir700: hourly700Dir,
+      temp500: arr('temperature_500hPa'),
+      rh500: arr('relative_humidity_500hPa'),
+      windSpd500: arr('wind_speed_500hPa'),
+      windDir500: arr('wind_direction_500hPa'),
+      freezingLevelM: arr('freezing_level_height'),
+      cape: arr('cape'),
+    },
+    elevationM,
+    curTempC,
+    curHumidityPct,
+    curWindSpd,
+    curWindDir,
+    pressureHpa ?? 1013.25,
+  );
 
   const dailyTimes: string[] = Array.isArray(rawDaily.time)
     ? rawDaily.time.filter((x): x is string => typeof x === 'string')
@@ -257,7 +297,7 @@ export async function fetchPointWeather(
     apparentTempC: finiteOr(rawCur.apparent_temperature, curTempC),
     humidityPct: finiteOr(rawCur.relative_humidity_2m, 0),
     windSpeedKmh: curWindSpd,
-    windDirectionDeg: finiteOr(rawCur.wind_direction_10m, 0),
+    windDirectionDeg: curWindDir,
     windGustKmh: finiteOr(rawCur.wind_gusts_10m, curWindSpd),
     steeringWindKmh,
     steeringWindFromDeg,
@@ -266,8 +306,10 @@ export async function fetchPointWeather(
     pressureTrend,
     weatherCode: finiteOr(rawCur.weather_code, 0),
     isDay: rawCur.is_day === 1,
+    elevationM,
     minutely15,
     hourly,
+    airColumn: airColumn.length > 0 ? airColumn : undefined,
     daily,
     nwsSummary: nwsPoint?.forecast,
     nwsPeriods: nwsPoint?.periods,
