@@ -36,6 +36,7 @@ import {
   type WatchedPlaceInput,
   type WatchedPlaceStatus,
 } from '../providers/alertWatchdog';
+import { handleRadioGroupKeyDown } from '../utils/a11y';
 import type {
   AlertWatchdogRules,
   PrecipMinIntensity,
@@ -136,8 +137,8 @@ export function AlertCenterPanel(props: AlertCenterPanelProps) {
   const [pushBusy, setPushBusy] = useState(false);
   const [pushError, setPushError] = useState<string | null>(null);
   const [pushTestState, setPushTestState] = useState<'idle' | 'sending' | 'sent' | 'failed'>('idle');
-  const panelRef = useRef<HTMLElement | null>(null);
-  const prevFocusedRef = useRef<HTMLElement | null>(null);
+  const dialogRef = useRef<HTMLDialogElement | null>(null);
+  const pressedOutsideRef = useRef(false);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
   const mountedRef = useRef(true);
@@ -155,29 +156,30 @@ export function AlertCenterPanel(props: AlertCenterPanelProps) {
     };
   }, []);
 
+  // Native <dialog>.showModal() provides browser-managed inert backdrop, Tab/Shift+Tab
+  // focus trap, Escape dismissal, and automatic focus restoration to the trigger button.
   useEffect(() => {
-    if (!open) return;
-    prevFocusedRef.current = document.activeElement as HTMLElement | null;
-    setPermState(getNotificationSupportState());
-    setPushError(null);
-    const focusRaf = requestAnimationFrame(() => {
-      panelRef.current?.focus();
-    });
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onCloseRef.current();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => {
-      cancelAnimationFrame(focusRaf);
-      window.removeEventListener('keydown', onKey);
-      const prev = prevFocusedRef.current;
-      if (prev && prev.isConnected && typeof prev.focus === 'function') {
-        prev.focus();
+    const el = dialogRef.current;
+    if (!el) return;
+    if (open) {
+      setPermState(getNotificationSupportState());
+      setPushError(null);
+      if (!el.open) {
+        try {
+          el.showModal();
+        } catch {
+          // Graceful fallback if modal top-layer cannot open in restricted environments
+          el.setAttribute('open', '');
+        }
       }
-    };
+    } else if (el.open) {
+      el.close();
+    }
   }, [open]);
 
-  if (!open) return null;
+  if (!open) {
+    return <dialog ref={dialogRef} className="alert-center-dialog glass-surface" />;
+  }
 
   const totalActiveAlerts = statuses.reduce((sum, s) => sum + s.activeAlerts.length, 0);
   const activePreset = detectAlertPreset(rules);
@@ -316,21 +318,34 @@ export function AlertCenterPanel(props: AlertCenterPanelProps) {
     { val: 'heavy', label: 'Heavy Only' },
   ];
 
+  const isPointerOutsideDialog = (e: React.PointerEvent<HTMLDialogElement>) => {
+    const el = dialogRef.current;
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+  };
+
   return (
-    <div
-      className="alert-center-backdrop"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
+    <dialog
+      ref={dialogRef}
+      className="alert-center-dialog alert-center-panel glass-surface"
+      aria-labelledby="alert-center-title"
+      onCancel={(e) => {
+        e.preventDefault();
+        onCloseRef.current();
+      }}
+      onPointerDown={(e) => {
+        pressedOutsideRef.current = isPointerOutsideDialog(e);
+      }}
+      onPointerUp={(e) => {
+        if (pressedOutsideRef.current && isPointerOutsideDialog(e)) {
+          pressedOutsideRef.current = false;
+          onCloseRef.current();
+        } else {
+          pressedOutsideRef.current = false;
+        }
       }}
     >
-      <aside
-        ref={panelRef}
-        tabIndex={-1}
-        className="alert-center-panel glass-surface"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="alert-center-title"
-      >
         <div className="alert-center-header">
           <div className="alert-center-title-group">
             <span className={`alert-center-icon ${totalActiveAlerts > 0 ? 'has-active' : ''}`}>
@@ -364,6 +379,7 @@ export function AlertCenterPanel(props: AlertCenterPanelProps) {
               type="button"
               className="icon-mini-btn"
               onClick={onClose}
+              autoFocus
               aria-label="Close My Weather Alerts"
               title="Close (Esc)"
             >
@@ -400,6 +416,13 @@ export function AlertCenterPanel(props: AlertCenterPanelProps) {
                   }`}
                   onClick={handleEnableOsNotifications}
                   aria-pressed={permState === 'granted' && rules.browserNotifications}
+                  aria-label={
+                    permState === 'granted' && rules.browserNotifications
+                      ? 'On — On-Device Alerts'
+                      : permState === 'granted'
+                        ? 'Off — On-Device Alerts'
+                        : 'Enable On-Device Alerts'
+                  }
                 >
                   {permState === 'granted' && rules.browserNotifications ? (
                     <>
@@ -446,6 +469,13 @@ export function AlertCenterPanel(props: AlertCenterPanelProps) {
                   onClick={handleToggleBackgroundPush}
                   disabled={pushBusy}
                   aria-pressed={rules.backgroundPush && permState === 'granted'}
+                  aria-label={
+                    pushBusy
+                      ? 'Saving Background Push setting'
+                      : rules.backgroundPush && permState === 'granted'
+                        ? 'On — Background Push'
+                        : 'Enable Background Push'
+                  }
                 >
                   {pushBusy ? 'Saving…' : rules.backgroundPush && permState === 'granted' ? 'On' : 'Enable'}
                 </button>
@@ -515,7 +545,12 @@ export function AlertCenterPanel(props: AlertCenterPanelProps) {
                 <span className="micro-badge">Custom</span>
               )}
             </div>
-            <div className="alert-presets-row" role="radiogroup" aria-label="Notification preset">
+            <div
+              className="alert-presets-row"
+              role="radiogroup"
+              aria-label="Notification preset"
+              onKeyDown={handleRadioGroupKeyDown}
+            >
               {ALERT_PRESETS.map((preset) => (
                 <button
                   key={preset.id}
@@ -708,6 +743,7 @@ export function AlertCenterPanel(props: AlertCenterPanelProps) {
                 className={`chip-toggle ${rules.enabled ? 'is-on' : ''}`}
                 onClick={() => onUpdateRules({ enabled: !rules.enabled })}
                 aria-pressed={rules.enabled}
+                aria-label={rules.enabled ? 'Active — All alert triggers' : 'Paused — All alert triggers'}
               >
                 {rules.enabled ? 'Active' : 'Paused'}
               </button>
@@ -726,12 +762,18 @@ export function AlertCenterPanel(props: AlertCenterPanelProps) {
                     className={`chip-toggle ${rules.rainOnset ? 'is-on' : ''}`}
                     onClick={() => onUpdateRules({ rainOnset: !rules.rainOnset })}
                     aria-pressed={rules.rainOnset}
+                    aria-label={`${rules.rainOnset ? 'On' : 'Off'} — Rain and Snow Onset alerts`}
                   >
                     {rules.rainOnset ? 'On' : 'Off'}
                   </button>
                 </div>
                 {rules.rainOnset && (
-                  <div className="segmented-2" role="radiogroup" aria-label="Minimum precipitation intensity">
+                  <div
+                    className="segmented-2"
+                    role="radiogroup"
+                    aria-label="Minimum precipitation intensity"
+                    onKeyDown={handleRadioGroupKeyDown}
+                  >
                     {precipIntensityOptions.map((opt) => (
                       <button
                         key={opt.val}
@@ -762,12 +804,18 @@ export function AlertCenterPanel(props: AlertCenterPanelProps) {
                     className={`chip-toggle ${rules.severeWarnings ? 'is-on' : ''}`}
                     onClick={() => onUpdateRules({ severeWarnings: !rules.severeWarnings })}
                     aria-pressed={rules.severeWarnings}
+                    aria-label={`${rules.severeWarnings ? 'On' : 'Off'} — Official Weather Alerts`}
                   >
                     {rules.severeWarnings ? 'On' : 'Off'}
                   </button>
                 </div>
                 {rules.severeWarnings && (
-                  <div className="segmented-3" role="radiogroup" aria-label="Official alert severity filter">
+                  <div
+                    className="segmented-3"
+                    role="radiogroup"
+                    aria-label="Official alert severity filter"
+                    onKeyDown={handleRadioGroupKeyDown}
+                  >
                     {warningTierOptions.map((opt) => (
                       <button
                         key={opt.val}
@@ -798,12 +846,18 @@ export function AlertCenterPanel(props: AlertCenterPanelProps) {
                       onUpdateRules({ lightningProximity: !rules.lightningProximity })
                     }
                     aria-pressed={rules.lightningProximity}
+                    aria-label={`${rules.lightningProximity ? 'On' : 'Off'} — Lightning Proximity alerts`}
                   >
                     {rules.lightningProximity ? 'On' : 'Off'}
                   </button>
                 </div>
                 {rules.lightningProximity && (
-                  <div className="segmented-3" role="radiogroup" aria-label="Lightning alert radius">
+                  <div
+                    className="segmented-3"
+                    role="radiogroup"
+                    aria-label="Lightning alert radius"
+                    onKeyDown={handleRadioGroupKeyDown}
+                  >
                     {lightningOptions.map((opt) => (
                       <button
                         key={opt.val}
@@ -828,7 +882,12 @@ export function AlertCenterPanel(props: AlertCenterPanelProps) {
                   <Wind size={14} aria-hidden="true" />
                   High Wind Gust Threshold
                 </span>
-                <div className="segmented-4" role="radiogroup" aria-label="High wind gust alert threshold">
+                <div
+                  className="segmented-4"
+                  role="radiogroup"
+                  aria-label="High wind gust alert threshold"
+                  onKeyDown={handleRadioGroupKeyDown}
+                >
                   {windOptions.map((opt) => (
                     <button
                       key={String(opt.val)}
@@ -857,6 +916,7 @@ export function AlertCenterPanel(props: AlertCenterPanelProps) {
                   className={`chip-toggle ${rules.freezeAlert ? 'is-on' : ''}`}
                   onClick={() => onUpdateRules({ freezeAlert: !rules.freezeAlert })}
                   aria-pressed={rules.freezeAlert}
+                  aria-label={`${rules.freezeAlert ? 'On' : 'Off'} — Freeze and Black Ice alerts`}
                 >
                   {rules.freezeAlert ? 'On' : 'Off'}
                 </button>
@@ -876,6 +936,11 @@ export function AlertCenterPanel(props: AlertCenterPanelProps) {
                       onUpdateRules({ quietHoursEnabled: !rules.quietHoursEnabled })
                     }
                     aria-pressed={rules.quietHoursEnabled}
+                    aria-label={
+                      rules.quietHoursEnabled
+                        ? `${formatHourLabel(rules.quietStartHour)}–${formatHourLabel(rules.quietEndHour)} — Quiet Hours enabled`
+                        : 'Off — Quiet Hours'
+                    }
                   >
                     {rules.quietHoursEnabled
                       ? `${formatHourLabel(rules.quietStartHour)}–${formatHourLabel(rules.quietEndHour)}`
@@ -886,9 +951,11 @@ export function AlertCenterPanel(props: AlertCenterPanelProps) {
                 {rules.quietHoursEnabled && (
                   <div className="alert-sub-rule">
                     <div className="quiet-hours-controls">
-                      <label className="quiet-hour-field">
+                      <label className="quiet-hour-field" htmlFor="baric-quiet-start">
                         <span>From</span>
                         <select
+                          id="baric-quiet-start"
+                          name="quiet-start-hour"
                           className="quiet-hour-select"
                           value={rules.quietStartHour}
                           onChange={(e) =>
@@ -906,9 +973,11 @@ export function AlertCenterPanel(props: AlertCenterPanelProps) {
                       <span className="quiet-hour-dash" aria-hidden="true">
                         to
                       </span>
-                      <label className="quiet-hour-field">
+                      <label className="quiet-hour-field" htmlFor="baric-quiet-end">
                         <span>Until</span>
                         <select
+                          id="baric-quiet-end"
+                          name="quiet-end-hour"
                           className="quiet-hour-select"
                           value={rules.quietEndHour}
                           onChange={(e) =>
@@ -936,6 +1005,11 @@ export function AlertCenterPanel(props: AlertCenterPanelProps) {
                           onUpdateRules({ quietBypassExtreme: !rules.quietBypassExtreme })
                         }
                         aria-pressed={rules.quietBypassExtreme}
+                        aria-label={
+                          rules.quietBypassExtreme
+                            ? 'Bypass — Extreme alerts bypass quiet hours'
+                            : 'Silence All — Silence extreme alerts during quiet hours'
+                        }
                       >
                         {rules.quietBypassExtreme ? 'Bypass' : 'Silence All'}
                       </button>
@@ -974,7 +1048,6 @@ export function AlertCenterPanel(props: AlertCenterPanelProps) {
             </section>
           )}
         </div>
-      </aside>
-    </div>
+    </dialog>
   );
 }

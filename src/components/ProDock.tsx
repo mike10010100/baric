@@ -30,6 +30,7 @@ import { RADAR_PALETTES, buildGradientCss, getMomentColorSpec } from '../data/pa
 import { getUniqueElevations } from '../nexrad/level2Parser';
 import type { Level2ScanRef } from '../nexrad/s3Client';
 import { SATELLITE_LAYERS } from '../providers/satellite';
+import { handleRadioGroupKeyDown } from '../utils/a11y';
 import type {
   CompositeMode,
   Level2Volume,
@@ -594,9 +595,11 @@ export function ProDock(props: ProDockProps) {
                       </span>
                     </div>
                     <div className="srv-slider-grid">
-                      <label className="srv-slider-row">
+                      <label className="srv-slider-row" htmlFor="pro-vol3d-cutoff">
                         <span>Cutoff</span>
                         <input
+                          id="pro-vol3d-cutoff"
+                          name="vol3d-cutoff-dbz"
                           type="range"
                           className="baric-range"
                           min={5}
@@ -615,9 +618,11 @@ export function ProDock(props: ProDockProps) {
                         />
                         <span className="vol3d-val">{volCutoffDbz} dBZ</span>
                       </label>
-                      <label className="srv-slider-row">
+                      <label className="srv-slider-row" htmlFor="pro-vol3d-height">
                         <span>Height</span>
                         <input
+                          id="pro-vol3d-height"
+                          name="vol3d-height-exag"
                           type="range"
                           className="baric-range"
                           min={1}
@@ -636,9 +641,11 @@ export function ProDock(props: ProDockProps) {
                         />
                         <span className="vol3d-val">{volExaggeration.toFixed(1)}×</span>
                       </label>
-                      <label className="srv-slider-row">
+                      <label className="srv-slider-row" htmlFor="pro-vol3d-density">
                         <span>Density</span>
                         <input
+                          id="pro-vol3d-density"
+                          name="vol3d-density"
                           type="range"
                           className="baric-range"
                           min={40}
@@ -744,9 +751,11 @@ export function ProDock(props: ProDockProps) {
                         </div>
                       )}
                     <div className="srv-slider-grid">
-                      <label className="srv-slider-row">
+                      <label className="srv-slider-row" htmlFor="pro-srv-from">
                         <span>From</span>
                         <input
+                          id="pro-srv-from"
+                          name="srv-motion-from-deg"
                           type="range"
                           className="baric-range"
                           min={0}
@@ -767,9 +776,11 @@ export function ProDock(props: ProDockProps) {
                           }
                         />
                       </label>
-                      <label className="srv-slider-row">
+                      <label className="srv-slider-row" htmlFor="pro-srv-speed">
                         <span>Speed</span>
                         <input
+                          id="pro-srv-speed"
+                          name="srv-motion-speed-kt"
                           type="range"
                           className="baric-range"
                           min={0}
@@ -869,6 +880,8 @@ export function ProDock(props: ProDockProps) {
                         })}
                       </div>
                       <select
+                        id="pro-l2-scan-select"
+                        name="l2-scan-time"
                         className="scan-select"
                         aria-label="Select NEXRAD Level II scan time"
                         value={activeKey}
@@ -1001,7 +1014,12 @@ export function ProDock(props: ProDockProps) {
         </div>
 
         <div className="pro-sublabel">Wind Altitude Level</div>
-        <div className="segmented-4" role="radiogroup" aria-label="Wind streamline altitude">
+        <div
+          className="segmented-4"
+          role="radiogroup"
+          aria-label="Wind streamline altitude"
+          onKeyDown={handleRadioGroupKeyDown}
+        >
           {(
             [
               ['10m', 'SFC'],
@@ -1040,6 +1058,7 @@ export function ProDock(props: ProDockProps) {
         <input
           ref={dbzSliderRef}
           id="pro-dbz-filter"
+          name="gpu-core-filter-dbz"
           type="range"
           className="baric-range"
           min={0}
@@ -1064,7 +1083,12 @@ export function ProDock(props: ProDockProps) {
             </span>
           )}
         </div>
-        <div className="sat-mode-grid" role="radiogroup" aria-label="Satellite cloud band">
+        <div
+          className="sat-mode-grid"
+          role="radiogroup"
+          aria-label="Satellite cloud band"
+          onKeyDown={handleRadioGroupKeyDown}
+        >
           {(
             [
               ['off', 'Off'],
@@ -1090,7 +1114,12 @@ export function ProDock(props: ProDockProps) {
         </div>
         <div className="sat-pro-group">
           <span className="sat-pro-label">Pro Meteorologist RGBs</span>
-          <div className="sat-mode-grid sat-mode-grid-2" role="radiogroup" aria-label="Pro satellite RGB composites">
+          <div
+            className="sat-mode-grid sat-mode-grid-2"
+            role="radiogroup"
+            aria-label="Pro satellite RGB composites"
+            onKeyDown={handleRadioGroupKeyDown}
+          >
             {(
               [
                 ['night-fog', 'Night Fog'],

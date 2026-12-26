@@ -7,7 +7,8 @@ import { InstallBanner } from './components/InstallBanner';
 import { LocationDrawer } from './components/LocationDrawer';
 import { MeasureBar } from './components/MeasureBar';
 import { ProDock } from './components/ProDock';
-import { SplitRadarPane, createDualPaneSyncBus } from './components/SplitRadarPane';
+import { createDualPaneSyncBus, SplitRadarPane } from './components/SplitRadarPane';
+import { hasOpenBlockingOverlay } from './utils/a11y';
 import { StormCellCard } from './components/StormCellCard';
 import { TelemetryBar } from './components/TelemetryBar';
 import { TimelineDock } from './components/TimelineDock';
@@ -256,7 +257,7 @@ export function App() {
     initialUrl.winterPrecip ?? true,
   );
   const [palette, setPalette] = useState<PaletteId>(initialUrl.palette ?? 'atmospheric');
-  const [radarOpacity, setRadarOpacity] = useState(0.84);
+  const [radarOpacity, setRadarOpacity] = useState(0.85);
   const [smoothRadar, setSmoothRadar] = useState(true);
   const [activeRegionId, setActiveRegionId] = useState<string>(
     initialUrl.compositeMode === 'europe-beta'
@@ -1229,8 +1230,15 @@ export function App() {
         return;
       }
 
-      // Do not intercept map shortcuts while a modal dialog or Alert Center drawer is open
-      if (activeAlert || alertCenterOpen) return;
+      // Do not intercept map shortcuts while a modal dialog, popover, menu, or ARIA widget is active
+      if (activeAlert || alertCenterOpen || hasOpenBlockingOverlay()) return;
+      if (
+        targetEl?.closest('[role="radiogroup"], [role="menu"], [role="listbox"], [role="combobox"], [role="slider"]')
+      ) {
+        return;
+      }
+
+      const isMapCanvasFocused = Boolean(targetEl?.classList?.contains('maplibregl-canvas'));
 
       if (e.code === 'Space') {
         // Preserve native keyboard activation when focus is on a button, link, or disclosure summary
@@ -1241,7 +1249,10 @@ export function App() {
           setCanadaLoopPrimed(true);
         }
         setIsPlaying((p) => !p);
-      } else if (e.key === 'ArrowLeft') {
+      } else if (
+        (e.key === 'ArrowLeft' && !isMapCanvasFocused && !e.shiftKey) ||
+        e.key === '['
+      ) {
         e.preventDefault();
         if (isSingleWsr && level2ScansRef.current.length > 0) {
           const len = level2ScansRef.current.length;
@@ -1264,7 +1275,10 @@ export function App() {
           setCanadaLoopPrimed(true);
           setActiveFrameIndex((idx) => (idx <= 0 ? Math.max(0, frames.length - 1) : idx - 1));
         }
-      } else if (e.key === 'ArrowRight') {
+      } else if (
+        (e.key === 'ArrowRight' && !isMapCanvasFocused && !e.shiftKey) ||
+        e.key === ']'
+      ) {
         e.preventDefault();
         if (isSingleWsr && level2ScansRef.current.length > 0) {
           const len = level2ScansRef.current.length;
@@ -2119,13 +2133,97 @@ export function App() {
   ]);
 
   return (
-    <main
+    <div
       className={`baric-shell ${proMode && proPanelOpen ? 'has-pro-dock' : ''} ${
         pointWeather || weatherLoading || weatherError || selectedStormCell
           ? 'has-mobile-sheet'
           : ''
       }`}
     >
+      <TopBar
+        view3D={view3D}
+        onToggle3D={() => setView3D((v) => !v)}
+        terrainExaggeration={terrainExaggeration}
+        onCycleTerrainExaggeration={handleCycleTerrainExaggeration}
+        buildings3D={buildings3D}
+        onToggleBuildings3D={() => setBuildings3D((v) => !v)}
+        stormRelief3D={stormRelief3D}
+        onToggleStormRelief3D={() => setStormRelief3D((v) => !v)}
+        estimatedRelief3D={estimatedRelief3D}
+        onToggleEstimatedRelief3D={() => setEstimatedRelief3D((v) => !v)}
+        proMode={proMode}
+        onTogglePro={handleTogglePro}
+        onShareView={handleShareView}
+        statusLabel={statusLabel}
+        isLoading={timelineLoading || Boolean(level2Status) || radarQuality === 'loading'}
+        stations={stations}
+        savedLocations={savedLocations}
+        onSelectSavedLocation={handleSelectSavedLocation}
+        onRemoveSavedLocation={handleRemoveSavedLocation}
+        activeRegionId={activeRegionId}
+        onSelectRegion={handleSelectRegion}
+        onSelectSearchResult={handleSelectSearchResult}
+        onLocateMe={handleLocateMe}
+        hasUserLocation={Boolean(userLocation)}
+        locating={locating}
+        alertsCount={alertsList.length}
+        alertsEnabled={overlays.nwsAlerts}
+        onToggleAlerts={() =>
+          setOverlays((o) => ({ ...o, nwsAlerts: !o.nwsAlerts }))
+        }
+        personalAlertsCount={personalAlertsCount}
+        alertCenterOpen={alertCenterOpen}
+        onToggleAlertCenter={() => setAlertCenterOpen((v) => !v)}
+        windEnabled={windEnabled}
+        windAltitude={windAltitude}
+        onToggleWind={() => setWindEnabled((v) => !v)}
+        onCycleWindAltitude={handleCycleWindAltitude}
+        satelliteMode={overlays.satellite}
+        onToggleClouds={handleToggleClouds}
+        onCycleSatelliteMode={handleCycleSatelliteMode}
+        onChangeSatelliteMode={handleChangeSatelliteMode}
+        isobarsEnabled={isobarsEnabled}
+        onToggleIsobars={() => setIsobarsEnabled((v) => !v)}
+        colorSchemePref={colorSchemePref}
+        resolvedTheme={resolvedTheme}
+        onChangeColorScheme={setColorSchemePref}
+        basemap={basemap}
+        basemapLoading={basemapLoading}
+        onChangeBasemap={setBasemap}
+        onCycleBasemap={handleCycleBasemap}
+        onSettingsOpen={closeLocationInspector}
+        units={units}
+        onChangeUnits={setUnits}
+        palette={palette}
+        onChangePalette={setPalette}
+        radarOpacity={radarOpacity}
+        onChangeOpacity={setRadarOpacity}
+        smoothRadar={smoothRadar}
+        onToggleSmooth={() => setSmoothRadar((s) => !s)}
+        winterPrecip={winterPrecip}
+        onToggleWinterPrecip={() => setWinterPrecip((v) => !v)}
+        liquidFlow={liquidFlow}
+        onToggleLiquidFlow={() => setLiquidFlow((v) => !v)}
+        stormBloom={stormBloom}
+        onToggleStormBloom={() => setStormBloom((v) => !v)}
+        measureMode={measureMode}
+        onToggleMeasureMode={handleToggleMeasureMode}
+        stormTracksEnabled={overlays.stormTracks}
+        onToggleStormTracks={() =>
+          setOverlays((o) => ({ ...o, stormTracks: !o.stormTracks }))
+        }
+        lightningEnabled={overlays.lightning}
+        onToggleLightning={() =>
+          setOverlays((o) => ({ ...o, lightning: !o.lightning }))
+        }
+        canInstallPwa={!isStandalonePwa && installPromptEvent !== null}
+        isStandalonePwa={isStandalonePwa}
+        onInstallPwa={handleInstallPwa}
+        telemetryEnabled={telemetryEnabled}
+        onToggleTelemetry={handleToggleTelemetry}
+      />
+
+      <main className="baric-main">
       <div
         className={`map-stage ${splitViewActive ? 'is-split' : ''} ${
           basemap !== 'vector' ? 'is-space-dark' : ''
@@ -2266,89 +2364,6 @@ export function App() {
           />
         )}
       </div>
-
-      <TopBar
-        view3D={view3D}
-        onToggle3D={() => setView3D((v) => !v)}
-        terrainExaggeration={terrainExaggeration}
-        onCycleTerrainExaggeration={handleCycleTerrainExaggeration}
-        buildings3D={buildings3D}
-        onToggleBuildings3D={() => setBuildings3D((v) => !v)}
-        stormRelief3D={stormRelief3D}
-        onToggleStormRelief3D={() => setStormRelief3D((v) => !v)}
-        estimatedRelief3D={estimatedRelief3D}
-        onToggleEstimatedRelief3D={() => setEstimatedRelief3D((v) => !v)}
-        proMode={proMode}
-        onTogglePro={handleTogglePro}
-        onShareView={handleShareView}
-        statusLabel={statusLabel}
-        isLoading={timelineLoading || Boolean(level2Status) || radarQuality === 'loading'}
-        stations={stations}
-        savedLocations={savedLocations}
-        onSelectSavedLocation={handleSelectSavedLocation}
-        onRemoveSavedLocation={handleRemoveSavedLocation}
-        activeRegionId={activeRegionId}
-        onSelectRegion={handleSelectRegion}
-        onSelectSearchResult={handleSelectSearchResult}
-        onLocateMe={handleLocateMe}
-        hasUserLocation={Boolean(userLocation)}
-        locating={locating}
-        alertsCount={alertsList.length}
-        alertsEnabled={overlays.nwsAlerts}
-        onToggleAlerts={() =>
-          setOverlays((o) => ({ ...o, nwsAlerts: !o.nwsAlerts }))
-        }
-        personalAlertsCount={personalAlertsCount}
-        alertCenterOpen={alertCenterOpen}
-        onToggleAlertCenter={() => setAlertCenterOpen((v) => !v)}
-        windEnabled={windEnabled}
-        windAltitude={windAltitude}
-        onToggleWind={() => setWindEnabled((v) => !v)}
-        onCycleWindAltitude={handleCycleWindAltitude}
-        satelliteMode={overlays.satellite}
-        onToggleClouds={handleToggleClouds}
-        onCycleSatelliteMode={handleCycleSatelliteMode}
-        onChangeSatelliteMode={handleChangeSatelliteMode}
-        isobarsEnabled={isobarsEnabled}
-        onToggleIsobars={() => setIsobarsEnabled((v) => !v)}
-        colorSchemePref={colorSchemePref}
-        resolvedTheme={resolvedTheme}
-        onChangeColorScheme={setColorSchemePref}
-        basemap={basemap}
-        basemapLoading={basemapLoading}
-        onChangeBasemap={setBasemap}
-        onCycleBasemap={handleCycleBasemap}
-        onSettingsOpen={closeLocationInspector}
-        units={units}
-        onChangeUnits={setUnits}
-        palette={palette}
-        onChangePalette={setPalette}
-        radarOpacity={radarOpacity}
-        onChangeOpacity={setRadarOpacity}
-        smoothRadar={smoothRadar}
-        onToggleSmooth={() => setSmoothRadar((s) => !s)}
-        winterPrecip={winterPrecip}
-        onToggleWinterPrecip={() => setWinterPrecip((v) => !v)}
-        liquidFlow={liquidFlow}
-        onToggleLiquidFlow={() => setLiquidFlow((v) => !v)}
-        stormBloom={stormBloom}
-        onToggleStormBloom={() => setStormBloom((v) => !v)}
-        measureMode={measureMode}
-        onToggleMeasureMode={handleToggleMeasureMode}
-        stormTracksEnabled={overlays.stormTracks}
-        onToggleStormTracks={() =>
-          setOverlays((o) => ({ ...o, stormTracks: !o.stormTracks }))
-        }
-        lightningEnabled={overlays.lightning}
-        onToggleLightning={() =>
-          setOverlays((o) => ({ ...o, lightning: !o.lightning }))
-        }
-        canInstallPwa={!isStandalonePwa && installPromptEvent !== null}
-        isStandalonePwa={isStandalonePwa}
-        onInstallPwa={handleInstallPwa}
-        telemetryEnabled={telemetryEnabled}
-        onToggleTelemetry={handleToggleTelemetry}
-      />
 
       <MeasureBar
         active={measureMode}
@@ -2659,7 +2674,8 @@ export function App() {
       />
 
       <AlertDialog alert={activeAlert} onClose={() => setActiveAlert(null)} />
-    </main>
+      </main>
+    </div>
   );
 }
 export default App;
