@@ -101,6 +101,8 @@ export interface SettingsPopoverProps {
   onCycleAirQuality: () => void;
   precipAccumMode: PrecipAccumMode;
   onCyclePrecipAccum: () => void;
+  tropicalEnabled: boolean;
+  onToggleTropical: () => void;
   telemetryEnabled: boolean;
   onToggleTelemetry: () => void;
 }
@@ -751,6 +753,26 @@ function PrecipAccumSettingRow(props: {
   );
 }
 
+function TropicalSettingRow(props: { tropicalEnabled: boolean; onToggleTropical: () => void }) {
+  const { tropicalEnabled, onToggleTropical } = props;
+  return (
+    <div className="setting-label-row">
+      <span className="setting-label">Tropical Cyclones</span>
+      <button
+        type="button"
+        className={`chip-toggle is-fronts ${tropicalEnabled ? 'is-on' : ''}`}
+        onClick={onToggleTropical}
+        aria-pressed={tropicalEnabled}
+        title="Active Tropical Cyclones, NOAA NHC 5-day Forecast Cones, Tracks & Global GDACS Cyclones (H)"
+      >
+        <Compass size={12} aria-hidden="true" style={{ marginRight: 4, verticalAlign: -1 }} />
+        {tropicalEnabled ? 'Active' : 'Off'}
+        <span className="kbd-hint"> (H)</span>
+      </button>
+    </div>
+  );
+}
+
 function LayersSettingsTab(props: {
   satelliteMode: SatelliteMode;
   onChangeSatelliteMode: (mode: SatelliteMode) => void;
@@ -792,6 +814,8 @@ function LayersSettingsTab(props: {
   onCycleAirQuality: () => void;
   precipAccumMode: PrecipAccumMode;
   onCyclePrecipAccum: () => void;
+  tropicalEnabled: boolean;
+  onToggleTropical: () => void;
   onHidePopover: () => void;
 }) {
   const {
@@ -835,6 +859,8 @@ function LayersSettingsTab(props: {
     onCycleAirQuality,
     precipAccumMode,
     onCyclePrecipAccum,
+    tropicalEnabled,
+    onToggleTropical,
     onHidePopover,
   } = props;
 
@@ -1024,6 +1050,7 @@ function LayersSettingsTab(props: {
           precipAccumMode={precipAccumMode}
           onCyclePrecipAccum={onCyclePrecipAccum}
         />
+        <TropicalSettingRow tropicalEnabled={tropicalEnabled} onToggleTropical={onToggleTropical} />
       </div>
     </div>
   );
@@ -1179,6 +1206,8 @@ export default function SettingsPopover(props: SettingsPopoverProps) {
     onCycleAirQuality,
     precipAccumMode,
     onCyclePrecipAccum,
+    tropicalEnabled,
+    onToggleTropical,
     telemetryEnabled,
     onToggleTelemetry,
   } = props;
@@ -1329,6 +1358,8 @@ export default function SettingsPopover(props: SettingsPopoverProps) {
           onCycleAirQuality={onCycleAirQuality}
           precipAccumMode={precipAccumMode}
           onCyclePrecipAccum={onCyclePrecipAccum}
+          tropicalEnabled={tropicalEnabled}
+          onToggleTropical={onToggleTropical}
           onHidePopover={onHidePopover}
         />
       </div>

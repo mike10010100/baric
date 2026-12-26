@@ -68,6 +68,8 @@ interface TopBarProps {
   onCycleAirQuality: () => void;
   precipAccumMode: PrecipAccumMode;
   onCyclePrecipAccum: () => void;
+  tropicalEnabled: boolean;
+  onToggleTropical: () => void;
   tempEnabled: boolean;
   onToggleTemp: () => void;
   wavesEnabled: boolean;
@@ -160,6 +162,8 @@ export function TopBar(props: TopBarProps) {
     onCycleAirQuality,
     precipAccumMode,
     onCyclePrecipAccum,
+    tropicalEnabled,
+    onToggleTropical,
     tempEnabled,
     onToggleTemp,
     wavesEnabled,
@@ -344,6 +348,8 @@ export function TopBar(props: TopBarProps) {
               onCycleAirQuality={onCycleAirQuality}
               precipAccumMode={precipAccumMode}
               onCyclePrecipAccum={onCyclePrecipAccum}
+              tropicalEnabled={tropicalEnabled}
+              onToggleTropical={onToggleTropical}
               telemetryEnabled={telemetryEnabled}
               onToggleTelemetry={onToggleTelemetry}
             />

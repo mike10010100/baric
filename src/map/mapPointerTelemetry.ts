@@ -35,6 +35,8 @@ import {
   STATIONS_GLOW,
   STORM_CELLS_DOT,
   STORM_CELLS_HALO,
+  TROPICAL_EYES_LABEL,
+  TROPICAL_EYES_SYMBOL,
   type RadarMapProps,
 } from './radarMapConstants';
 
@@ -120,6 +122,25 @@ function tryHandleMetarClick(
   return true;
 }
 
+function tryHandleTropicalClick(
+  map: maplibregl.Map,
+  point: maplibregl.Point,
+  cur: RadarMapProps,
+): boolean {
+  if (!cur.tropicalEnabled || !cur.tropicalBundle || !map.getLayer(TROPICAL_EYES_SYMBOL)) {
+    return false;
+  }
+  const hitLayers = map.getLayer(TROPICAL_EYES_LABEL)
+    ? [TROPICAL_EYES_SYMBOL, TROPICAL_EYES_LABEL]
+    : [TROPICAL_EYES_SYMBOL];
+  const stormId = queryTopFeatureId(map, point, hitLayers);
+  const storm = stormId ? cur.tropicalBundle.storms.find((s) => s.id === stormId) : undefined;
+  if (!storm) return false;
+  cur.onSelectStormCell(null);
+  cur.onSelectTropicalCyclone?.(storm);
+  return true;
+}
+
 export function handleMapClickInteraction(
   map: maplibregl.Map,
   e: maplibregl.MapMouseEvent,
@@ -149,6 +170,7 @@ export function handleMapClickInteraction(
     }
   }
 
+  if (tryHandleTropicalClick(map, e.point, cur)) return;
   if (tryHandleStationOrBuoyClick(map, e.point, cur, buoysById)) return;
   if (metarsById && tryHandleMetarClick(map, e.point, cur, metarsById)) return;
 
@@ -176,6 +198,9 @@ function getInteractiveHoverLayers(map: maplibregl.Map, cur: RadarMapProps): str
   }
   if (cur.metarsEnabled && map.getLayer(METARS_DOT)) {
     layers.push(METARS_DOT);
+  }
+  if (cur.tropicalEnabled && map.getLayer(TROPICAL_EYES_SYMBOL)) {
+    layers.push(TROPICAL_EYES_SYMBOL);
   }
   if (cur.overlays.nwsAlerts && map.getLayer(ALERTS_FILL)) {
     layers.push(ALERTS_FILL);

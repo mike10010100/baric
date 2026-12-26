@@ -59,6 +59,8 @@ import type {
   SingleSiteProduct,
   StormTracksBundle,
   TdwrProduct,
+  TropicalCyclone,
+  TropicalCyclonesBundle,
   UnitPreferences,
   WindAltitude,
 } from './types/radar';
@@ -93,6 +95,7 @@ const LazyAlertCenterPanel = lazy(() =>
 const LazyAlertDialog = lazy(() =>
   import('./components/AlertDialog').then((m) => ({ default: m.AlertDialog })),
 );
+const LazyTropicalCycloneCard = lazy(() => import('./components/TropicalCycloneCard'));
 const LazyStormCellCard = lazy(() =>
   import('./components/StormCellCard').then((m) => ({ default: m.StormCellCard })),
 );
@@ -479,6 +482,79 @@ function PrecipAccumLegendPill({
   );
 }
 
+function TropicalLegendPill({
+  bundle,
+  onSelectStorm,
+  onHide,
+}: {
+  bundle: TropicalCyclonesBundle | null;
+  onSelectStorm: (storm: TropicalCyclone) => void;
+  onHide: () => void;
+}) {
+  const storms = bundle?.storms ?? [];
+  return (
+    <div className="active-overlay-pill glass-pill is-fronts" aria-label="Active tropical cyclones">
+      <Compass size={12} aria-hidden="true" />
+      <span className="wave-legend-title">
+        {!bundle
+          ? 'Tropical · Syncing…'
+          : storms.length === 0
+            ? 'Tropical · Quiet (0 active)'
+            : `Tropical (${storms.length})`}
+      </span>
+      {storms.slice(0, 3).map((s) => (
+        <button
+          key={s.id}
+          type="button"
+          className="overlay-pill-mode-btn"
+          style={{ borderColor: `${s.color}88` }}
+          onClick={() => onSelectStorm(s)}
+          title={`Fly to ${s.name} (${s.categoryLabel}, ${s.basin})`}
+        >
+          <span
+            className="swatch-dot"
+            style={{ background: s.color, marginRight: 4 }}
+            aria-hidden="true"
+          />
+          {s.name}
+        </button>
+      ))}
+      <button
+        type="button"
+        className="overlay-pill-close"
+        onClick={onHide}
+        aria-label="Hide Tropical Cyclones overlay"
+        title="Hide Tropical Cyclones (H)"
+      >
+        <X size={11} aria-hidden="true" />
+      </button>
+    </div>
+  );
+}
+
+function hasAnyOverlayPillActive(flags: {
+  tempEnabled: boolean;
+  wavesEnabled: boolean;
+  frontsEnabled: boolean;
+  metarsEnabled: boolean;
+  airQualityMode: AirQualityMode;
+  precipAccumMode: PrecipAccumMode;
+  tropicalEnabled: boolean;
+  overlays: Pick<OverlayState, 'stormTracks' | 'lightning'>;
+}): boolean {
+  return (
+    flags.tempEnabled ||
+    flags.wavesEnabled ||
+    flags.frontsEnabled ||
+    flags.metarsEnabled ||
+    flags.airQualityMode !== 'off' ||
+    flags.precipAccumMode !== 'off' ||
+    flags.tropicalEnabled ||
+    flags.overlays.stormTracks ||
+    flags.overlays.lightning
+  );
+}
+
 function ActiveOverlayPills({
   tempEnabled,
   wavesEnabled,
@@ -486,6 +562,8 @@ function ActiveOverlayPills({
   metarsEnabled,
   airQualityMode,
   precipAccumMode,
+  tropicalEnabled,
+  tropicalBundle,
   units,
   overlays,
   stormTracksBundle,
@@ -497,6 +575,8 @@ function ActiveOverlayPills({
   onHideAirQuality,
   onSelectPrecipAccum,
   onHidePrecipAccum,
+  onSelectTropicalCyclone,
+  onHideTropical,
   onHideStormTracks,
   onHideLightning,
 }: {
@@ -506,6 +586,8 @@ function ActiveOverlayPills({
   metarsEnabled: boolean;
   airQualityMode: AirQualityMode;
   precipAccumMode: PrecipAccumMode;
+  tropicalEnabled: boolean;
+  tropicalBundle: TropicalCyclonesBundle | null;
   units: UnitPreferences;
   overlays: OverlayState;
   stormTracksBundle: StormTracksBundle | null;
@@ -517,18 +599,21 @@ function ActiveOverlayPills({
   onHideAirQuality: () => void;
   onSelectPrecipAccum: (m: Exclude<PrecipAccumMode, 'off'>) => void;
   onHidePrecipAccum: () => void;
+  onSelectTropicalCyclone: (storm: TropicalCyclone) => void;
+  onHideTropical: () => void;
   onHideStormTracks: () => void;
   onHideLightning: () => void;
 }) {
-  const anyVisible =
-    overlays.stormTracks ||
-    overlays.lightning ||
-    wavesEnabled ||
-    tempEnabled ||
-    frontsEnabled ||
-    metarsEnabled ||
-    airQualityMode !== 'off' ||
-    precipAccumMode !== 'off';
+  const anyVisible = hasAnyOverlayPillActive({
+    tempEnabled,
+    wavesEnabled,
+    frontsEnabled,
+    metarsEnabled,
+    airQualityMode,
+    precipAccumMode,
+    tropicalEnabled,
+    overlays,
+  });
   if (!anyVisible) return null;
 
   return (
@@ -642,6 +727,13 @@ function ActiveOverlayPills({
           onHide={onHidePrecipAccum}
         />
       )}
+      {tropicalEnabled && (
+        <TropicalLegendPill
+          bundle={tropicalBundle}
+          onSelectStorm={onSelectTropicalCyclone}
+          onHide={onHideTropical}
+        />
+      )}
       {overlays.stormTracks && (
         <div className="active-overlay-pill glass-pill">
           <Compass size={12} className="accent" aria-hidden="true" />
@@ -735,6 +827,13 @@ export default function App() {
   );
   const [precipAccumMode, setPrecipAccumMode] = useState<PrecipAccumMode>(
     () => initialUrl.precipAccumMode ?? 'off',
+  );
+  const [tropicalEnabled, setTropicalEnabled] = useState<boolean>(
+    () => initialUrl.tropicalEnabled ?? false,
+  );
+  const [tropicalBundle, setTropicalBundle] = useState<TropicalCyclonesBundle | null>(null);
+  const [selectedTropicalCyclone, setSelectedTropicalCyclone] = useState<TropicalCyclone | null>(
+    null,
   );
   const [tempEnabled, setTempEnabled] = useState<boolean>(() => initialUrl.tempEnabled ?? false);
   const [wavesEnabled, setWavesEnabled] = useState<boolean>(() => initialUrl.wavesEnabled ?? false);
@@ -983,7 +1082,10 @@ export default function App() {
     tempEnabled,
     wavesEnabled,
     resolvedTheme: themePrefs.resolvedTheme,
-    onCloseLocationInspector: closeLocationInspector,
+    onCloseLocationInspector: () => {
+      setSelectedTropicalCyclone(null);
+      closeLocationInspector();
+    },
     onInspectPoint: inspectPoint,
     onFlyToCamera: setCameraCommand,
     onUserInteractedCamera: markUserInteractedCamera,
@@ -1010,6 +1112,18 @@ export default function App() {
   useEffect(() => {
     setSharedStormTracks(stormTracksBundle);
   }, [stormTracksBundle]);
+
+  useEffect(() => {
+    if (!tropicalEnabled) return undefined;
+    const ctrl = new AbortController();
+    void import('./providers/tropicalCyclones')
+      .then(({ fetchTropicalCyclonesBundle }) => fetchTropicalCyclonesBundle(ctrl.signal))
+      .then((bundle) => {
+        if (!ctrl.signal.aborted) setTropicalBundle(bundle);
+      })
+      .catch(() => {});
+    return () => ctrl.abort();
+  }, [tropicalEnabled]);
 
   // Battery-friendly visibility tracking
   useEffect(() => {
@@ -1050,6 +1164,7 @@ export default function App() {
       metarsEnabled,
       airQualityMode,
       precipAccumMode,
+      tropicalEnabled,
       tempEnabled,
       wavesEnabled,
       futureEnabled,
@@ -1088,6 +1203,7 @@ export default function App() {
       metarsEnabled,
       airQualityMode,
       precipAccumMode,
+      tropicalEnabled,
       tempEnabled,
       wavesEnabled,
       futureEnabled,
@@ -1193,6 +1309,27 @@ export default function App() {
       cur === 'off' ? 'qpe24' : cur === 'qpe24' ? 'qpe72' : cur === 'qpe72' ? 'snow' : 'off',
     );
   }, []);
+
+  const handleToggleTropical = useCallback(() => {
+    setTropicalEnabled((v) => {
+      if (v) setSelectedTropicalCyclone(null);
+      return !v;
+    });
+  }, []);
+
+  const handleFocusTropicalCyclone = useCallback(
+    (storm: TropicalCyclone) => {
+      markUserInteractedCamera();
+      closeLocationInspector();
+      setSelectedTropicalCyclone(storm);
+      setCameraCommand({
+        center: [storm.lon, storm.lat],
+        zoom: 5.2,
+        nonce: Date.now(),
+      });
+    },
+    [closeLocationInspector, markUserInteractedCamera],
+  );
 
   const handleToggleStormTracks = useCallback(() => {
     setOverlays((o) => ({ ...o, stormTracks: !o.stormTracks }));
@@ -1385,7 +1522,10 @@ export default function App() {
     onCloseTrip: tripClip.handleCloseTrip,
     onCloseClip: () => tripClip.setClipOpen(false),
     onCloseProPanel: () => setProPanelOpen(false),
-    onCloseLocationInspector: closeLocationInspector,
+    onCloseLocationInspector: () => {
+      setSelectedTropicalCyclone(null);
+      closeLocationInspector();
+    },
     onTogglePlay: handleTogglePlay,
     onStepLevel2Scan: stepLevel2Scan,
     onStepCompositeFrame: handleStepCompositeFrame,
@@ -1400,6 +1540,7 @@ export default function App() {
     onToggleMetars: () => setMetarsEnabled((v) => !v),
     onCycleAirQuality: handleCycleAirQuality,
     onCyclePrecipAccum: handleCyclePrecipAccum,
+    onToggleTropical: handleToggleTropical,
     onToggleTemp: () => setTempEnabled((v) => !v),
     onToggleWaves: () => setWavesEnabled((v) => !v),
     onToggleMeasureMode: tripClip.handleToggleMeasureMode,
@@ -1463,15 +1604,16 @@ export default function App() {
       tripOpen: tripClip.tripOpen,
       clipOpen: tripClip.clipOpen,
       rhiMode,
-      hasOverlayPills:
-        tempEnabled ||
-        wavesEnabled ||
-        frontsEnabled ||
-        metarsEnabled ||
-        airQualityMode !== 'off' ||
-        precipAccumMode !== 'off' ||
-        overlays.stormTracks ||
-        overlays.lightning,
+      hasOverlayPills: hasAnyOverlayPillActive({
+        tempEnabled,
+        wavesEnabled,
+        frontsEnabled,
+        metarsEnabled,
+        airQualityMode,
+        precipAccumMode,
+        tropicalEnabled,
+        overlays,
+      }),
     });
 
   const isTopBarLoading = timelineLoading || Boolean(level2Status) || radarQuality === 'loading';
@@ -1532,6 +1674,8 @@ export default function App() {
         onCycleAirQuality={handleCycleAirQuality}
         precipAccumMode={precipAccumMode}
         onCyclePrecipAccum={handleCyclePrecipAccum}
+        tropicalEnabled={tropicalEnabled}
+        onToggleTropical={handleToggleTropical}
         tempEnabled={tempEnabled}
         onToggleTemp={() => setTempEnabled((v) => !v)}
         wavesEnabled={wavesEnabled}
@@ -1608,6 +1752,8 @@ export default function App() {
             metarsEnabled={metarsEnabled}
             airQualityMode={airQualityMode}
             precipAccumMode={precipAccumMode}
+            tropicalEnabled={tropicalEnabled}
+            tropicalBundle={tropicalBundle}
             tempEnabled={tempEnabled}
             wavesEnabled={wavesEnabled}
             units={themePrefs.units}
@@ -1674,6 +1820,10 @@ export default function App() {
             onMapClick={handleMapClick}
             onSelectBuoy={handleSelectBuoy}
             onSelectMetar={handleSelectMetar}
+            onSelectTropicalCyclone={(storm) => {
+              closeLocationInspector();
+              setSelectedTropicalCyclone(storm);
+            }}
             onSelectStation={handleSelectStation}
             onSelectAlert={setActiveAlert}
             onSelectStormCell={handleSelectStormCell}
@@ -1733,6 +1883,8 @@ export default function App() {
           metarsEnabled={metarsEnabled}
           airQualityMode={airQualityMode}
           precipAccumMode={precipAccumMode}
+          tropicalEnabled={tropicalEnabled}
+          tropicalBundle={tropicalBundle}
           units={themePrefs.units}
           overlays={overlays}
           stormTracksBundle={stormTracksBundle}
@@ -1744,6 +1896,11 @@ export default function App() {
           onHideAirQuality={() => setAirQualityMode('off')}
           onSelectPrecipAccum={setPrecipAccumMode}
           onHidePrecipAccum={() => setPrecipAccumMode('off')}
+          onSelectTropicalCyclone={handleFocusTropicalCyclone}
+          onHideTropical={() => {
+            setTropicalEnabled(false);
+            setSelectedTropicalCyclone(null);
+          }}
           onHideStormTracks={() => setOverlays((o) => ({ ...o, stormTracks: false }))}
           onHideLightning={() => setOverlays((o) => ({ ...o, lightning: false }))}
         />
@@ -1800,6 +1957,8 @@ export default function App() {
             onCycleAirQuality={handleCycleAirQuality}
             precipAccumMode={precipAccumMode}
             onCyclePrecipAccum={handleCyclePrecipAccum}
+            tropicalEnabled={tropicalEnabled}
+            onToggleTropical={handleToggleTropical}
             tempEnabled={tempEnabled}
             onToggleTemp={() => setTempEnabled((v) => !v)}
             wavesEnabled={wavesEnabled}
@@ -1889,6 +2048,16 @@ export default function App() {
                 handleSelectStormCell(null);
                 handleSelectStation(st, { moment });
               }}
+            />
+          </Suspense>
+        )}
+
+        {selectedTropicalCyclone && (
+          <Suspense fallback={null}>
+            <LazyTropicalCycloneCard
+              storm={selectedTropicalCyclone}
+              units={themePrefs.units}
+              onClose={() => setSelectedTropicalCyclone(null)}
             />
           </Suspense>
         )}
