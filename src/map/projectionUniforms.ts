@@ -45,6 +45,9 @@ export function compileShaderStrict(
   source: string,
   label: string,
 ): WebGLShader {
+  if (gl.isContextLost()) {
+    throw new Error(`[${label}] WebGL2 context is lost`);
+  }
   const shader = gl.createShader(type);
   if (!shader) throw new Error(`[${label}] Unable to create WebGL2 shader`);
   gl.shaderSource(shader, source);
@@ -64,7 +67,13 @@ export function linkProgramStrict(
   label: string,
 ): WebGLProgram {
   const vs = compileShaderStrict(gl, gl.VERTEX_SHADER, vertexSource, `${label}:vs`);
-  const fs = compileShaderStrict(gl, gl.FRAGMENT_SHADER, fragmentSource, `${label}:fs`);
+  let fs: WebGLShader;
+  try {
+    fs = compileShaderStrict(gl, gl.FRAGMENT_SHADER, fragmentSource, `${label}:fs`);
+  } catch (err) {
+    gl.deleteShader(vs);
+    throw err;
+  }
   const program = gl.createProgram();
   if (!program) {
     gl.deleteShader(vs);
@@ -82,6 +91,79 @@ export function linkProgramStrict(
     throw new Error(`[${label}] Program link error: ${log}`);
   }
   return program;
+}
+
+const warnedProgramLabels = new Set<string>();
+
+/**
+ * Context-loss-safe wrapper around `linkProgramStrict`.
+ * Returns `null` silently when the WebGL2 context is lost and logs a single warning on
+ * driver compile/link errors so a transient failure never spams uncaught exceptions at 60 FPS.
+ */
+export function safeLinkProgram(
+  gl: WebGL2RenderingContext,
+  vertexSource: string,
+  fragmentSource: string,
+  label: string,
+): WebGLProgram | null {
+  if (gl.isContextLost()) return null;
+  try {
+    return linkProgramStrict(gl, vertexSource, fragmentSource, label);
+  } catch (err) {
+    if (!gl.isContextLost() && !warnedProgramLabels.has(label)) {
+      warnedProgramLabels.add(label);
+      console.warn(`[Baric WebGL2] Failed to build shader program (${label}):`, err);
+    }
+    return null;
+  }
+}
+
+/**
+ * Runs one-time GL resource initialization (`onAdd`) while preserving MapLibre's active
+ * VAO, VBO, TEXTURE0 binding, active texture unit, and `UNPACK_ALIGNMENT` shadow state.
+ * Only intended for lifecycle setup hooks — never call `getParameter` in hot render loops.
+ */
+export function withSavedSetupGlState(gl: WebGL2RenderingContext, fn: () => void): void {
+  if (gl.isContextLost()) return;
+  const prevVao = gl.getParameter(gl.VERTEX_ARRAY_BINDING) as WebGLVertexArrayObject | null;
+  const prevArrayBuf = gl.getParameter(gl.ARRAY_BUFFER_BINDING) as WebGLBuffer | null;
+  const prevActiveTex = gl.getParameter(gl.ACTIVE_TEXTURE) as number;
+  const prevUnpackAlign = gl.getParameter(gl.UNPACK_ALIGNMENT) as number;
+  gl.activeTexture(gl.TEXTURE0);
+  const prevTex0 = gl.getParameter(gl.TEXTURE_BINDING_2D) as WebGLTexture | null;
+  try {
+    fn();
+  } finally {
+    if (!gl.isContextLost()) {
+      gl.bindVertexArray(prevVao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, prevArrayBuf);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, prevTex0);
+      gl.activeTexture(prevActiveTex || gl.TEXTURE0);
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, prevUnpackAlign || 4);
+    }
+  }
+}
+
+/**
+ * Restores clean default WebGL2 state after a custom layer `render` / `renderToTerrainTile`
+ * pass with zero `gl.getParameter()` pipeline stalls so no custom layer can leak VAO,
+ * depthMask, colorMask, culling, stencil, depth, blend, or unpack alignment state.
+ */
+export function resetCustomLayerGlState(gl: WebGL2RenderingContext): void {
+  if (gl.isContextLost()) return;
+  gl.bindVertexArray(null);
+  gl.bindBuffer(gl.ARRAY_BUFFER, null);
+  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+  gl.depthMask(true);
+  gl.colorMask(true, true, true, true);
+  gl.disable(gl.CULL_FACE);
+  gl.cullFace(gl.BACK);
+  gl.disable(gl.STENCIL_TEST);
+  gl.disable(gl.DEPTH_TEST);
+  gl.enable(gl.BLEND);
+  gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+  gl.activeTexture(gl.TEXTURE0);
 }
 
 export function getProjectionUniformLocations(
@@ -144,14 +226,16 @@ export function uploadProjectionUniforms(
  * so flat tile/dome meshes curve cleanly across MapLibre's spherical 3D Globe projection.
  */
 export function buildUnitGridMesh(cols: number, rows: number): Float32Array {
-  const verts = new Float32Array(cols * rows * 6 * 2);
+  const safeCols = Math.max(1, Math.floor(cols));
+  const safeRows = Math.max(1, Math.floor(rows));
+  const verts = new Float32Array(safeCols * safeRows * 6 * 2);
   let ptr = 0;
-  for (let r = 0; r < rows; r++) {
-    const v0 = r / rows;
-    const v1 = (r + 1) / rows;
-    for (let c = 0; c < cols; c++) {
-      const u0 = c / cols;
-      const u1 = (c + 1) / cols;
+  for (let r = 0; r < safeRows; r++) {
+    const v0 = r / safeRows;
+    const v1 = (r + 1) / safeRows;
+    for (let c = 0; c < safeCols; c++) {
+      const u0 = c / safeCols;
+      const u1 = (c + 1) / safeCols;
 
       verts[ptr++] = u0;
       verts[ptr++] = v0;

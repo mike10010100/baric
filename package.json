@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "Baric (baric.app) — Free, zero-backend, multi-agency North America & Global open weather radar with 60 FPS GPU Liquid Flow, wind streamlines, and browser-native NEXRAD Level II WebGL rendering.",
+  "description": "Baric (baric.app) — Free, ad-free, multi-agency global weather radar & 3D observatory with 60 FPS GPU Liquid Flow, cross-layer storm fusion, browser-native WebGL2 NEXRAD Level II & volumetric 3D raymarching, global satellite, and hyperlocal alerts.",
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",

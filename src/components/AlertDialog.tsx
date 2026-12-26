@@ -14,7 +14,11 @@ export function AlertDialog({ alert, onClose }: AlertDialogProps) {
     const el = dialogRef.current;
     if (!el) return;
     if (alert && !el.open) {
-      el.showModal();
+      try {
+        el.showModal();
+      } catch {
+        // Ignore if dialog cannot open modally in restricted environments
+      }
     } else if (!alert && el.open) {
       el.close();
     }
@@ -24,19 +28,21 @@ export function AlertDialog({ alert, onClose }: AlertDialogProps) {
     return <dialog ref={dialogRef} className="alert-dialog glass-surface" />;
   }
 
-  const expiresLabel = alert.expires
+  const expiresMs = alert.expires ? Date.parse(alert.expires) : NaN;
+  const expiresLabel = Number.isFinite(expiresMs)
     ? new Intl.DateTimeFormat(undefined, {
         weekday: 'short',
         hour: 'numeric',
         minute: '2-digit',
         timeZoneName: 'short',
-      }).format(new Date(alert.expires))
+      }).format(new Date(expiresMs))
     : null;
 
   return (
     <dialog
       ref={dialogRef}
       className="alert-dialog glass-surface"
+      aria-labelledby="baric-alert-dialog-title"
       onCancel={(e) => {
         e.preventDefault();
         onClose();
@@ -47,9 +53,15 @@ export function AlertDialog({ alert, onClose }: AlertDialogProps) {
     >
       <div className="alert-dialog-head" style={{ borderColor: alert.categoryColor }}>
         <div className="alert-title-wrap">
-          <AlertTriangle size={18} style={{ color: alert.categoryColor, flexShrink: 0 }} />
+          <AlertTriangle
+            size={18}
+            style={{ color: alert.categoryColor, flexShrink: 0 }}
+            aria-hidden="true"
+          />
           <div>
-            <h2 className="alert-dialog-title">{alert.event}</h2>
+            <h2 id="baric-alert-dialog-title" className="alert-dialog-title">
+              {alert.event}
+            </h2>
             <div className="alert-dialog-sender">{alert.senderName}</div>
           </div>
         </div>
@@ -59,7 +71,7 @@ export function AlertDialog({ alert, onClose }: AlertDialogProps) {
           onClick={onClose}
           aria-label="Close weather bulletin"
         >
-          <X size={16} />
+          <X size={16} aria-hidden="true" />
         </button>
       </div>
 
@@ -77,7 +89,7 @@ export function AlertDialog({ alert, onClose }: AlertDialogProps) {
           </span>
           {expiresLabel && (
             <span className="expires-chip">
-              <Clock size={12} /> Until {expiresLabel}
+              <Clock size={12} aria-hidden="true" /> Until {expiresLabel}
             </span>
           )}
         </div>

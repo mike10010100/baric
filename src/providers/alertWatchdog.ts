@@ -1,3 +1,4 @@
+import { fetchWithTimeout, safeParseJson } from '../utils/fetchWithTimeout';
 import { findAlertsAtPoint } from './alerts';
 import { getCachedGlmFlashes } from './lightning';
 import { computePrecipEta, type PrecipEtaSummary } from './precipEta';
@@ -185,15 +186,62 @@ interface LightweightPlaceWeather {
   fetchedAtMs: number;
 }
 
-// In-memory 5-minute cache for lightweight Open-Meteo 15-min snapshots
+// Bounded in-memory 5-minute LRU cache for lightweight Open-Meteo 15-min snapshots
+const MAX_FORECAST_CACHE = 32;
+const MAX_FORECAST_BACKOFF = 64;
+const MAX_COOLDOWN_ENTRIES = 100;
+const MAX_COOLDOWN_HORIZON_MS = 7 * 24 * 60 * 60 * 1000;
+const VALID_LOG_CATEGORIES = new Set<WatchdogAlertCategory>([
+  'extreme',
+  'severe',
+  'lightning',
+  'precip',
+  'advisory',
+]);
+
 const forecastCache = new Map<string, LightweightPlaceWeather>();
-const forecastInflight = new Map<string, Promise<LightweightPlaceWeather | null>>();
+const forecastInflight = new Map<
+  string,
+  { token: object; promise: Promise<LightweightPlaceWeather | null>; signal?: AbortSignal }
+>();
+const forecastBackoffUntil = new Map<string, number>();
+
+function setForecastCache(key: string, val: LightweightPlaceWeather): void {
+  if (forecastCache.has(key)) forecastCache.delete(key);
+  forecastCache.set(key, val);
+  while (forecastCache.size > MAX_FORECAST_CACHE) {
+    const oldest = forecastCache.keys().next().value;
+    if (!oldest) break;
+    forecastCache.delete(oldest);
+  }
+}
+
+function setForecastBackoff(key: string, untilMs: number): void {
+  if (forecastBackoffUntil.has(key)) forecastBackoffUntil.delete(key);
+  forecastBackoffUntil.set(key, untilMs);
+  if (forecastBackoffUntil.size > MAX_FORECAST_BACKOFF) {
+    const now = Date.now();
+    for (const [k, exp] of forecastBackoffUntil.entries()) {
+      if (exp <= now) forecastBackoffUntil.delete(k);
+    }
+    while (forecastBackoffUntil.size > MAX_FORECAST_BACKOFF) {
+      const oldest = forecastBackoffUntil.keys().next().value;
+      if (!oldest) break;
+      forecastBackoffUntil.delete(oldest);
+    }
+  }
+}
+
+function finiteOr(val: unknown, fallback: number): number {
+  return typeof val === 'number' && Number.isFinite(val) ? val : fallback;
+}
 
 function coordKey(lat: number, lon: number): string {
   return `${lat.toFixed(2)},${lon.toFixed(2)}`;
 }
 
 function clampHour(val: unknown, fallback: number): number {
+  if (val === null || val === undefined || val === '') return fallback;
   const n = Number(val);
   if (!Number.isFinite(n)) return fallback;
   return Math.max(0, Math.min(23, Math.floor(n)));
@@ -203,7 +251,11 @@ export function loadWatchdogRules(): AlertWatchdogRules {
   try {
     const raw = localStorage.getItem(RULES_KEY);
     if (!raw) return { ...DEFAULT_WATCHDOG_RULES };
-    const p = JSON.parse(raw) as Partial<AlertWatchdogRules>;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { ...DEFAULT_WATCHDOG_RULES };
+    }
+    const p = parsed as Partial<AlertWatchdogRules>;
     const rad =
       p.lightningRadiusKm === 16 || p.lightningRadiusKm === 24 || p.lightningRadiusKm === 40
         ? p.lightningRadiusKm
@@ -277,13 +329,36 @@ export function persistWatchdogRules(rules: AlertWatchdogRules): void {
   }
 }
 
+function isValidWatchdogLogEntry(item: unknown): item is WatchdogLogEntry {
+  if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
+  const r = item as Record<string, unknown>;
+  return (
+    typeof r.id === 'string' &&
+    r.id.length > 0 &&
+    typeof r.dedupeKey === 'string' &&
+    typeof r.category === 'string' &&
+    VALID_LOG_CATEGORIES.has(r.category as WatchdogAlertCategory) &&
+    typeof r.title === 'string' &&
+    typeof r.body === 'string' &&
+    typeof r.placeName === 'string' &&
+    typeof r.lat === 'number' &&
+    Number.isFinite(r.lat) &&
+    Math.abs(r.lat) <= 90 &&
+    typeof r.lon === 'number' &&
+    Number.isFinite(r.lon) &&
+    Math.abs(r.lon) <= 180 &&
+    typeof r.firedAtMs === 'number' &&
+    Number.isFinite(r.firedAtMs)
+  );
+}
+
 export function loadWatchdogLog(): WatchdogLogEntry[] {
   try {
     const raw = localStorage.getItem(LOG_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
-    return parsed.slice(0, MAX_LOG_ENTRIES) as WatchdogLogEntry[];
+    return parsed.filter(isValidWatchdogLogEntry).slice(0, MAX_LOG_ENTRIES);
   } catch {
     return [];
   }
@@ -301,11 +376,23 @@ function loadCooldowns(): Record<string, number> {
   try {
     const raw = localStorage.getItem(COOLDOWNS_KEY);
     if (!raw) return {};
-    const parsed = JSON.parse(raw) as Record<string, number>;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
     const now = Date.now();
+    const maxExp = now + MAX_COOLDOWN_HORIZON_MS;
     const pruned: Record<string, number> = {};
-    for (const [k, exp] of Object.entries(parsed)) {
-      if (typeof exp === 'number' && exp > now) pruned[k] = exp;
+    let count = 0;
+    for (const [k, exp] of Object.entries(parsed as Record<string, unknown>)) {
+      if (
+        typeof exp === 'number' &&
+        Number.isFinite(exp) &&
+        exp > now &&
+        exp <= maxExp
+      ) {
+        pruned[k] = exp;
+        count++;
+        if (count >= MAX_COOLDOWN_ENTRIES) break;
+      }
     }
     return pruned;
   } catch {
@@ -315,7 +402,12 @@ function loadCooldowns(): Record<string, number> {
 
 function saveCooldowns(map: Record<string, number>): void {
   try {
-    localStorage.setItem(COOLDOWNS_KEY, JSON.stringify(map));
+    const entries = Object.entries(map);
+    const bounded =
+      entries.length > MAX_COOLDOWN_ENTRIES
+        ? Object.fromEntries(entries.slice(-MAX_COOLDOWN_ENTRIES))
+        : map;
+    localStorage.setItem(COOLDOWNS_KEY, JSON.stringify(bounded));
   } catch {
     // Ignore storage failures
   }
@@ -351,14 +443,17 @@ export function isInQuietHours(
   endHour = 7,
   now = new Date(),
 ): boolean {
-  if (startHour === endHour) return false;
+  const s = clampHour(startHour, 22);
+  const e = clampHour(endHour, 7);
+  if (s === e) return false;
   const hr = now.getHours();
-  if (startHour < endHour) return hr >= startHour && hr < endHour;
-  return hr >= startHour || hr < endHour;
+  if (s < e) return hr >= s && hr < e;
+  return hr >= s || hr < e;
 }
 
 export function formatHourLabel(hour24: number): string {
-  const h = ((Math.floor(hour24) % 24) + 24) % 24;
+  const safe = Number.isFinite(hour24) ? Math.floor(hour24) : 0;
+  const h = ((safe % 24) + 24) % 24;
   if (h === 0) return '12 AM';
   if (h === 12) return '12 PM';
   return h < 12 ? `${h} AM` : `${h - 12} PM`;
@@ -397,6 +492,9 @@ export function getBackgroundPushCapability(): BackgroundPushCapability {
 }
 
 function base64UrlToUint8Array(b64url: string): Uint8Array<ArrayBuffer> {
+  if (!/^[A-Za-z0-9_-]+={0,2}$/.test(b64url)) {
+    throw new Error('Malformed VAPID public key encoding');
+  }
   const clean = b64url.replace(/-/g, '+').replace(/_/g, '/');
   const pad = '='.repeat((4 - (clean.length % 4)) % 4);
   const raw = atob(clean + pad);
@@ -414,12 +512,12 @@ function uint8Equal(a: Uint8Array, b: Uint8Array): boolean {
 }
 
 async function fetchVapidPublicKey(): Promise<string> {
-  const res = await fetch(`${BARIC_API_BASE}/v1/push/vapid-public-key`);
+  const res = await fetchWithTimeout(`${BARIC_API_BASE}/v1/push/vapid-public-key`, {}, 8_000);
   if (!res.ok) {
     throw new Error(`Push service unavailable (HTTP ${res.status})`);
   }
-  const data = (await res.json()) as { publicKey?: string };
-  if (!data.publicKey || data.publicKey.length < 40) {
+  const data = await safeParseJson<{ publicKey?: unknown }>(res);
+  if (!data || typeof data.publicKey !== 'string' || data.publicKey.length < 40) {
     throw new Error('Invalid VAPID public key from server');
   }
   return data.publicKey;
@@ -462,13 +560,16 @@ function buildRemoteSyncPayload(
   const mutedSet = new Set(rules.mutedPlaceIds);
   return {
     subscription: sub.toJSON(),
-    places: places.slice(0, 6).map((p) => ({
-      id: p.id,
-      name: p.name,
-      lat: Number(p.lat.toFixed(3)),
-      lon: Number(p.lon.toFixed(3)),
-      muted: mutedSet.has(p.id),
-    })),
+    places: places
+      .filter((p) => Number.isFinite(p.lat) && Number.isFinite(p.lon))
+      .slice(0, 6)
+      .map((p) => ({
+        id: p.id,
+        name: p.name,
+        lat: Number(p.lat.toFixed(3)),
+        lon: Number(p.lon.toFixed(3)),
+        muted: mutedSet.has(p.id),
+      })),
     rules: {
       enabled: rules.enabled,
       rainOnset: rules.rainOnset,
@@ -514,11 +615,15 @@ export async function subscribeBackgroundPush(
       return { ok: false, error: 'Could not register browser push subscription.' };
     }
 
-    const res = await fetch(`${BARIC_API_BASE}/v1/push/subscribe`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(buildRemoteSyncPayload(sub, places, rules, units)),
-    });
+    const res = await fetchWithTimeout(
+      `${BARIC_API_BASE}/v1/push/subscribe`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(buildRemoteSyncPayload(sub, places, rules, units)),
+      },
+      10_000,
+    );
     if (!res.ok) {
       const msg = `Subscribe failed (HTTP ${res.status})`;
       reportClientError('push_error', msg, 'baric-api');
@@ -542,11 +647,15 @@ export async function syncBackgroundPushIfActive(
   try {
     const sub = await ensureActivePushSubscription(false);
     if (!sub) return;
-    await fetch(`${BARIC_API_BASE}/v1/push/subscribe`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(buildRemoteSyncPayload(sub, places, rules, units)),
-    });
+    await fetchWithTimeout(
+      `${BARIC_API_BASE}/v1/push/subscribe`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(buildRemoteSyncPayload(sub, places, rules, units)),
+      },
+      8_000,
+    );
   } catch {
     // Graceful silent retry on next rule/place change
   }
@@ -556,11 +665,15 @@ export async function unsubscribeBackgroundPush(): Promise<void> {
   try {
     const sub = await ensureActivePushSubscription(false);
     if (!sub) return;
-    await fetch(`${BARIC_API_BASE}/v1/push/unsubscribe`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ endpoint: sub.endpoint }),
-    }).catch(() => {});
+    await fetchWithTimeout(
+      `${BARIC_API_BASE}/v1/push/unsubscribe`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ endpoint: sub.endpoint }),
+      },
+      8_000,
+    ).catch(() => {});
     await sub.unsubscribe().catch(() => {});
   } catch {
     // Graceful no-op
@@ -575,17 +688,21 @@ export async function sendRealBackgroundPushTest(
   try {
     const sub = await ensureActivePushSubscription(true);
     if (!sub) return { ok: false, error: 'No active push subscription.' };
-    const res = await fetch(`${BARIC_API_BASE}/v1/push/test`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        subscription: sub.toJSON(),
-        placeName,
-        lat,
-        lon,
-      }),
-    });
-    const data = (await res.json().catch(() => ({}))) as { ok?: boolean; detail?: string; error?: string };
+    const res = await fetchWithTimeout(
+      `${BARIC_API_BASE}/v1/push/test`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          subscription: sub.toJSON(),
+          placeName,
+          lat,
+          lon,
+        }),
+      },
+      10_000,
+    );
+    const data = (await safeParseJson<{ ok?: boolean; detail?: string; error?: string }>(res)) ?? {};
     if (!res.ok || !data.ok) {
       return { ok: false, error: data.detail || data.error || `HTTP ${res.status}` };
     }
@@ -596,33 +713,49 @@ export async function sendRealBackgroundPushTest(
 }
 
 function haversineKm(lat1: number, lon1: number, lat2: number, lon2: number): number {
+  if (
+    !Number.isFinite(lat1) ||
+    !Number.isFinite(lon1) ||
+    !Number.isFinite(lat2) ||
+    !Number.isFinite(lon2)
+  ) {
+    return Infinity;
+  }
   const R = 6371;
   const dLat = ((lat2 - lat1) * Math.PI) / 180;
   const dLon = ((lon2 - lon1) * Math.PI) / 180;
-  const a =
-    Math.sin(dLat / 2) ** 2 +
-    Math.cos((lat1 * Math.PI) / 180) *
-      Math.cos((lat2 * Math.PI) / 180) *
-      Math.sin(dLon / 2) ** 2;
+  const a = Math.max(
+    0,
+    Math.min(
+      1,
+      Math.sin(dLat / 2) ** 2 +
+        Math.cos((lat1 * Math.PI) / 180) *
+          Math.cos((lat2 * Math.PI) / 180) *
+          Math.sin(dLon / 2) ** 2,
+    ),
+  );
   return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
 
 function fmtSpeed(kmh: number, units: UnitsSystem): string {
+  const safe = Number.isFinite(kmh) ? kmh : 0;
   return units === 'imperial'
-    ? `${Math.round(kmh * 0.621371)} mph`
-    : `${Math.round(kmh)} km/h`;
+    ? `${Math.round(safe * 0.621371)} mph`
+    : `${Math.round(safe)} km/h`;
 }
 
 function fmtTemp(c: number, units: UnitsSystem): string {
+  const safe = Number.isFinite(c) ? c : 0;
   return units === 'imperial'
-    ? `${Math.round((c * 9) / 5 + 32)}°F`
-    : `${Math.round(c)}°C`;
+    ? `${Math.round((safe * 9) / 5 + 32)}°F`
+    : `${Math.round(safe)}°C`;
 }
 
 function fmtDist(km: number, units: UnitsSystem): string {
+  const safe = Number.isFinite(km) ? km : 0;
   return units === 'imperial'
-    ? `${Math.max(1, Math.round(km * 0.621371))} mi`
-    : `${Math.max(1, Math.round(km))} km`;
+    ? `${Math.max(1, Math.round(safe * 0.621371))} mi`
+    : `${Math.max(1, Math.round(safe))} km`;
 }
 
 /**
@@ -634,14 +767,27 @@ async function fetchLightweightWeather(
   lon: number,
   signal?: AbortSignal,
 ): Promise<LightweightPlaceWeather | null> {
+  if (!Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180) {
+    return null;
+  }
   const key = coordKey(lat, lon);
+  const now = Date.now();
   const cached = forecastCache.get(key);
-  if (cached && Date.now() - cached.fetchedAtMs < FORECAST_TTL_MS) {
+  if (cached && now - cached.fetchedAtMs < FORECAST_TTL_MS) {
+    // Refresh LRU position
+    setForecastCache(key, cached);
     return cached;
   }
+  const backoffUntil = forecastBackoffUntil.get(key);
+  if (backoffUntil !== undefined && now < backoffUntil) {
+    return cached ?? null;
+  }
   const existing = forecastInflight.get(key);
-  if (existing) return existing;
+  if (existing && !existing.signal?.aborted) {
+    return existing.promise;
+  }
 
+  const token = {};
   const task = (async (): Promise<LightweightPlaceWeather | null> => {
     try {
       const url =
@@ -649,42 +795,65 @@ async function fetchLightweightWeather(
         `&current=temperature_2m,apparent_temperature,is_day,precipitation,weather_code,wind_gusts_10m` +
         `&hourly=wind_speed_700hPa,wind_direction_700hPa&forecast_hours=6` +
         `&minutely_15=precipitation,rain,snowfall,weather_code&forecast_minutely_15=24&timezone=auto`;
-      const res = await fetch(url, { signal });
+      const res = await fetchWithTimeout(url, { signal }, 9_000);
       if (!res.ok) {
-        if (res.status >= 500 || res.status === 429) {
+        if (res.status === 429) {
+          setForecastBackoff(key, Date.now() + 60_000);
+          reportClientError('upstream_error', `Open-Meteo HTTP ${res.status}`, 'open-meteo');
+        } else if (res.status >= 500) {
+          setForecastBackoff(key, Date.now() + 15_000);
           reportClientError('upstream_error', `Open-Meteo HTTP ${res.status}`, 'open-meteo');
         }
         return cached ?? null;
       }
-      const om = await res.json();
-      if (!om?.current) return cached ?? null;
+      const om = await safeParseJson<Record<string, unknown>>(res);
+      const rawCur =
+        om && typeof om === 'object' && !Array.isArray(om)
+          ? (om.current as Record<string, unknown> | undefined)
+          : undefined;
+      if (!rawCur || typeof rawCur !== 'object') return cached ?? null;
 
-      const m15Times: string[] = om.minutely_15?.time ?? [];
-      const m15Precip: number[] = om.minutely_15?.precipitation ?? [];
-      const m15Rain: number[] = om.minutely_15?.rain ?? [];
-      const m15Snow: number[] = om.minutely_15?.snowfall ?? [];
-      const m15Code: number[] = om.minutely_15?.weather_code ?? [];
+      const rawM15 =
+        om?.minutely_15 && typeof om.minutely_15 === 'object'
+          ? (om.minutely_15 as Record<string, unknown>)
+          : {};
+      const m15Times: string[] = Array.isArray(rawM15.time)
+        ? rawM15.time.filter((x): x is string => typeof x === 'string')
+        : [];
+      const m15Precip: unknown[] = Array.isArray(rawM15.precipitation) ? rawM15.precipitation : [];
+      const m15Rain: unknown[] = Array.isArray(rawM15.rain) ? rawM15.rain : [];
+      const m15Snow: unknown[] = Array.isArray(rawM15.snowfall) ? rawM15.snowfall : [];
+      const m15Code: unknown[] = Array.isArray(rawM15.weather_code) ? rawM15.weather_code : [];
 
       const minutely15: Minutely15Point[] = m15Times.slice(0, 24).map((time, i) => ({
         time,
-        precipMm: m15Precip[i] ?? 0,
-        rainMm: m15Rain[i] ?? 0,
-        snowCm: m15Snow[i] ?? 0,
-        weatherCode: m15Code[i] ?? 0,
+        precipMm: finiteOr(m15Precip[i], 0),
+        rainMm: finiteOr(m15Rain[i], 0),
+        snowCm: finiteOr(m15Snow[i], 0),
+        weatherCode: finiteOr(m15Code[i], 0),
       }));
 
-      const steerSpd = om.hourly?.wind_speed_700hPa?.[0];
-      const steerDir = om.hourly?.wind_direction_700hPa?.[0];
+      const rawHourly =
+        om?.hourly && typeof om.hourly === 'object'
+          ? (om.hourly as Record<string, unknown>)
+          : {};
+      const steerSpd = Array.isArray(rawHourly.wind_speed_700hPa)
+        ? rawHourly.wind_speed_700hPa[0]
+        : undefined;
+      const steerDir = Array.isArray(rawHourly.wind_direction_700hPa)
+        ? rawHourly.wind_direction_700hPa[0]
+        : undefined;
 
+      const tempC = finiteOr(rawCur.temperature_2m, 0);
       const snapshot: LightweightPlaceWeather = {
         lat,
         lon,
-        temperatureC: om.current.temperature_2m ?? 0,
-        apparentTempC: om.current.apparent_temperature ?? om.current.temperature_2m ?? 0,
-        windGustKmh: om.current.wind_gusts_10m ?? 0,
-        precipMm: om.current.precipitation ?? 0,
-        weatherCode: om.current.weather_code ?? 0,
-        isDay: Boolean(om.current.is_day),
+        temperatureC: tempC,
+        apparentTempC: finiteOr(rawCur.apparent_temperature, tempC),
+        windGustKmh: finiteOr(rawCur.wind_gusts_10m, 0),
+        precipMm: finiteOr(rawCur.precipitation, 0),
+        weatherCode: finiteOr(rawCur.weather_code, 0),
+        isDay: Boolean(rawCur.is_day),
         steeringWindKmh:
           typeof steerSpd === 'number' && Number.isFinite(steerSpd) ? steerSpd : undefined,
         steeringWindFromDeg:
@@ -692,16 +861,19 @@ async function fetchLightweightWeather(
         minutely15,
         fetchedAtMs: Date.now(),
       };
-      forecastCache.set(key, snapshot);
+      forecastBackoffUntil.delete(key);
+      setForecastCache(key, snapshot);
       return snapshot;
     } catch {
       return cached ?? null;
     } finally {
-      forecastInflight.delete(key);
+      if (forecastInflight.get(key)?.token === token) {
+        forecastInflight.delete(key);
+      }
     }
   })();
 
-  forecastInflight.set(key, task);
+  forecastInflight.set(key, { token, promise: task, signal });
   return task;
 }
 
@@ -714,7 +886,13 @@ export function buildWatchedPlaces(
   savedLocations: SavedLocation[],
 ): WatchedPlaceInput[] {
   const out: WatchedPlaceInput[] = [];
-  if (userLocation) {
+  if (
+    userLocation &&
+    Number.isFinite(userLocation.lat) &&
+    Number.isFinite(userLocation.lon) &&
+    Math.abs(userLocation.lat) <= 90 &&
+    Math.abs(userLocation.lon) <= 180
+  ) {
     const matchedSaved = savedLocations.find(
       (s) =>
         Math.abs(s.lat - userLocation.lat) < 0.045 &&
@@ -729,6 +907,7 @@ export function buildWatchedPlaces(
     });
   }
   for (const s of savedLocations) {
+    if (!Number.isFinite(s.lat) || !Number.isFinite(s.lon)) continue;
     if (out.some((o) => o.id === s.id)) continue;
     out.push({
       id: s.id,

@@ -1,4 +1,5 @@
 import {
+  createEmptyIsobarBundle,
   generateIsobarsFromGrid,
   type IsobarFieldInput,
   type IsobarGeoJsonBundle,
@@ -12,11 +13,22 @@ export interface IsobarWorkerRequest {
 export interface IsobarWorkerResponse {
   requestId: number;
   bundle: IsobarGeoJsonBundle;
+  error?: string;
 }
 
 self.onmessage = (ev: MessageEvent<IsobarWorkerRequest>) => {
-  const { requestId, input } = ev.data;
-  const bundle = generateIsobarsFromGrid(input);
-  const res: IsobarWorkerResponse = { requestId, bundle };
-  (self as unknown as Worker).postMessage(res);
+  const data = ev.data;
+  if (!data || typeof data.requestId !== 'number') return;
+  try {
+    const bundle = generateIsobarsFromGrid(data.input);
+    const res: IsobarWorkerResponse = { requestId: data.requestId, bundle };
+    (self as unknown as Worker).postMessage(res);
+  } catch (err) {
+    const res: IsobarWorkerResponse = {
+      requestId: data.requestId,
+      bundle: createEmptyIsobarBundle(),
+      error: err instanceof Error ? err.message : 'Isobar computation failed',
+    };
+    (self as unknown as Worker).postMessage(res);
+  }
 };

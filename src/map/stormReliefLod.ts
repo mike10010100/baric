@@ -37,9 +37,11 @@ export interface ViewportLodInput {
  * so high-pitch 3D Globe corners never clip while pitch sweeps stay completely glitch-free.
  */
 export function computeSmoothPitchMarginDeg(zoom: number, pitch: number): number {
-  const pitchT = Math.max(0, Math.min(1, (pitch - 15) / 50));
+  const safeZoom = Number.isFinite(zoom) ? zoom : 4;
+  const safePitch = Number.isFinite(pitch) ? pitch : 0;
+  const pitchT = Math.max(0, Math.min(1, (safePitch - 15) / 50));
   const pitchFactor = 0.32 + pitchT * 0.28; // smoothly 0.32 -> 0.60 across 15°..65°
-  return Math.max(2.2, (360 / 2 ** Math.max(2, Math.floor(zoom))) * pitchFactor);
+  return Math.max(2.2, (360 / 2 ** Math.max(2, Math.floor(safeZoom))) * pitchFactor);
 }
 
 /**
@@ -49,7 +51,8 @@ export function computeSmoothPitchMarginDeg(zoom: number, pitch: number): number
  * pops across LOD boundaries).
  */
 export function computeWorldSmoothMerc(zoom: number): number {
-  return (1 / 2 ** zoom) * 0.0155;
+  const safeZoom = Number.isFinite(zoom) ? Math.max(0, Math.min(22, zoom)) : 4;
+  return (1 / 2 ** safeZoom) * 0.0155;
 }
 
 /**
@@ -72,14 +75,30 @@ export function computeWorldSmoothMerc(zoom: number): number {
  */
 export function selectStableLodTiles(input: ViewportLodInput): LodTileCoord[] {
   const { cached, zoom, pitch, bounds, center, maxTiles = 96 } = input;
-  if (cached.length === 0) return [];
+  if (
+    cached.length === 0 ||
+    maxTiles <= 0 ||
+    !Number.isFinite(zoom) ||
+    !Number.isFinite(pitch) ||
+    !Number.isFinite(bounds.west) ||
+    !Number.isFinite(bounds.east) ||
+    !Number.isFinite(bounds.south) ||
+    !Number.isFinite(bounds.north) ||
+    !Number.isFinite(center.lat) ||
+    !Number.isFinite(center.lng)
+  ) {
+    return [];
+  }
 
   const fullWrap = bounds.east - bounds.west >= 355;
   const degMargin = computeSmoothPitchMarginDeg(zoom, pitch);
   const north = Math.min(84.8, bounds.north + degMargin);
   const south = Math.max(-84.8, bounds.south - degMargin);
-  const west = fullWrap ? -180 : Math.max(-180, bounds.west - degMargin);
-  const east = fullWrap ? 180 : Math.min(180, bounds.east + degMargin);
+  const rawWest = bounds.west - degMargin;
+  const rawEast = bounds.east + degMargin;
+  const wrapShift = rawWest < -180 ? 360 : rawEast > 180 ? -360 : 0;
+  const west = fullWrap ? -180 : Math.max(-180, rawWest);
+  const east = fullWrap ? 180 : Math.min(180, rawEast);
 
   const tileIntersectsViewport = (z: number, x: number, y: number): boolean => {
     const n = 2 ** z;
@@ -89,7 +108,13 @@ export function selectStableLodTiles(input: ViewportLodInput): LodTileCoord[] {
     const tSouth = (Math.atan(Math.sinh(Math.PI * (1 - (2 * (y + 1)) / n))) * 180) / Math.PI;
     if (tSouth > north || tNorth < south) return false;
     if (fullWrap) return true;
-    return tEast >= west && tWest <= east;
+    if (tEast >= west && tWest <= east) return true;
+    if (wrapShift !== 0) {
+      const w2 = rawWest + wrapShift;
+      const e2 = rawEast + wrapShift;
+      return tEast >= w2 && tWest <= e2;
+    }
+    return false;
   };
 
   // Match MapLibre's tileSize: 1024 native center zoom & foreground ceiling
@@ -106,7 +131,18 @@ export function selectStableLodTiles(input: ViewportLodInput): LodTileCoord[] {
 
   for (let i = 0; i < cached.length; i++) {
     const t = cached[i];
-    if (t.z > maxAllowedZ || t.z < minAllowedZ) continue;
+    if (!Number.isInteger(t.z) || t.z > maxAllowedZ || t.z < minAllowedZ) continue;
+    const maxCoord = 1 << t.z;
+    if (
+      !Number.isInteger(t.x) ||
+      !Number.isInteger(t.y) ||
+      t.x < 0 ||
+      t.y < 0 ||
+      t.x >= maxCoord ||
+      t.y >= maxCoord
+    ) {
+      continue;
+    }
     const k = tileKey(t.z, t.x, t.y);
     const prev = cachedByKey.get(k);
     // Prefer non-empty entry if both 256/512 or US/CA presence entries collide
@@ -228,14 +264,19 @@ export function selectStableLodTiles(input: ViewportLodInput): LodTileCoord[] {
     emitSubtree(z, x, y, null);
   }
 
-  const cMercX = (center.lng + 180) / 360;
+  const wrappedLng = ((((center.lng + 180) % 360) + 360) % 360) - 180;
+  const cMercX = (wrappedLng + 180) / 360;
   const sinLat = Math.sin((Math.max(-85, Math.min(85, center.lat)) * Math.PI) / 180);
   const cMercY = 0.5 - (0.25 * Math.log((1 + sinLat) / (1 - sinLat))) / Math.PI;
   result.sort((a, b) => {
     const sa = 1 / 2 ** a.z;
     const sb = 1 / 2 ** b.z;
-    const da = Math.hypot((a.x + 0.5) * sa - cMercX, (a.y + 0.5) * sa - cMercY);
-    const db = Math.hypot((b.x + 0.5) * sb - cMercX, (b.y + 0.5) * sb - cMercY);
+    let dxa = Math.abs((a.x + 0.5) * sa - cMercX);
+    if (dxa > 0.5) dxa = 1 - dxa;
+    let dxb = Math.abs((b.x + 0.5) * sb - cMercX);
+    if (dxb > 0.5) dxb = 1 - dxb;
+    const da = Math.hypot(dxa, (a.y + 0.5) * sa - cMercY);
+    const db = Math.hypot(dxb, (b.y + 0.5) * sb - cMercY);
     return da - db;
   });
   if (result.length > maxTiles) {

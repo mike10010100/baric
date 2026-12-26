@@ -77,6 +77,8 @@ interface ActiveSession {
   urgentKeys: Set<string>;
 }
 
+const SCAN_FETCH_TIMEOUT_MS = 45_000;
+
 let activeSession: ActiveSession | null = null;
 let bgPaused = false;
 let resumeResolvers: Array<() => void> = [];
@@ -92,12 +94,17 @@ function waitUntilResumedOrUrgent(session: ActiveSession): Promise<void> {
     return Promise.resolve();
   }
   return new Promise((resolve) => {
-    const onAbort = () => resolve();
-    session.controller.signal.addEventListener('abort', onAbort, { once: true });
-    resumeResolvers.push(() => {
+    const waiter = () => {
       session.controller.signal.removeEventListener('abort', onAbort);
       resolve();
-    });
+    };
+    const onAbort = () => {
+      const idx = resumeResolvers.indexOf(waiter);
+      if (idx >= 0) resumeResolvers.splice(idx, 1);
+      resolve();
+    };
+    session.controller.signal.addEventListener('abort', onAbort, { once: true });
+    resumeResolvers.push(waiter);
   });
 }
 
@@ -113,26 +120,43 @@ async function fetchScanBuffer(
   scan: Level2ScanRef,
   signal: AbortSignal,
 ): Promise<ArrayBuffer> {
-  const res = await fetch(scan.url, { mode: 'cors', signal });
-  if (!res.ok) {
-    throw new Error(`Failed downloading scan (${res.status})`);
+  const controller = new AbortController();
+  const onOuterAbort = () => controller.abort(signal.reason);
+  if (signal.aborted) {
+    controller.abort(signal.reason);
+  } else {
+    signal.addEventListener('abort', onOuterAbort, { once: true });
   }
-  return res.arrayBuffer();
+  const timer = setTimeout(
+    () => controller.abort(new DOMException('Scan download timeout', 'TimeoutError')),
+    SCAN_FETCH_TIMEOUT_MS,
+  );
+  try {
+    const res = await fetch(scan.url, { mode: 'cors', signal: controller.signal });
+    if (!res.ok) {
+      throw new Error(`Failed downloading scan (${res.status})`);
+    }
+    return await res.arrayBuffer();
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener('abort', onOuterAbort);
+  }
 }
 
 function collectTransferables(volume: Level2Volume): Transferable[] {
-  const transferables: Transferable[] = [];
+  const seen = new Set<ArrayBuffer>();
   for (const tilt of volume.tilts) {
-    transferables.push(tilt.azimuths.buffer);
+    seen.add(tilt.azimuths.buffer as ArrayBuffer);
     for (const slice of Object.values(tilt.moments)) {
-      if (slice) transferables.push(slice.raw.buffer);
+      if (slice) seen.add(slice.raw.buffer as ArrayBuffer);
     }
   }
-  return transferables;
+  return Array.from(seen);
 }
 
 self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
   const msg = event.data;
+  if (!msg || typeof msg !== 'object') return;
 
   if (msg.type === 'cancel') {
     cancelActiveSession();
@@ -176,6 +200,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
   };
   activeSession = session;
 
+  const prefetched = new Map<string, Promise<ArrayBuffer>>();
   try {
     post({
       type: 'progress',
@@ -213,7 +238,6 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
 
     // 1-ahead fetch pipeline: while JS decodes BZip2 + Msg31 for scan N, the browser
     // network thread downloads scan N-1 (strictly 1 active HTTP download at a time!).
-    const prefetched = new Map<string, Promise<ArrayBuffer>>();
     let decodedCount = cachedSet.size;
     let isFirstPending = !cachedSet.has(initialScan.key);
 
@@ -339,6 +363,11 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
     if (controller.signal.aborted) return;
     const message = err instanceof Error ? err.message : 'Unknown NEXRAD decode error';
     post({ type: 'error', requestId, message });
+  } finally {
+    prefetched.clear();
+    if (activeSession === session) {
+      activeSession = null;
+    }
   }
 };
 

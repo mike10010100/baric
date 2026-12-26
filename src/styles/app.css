@@ -803,12 +803,6 @@ select:focus-visible {
 }
 
 /* Shareable Link Copy Button + Live Region Bubble (modern-web-guidance/copy-button) */
-.share-copy-wrap {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-}
-
 .share-btn {
   min-inline-size: 34px;
   min-block-size: 34px;
@@ -2711,17 +2705,6 @@ input[type="range"].baric-range:focus-visible {
   border: 1px solid rgba(255, 255, 255, 0.12);
 }
 
-.snow-bar {
-  width: 72px;
-  flex-shrink: 0;
-}
-
-.legend-sep {
-  width: 1px;
-  height: 14px;
-  background: var(--border);
-}
-
 .legend-ticks {
   position: relative;
   height: 12px;
@@ -4154,10 +4137,6 @@ input[type="range"].baric-range:focus-visible {
     right: calc(10px + env(safe-area-inset-right, 0px)) !important;
     min-width: 0;
     width: auto;
-  }
-
-  .hide-sm {
-    display: none;
   }
 
   .pro-dock {

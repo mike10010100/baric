@@ -327,14 +327,17 @@ export function SplitRadarPane(props: SplitRadarPaneProps) {
     map.on('move', () => {
       if (syncBus.lock === 'primary') return;
       syncBus.lock = 'secondary';
-      const c = map.getCenter();
-      syncBus.syncFromSecondary?.({
-        center: [c.lng, c.lat],
-        zoom: map.getZoom(),
-        bearing: map.getBearing(),
-        pitch: map.getPitch(),
-      });
-      syncBus.lock = null;
+      try {
+        const c = map.getCenter();
+        syncBus.syncFromSecondary?.({
+          center: [c.lng, c.lat],
+          zoom: map.getZoom(),
+          bearing: map.getBearing(),
+          pitch: map.getPitch(),
+        });
+      } finally {
+        syncBus.lock = null;
+      }
     });
 
     // 60 FPS lockstep polar loop playhead tick from Primary
@@ -356,10 +359,10 @@ export function SplitRadarPane(props: SplitRadarPaneProps) {
       el.style.opacity = '1';
     };
 
-    // Click to place RHI cross-section points on Pane 2 as well
+    // Click to place RHI cross-section points on Pane 2 as well (only while picking endpoints)
     map.on('click', (e) => {
       const cur = latestRef.current;
-      if (cur.rhiMode) {
+      if (cur.rhiMode && !cur.rhiBaseline) {
         cur.onRhiClick({ lat: e.lngLat.lat, lon: e.lngLat.lng });
       }
     });
@@ -439,6 +442,7 @@ export function SplitRadarPane(props: SplitRadarPaneProps) {
     const map = mapRef.current;
     if (!map) return;
     let cancelled = false;
+    let activeStyleListener: (() => void) | null = null;
     styleReadyRef.current = false;
 
     loadBasemapStyle(theme, basemap)
@@ -572,6 +576,7 @@ export function SplitRadarPane(props: SplitRadarPaneProps) {
           );
         };
 
+        activeStyleListener = onStyleReady;
         map.once('style.load', onStyleReady);
         map.setStyle(style);
         if (map.isStyleLoaded()) onStyleReady();
@@ -580,6 +585,9 @@ export function SplitRadarPane(props: SplitRadarPaneProps) {
 
     return () => {
       cancelled = true;
+      if (activeStyleListener && mapRef.current) {
+        mapRef.current.off('style.load', activeStyleListener);
+      }
     };
   }, [theme, basemap]);
 

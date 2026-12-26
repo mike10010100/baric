@@ -22,6 +22,14 @@ export function applyStormRelativeVelocity(
   azimuthDeg: number,
   stormMotion: StormMotionVector,
 ): number {
+  if (
+    !Number.isFinite(velMs) ||
+    !Number.isFinite(azimuthDeg) ||
+    !Number.isFinite(stormMotion.speedKt) ||
+    !Number.isFinite(stormMotion.fromDeg)
+  ) {
+    return velMs;
+  }
   const speedMs = stormMotion.speedKt * KT_TO_MS;
   const motionToRad = ((stormMotion.fromDeg + 180) % 360) * DEG2RAD;
   const azRad = azimuthDeg * DEG2RAD;
@@ -45,6 +53,14 @@ export function geoToPolar(
   targetLat: number,
   targetLon: number,
 ): { rangeM: number; azimuthDeg: number } {
+  if (
+    !Number.isFinite(siteLat) ||
+    !Number.isFinite(siteLon) ||
+    !Number.isFinite(targetLat) ||
+    !Number.isFinite(targetLon)
+  ) {
+    return { rangeM: 0, azimuthDeg: 0 };
+  }
   const phi1 = siteLat * DEG2RAD;
   const phi2 = targetLat * DEG2RAD;
   const dPhi = (targetLat - siteLat) * DEG2RAD;
@@ -52,9 +68,11 @@ export function geoToPolar(
 
   const sinDPhi = Math.sin(dPhi * 0.5);
   const sinDLambda = Math.sin(dLambda * 0.5);
-  const a =
-    sinDPhi * sinDPhi + Math.cos(phi1) * Math.cos(phi2) * sinDLambda * sinDLambda;
-  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(Math.max(0, 1 - a)));
+  const a = Math.max(
+    0,
+    Math.min(1, sinDPhi * sinDPhi + Math.cos(phi1) * Math.cos(phi2) * sinDLambda * sinDLambda),
+  );
+  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
   const rangeM = EARTH_RADIUS_M * c;
 
   const y = Math.sin(dLambda) * Math.cos(phi2);
@@ -74,17 +92,18 @@ export function computeBeamHeightM(
   elevationDeg: number,
   siteElevationM: number,
 ): number {
+  const safeElevM = Number.isFinite(siteElevationM) ? siteElevationM : 0;
+  if (!Number.isFinite(slantRangeM) || !Number.isFinite(elevationDeg) || slantRangeM <= 0) {
+    return safeElevM;
+  }
   const theta = elevationDeg * DEG2RAD;
   const re = EFFECTIVE_EARTH_RADIUS_M;
-  const h =
-    Math.sqrt(
-      slantRangeM * slantRangeM +
-        re * re +
-        2 * slantRangeM * re * Math.sin(theta),
-    ) -
-    re +
-    siteElevationM;
-  return Math.max(siteElevationM, h);
+  const radicand = Math.max(
+    0,
+    slantRangeM * slantRangeM + re * re + 2 * slantRangeM * re * Math.sin(theta),
+  );
+  const h = Math.sqrt(radicand) - re + safeElevM;
+  return Math.max(safeElevM, h);
 }
 
 /**
@@ -99,6 +118,16 @@ export function samplePolarTilt(
   targetLat: number,
   targetLon: number,
 ): PolarSample | null {
+  if (
+    !Number.isFinite(siteLat) ||
+    !Number.isFinite(siteLon) ||
+    !Number.isFinite(targetLat) ||
+    !Number.isFinite(targetLon) ||
+    slice.gateSizeM <= 0 ||
+    slice.gateCount <= 0
+  ) {
+    return null;
+  }
   const { rangeM, azimuthDeg } = geoToPolar(siteLat, siteLon, targetLat, targetLon);
   const maxRangeM = slice.firstGateM + slice.gateCount * slice.gateSizeM;
   if (rangeM > maxRangeM) return null;
@@ -107,7 +136,9 @@ export function samplePolarTilt(
   const beamHeightFt = beamHeightM * 3.28084;
 
   const gateIdx = Math.floor((rangeM - slice.firstGateM) / slice.gateSizeM);
-  if (gateIdx < 0 || gateIdx >= slice.gateCount) {
+  const az = tilt.azimuths;
+  const n = az.length;
+  if (gateIdx < 0 || gateIdx >= slice.gateCount || n === 0) {
     return {
       rangeKm: rangeM / 1000,
       azimuthDeg,
@@ -116,10 +147,6 @@ export function samplePolarTilt(
       value: null,
     };
   }
-
-  // Binary search sorted azimuths
-  const az = tilt.azimuths;
-  const n = az.length;
   let lo = 0;
   let hi = n - 1;
   while (lo < hi) {
@@ -160,20 +187,25 @@ export function buildRangeRingsGeoJson(
   siteLon: number,
   radiiKm: number[] = [50, 100, 150, 230],
 ): GeoJSON.FeatureCollection {
+  if (!Number.isFinite(siteLat) || !Number.isFinite(siteLon)) {
+    return { type: 'FeatureCollection', features: [] };
+  }
   const features: GeoJSON.Feature[] = [];
   const latRad = siteLat * DEG2RAD;
   const lonRad = siteLon * DEG2RAD;
 
   for (const rKm of radiiKm) {
+    if (!Number.isFinite(rKm) || rKm <= 0) continue;
     const d = (rKm * 1000) / EARTH_RADIUS_M;
     const coords: [number, number][] = [];
     const steps = 96;
     for (let i = 0; i <= steps; i++) {
       const brng = (i / steps) * 2 * Math.PI;
-      const lat2 = Math.asin(
-        Math.sin(latRad) * Math.cos(d) +
-          Math.cos(latRad) * Math.sin(d) * Math.cos(brng),
+      const sinLat2 = Math.max(
+        -1,
+        Math.min(1, Math.sin(latRad) * Math.cos(d) + Math.cos(latRad) * Math.sin(d) * Math.cos(brng)),
       );
+      const lat2 = Math.asin(sinLat2);
       const lon2 =
         lonRad +
         Math.atan2(

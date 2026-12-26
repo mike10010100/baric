@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import {
   ChevronLeft,
   ChevronRight,
@@ -54,6 +54,11 @@ interface TimelineDockProps {
   onChangeLevel2Index: (idx: number) => void;
 }
 
+const LOCAL_TIME_FMT = new Intl.DateTimeFormat(undefined, {
+  hour: 'numeric',
+  minute: '2-digit',
+});
+
 export function TimelineDock(props: TimelineDockProps) {
   const {
     frames,
@@ -97,7 +102,7 @@ export function TimelineDock(props: TimelineDockProps) {
     : activeIndex;
   const activeFrame = frames[activeIndex];
   const activeL2Scan = useLevel2Timeline ? level2Scans[currentIdx] : null;
-  const l2ReadySet = new Set(level2ReadyIndices);
+  const l2ReadySet = useMemo(() => new Set(level2ReadyIndices), [level2ReadyIndices]);
 
   useEffect(() => {
     const el = sliderRef.current;
@@ -111,11 +116,12 @@ export function TimelineDock(props: TimelineDockProps) {
     ? getMomentColorSpec(selectedMoment, palette)
     : null;
   const paletteMeta = RADAR_PALETTES[palette];
-  const displayTs = useLevel2Timeline
+  const rawDisplayTs = useLevel2Timeline
     ? activeL2Scan?.timestampMs ?? singleSiteTimestampMs ?? Date.now()
     : isSingleWsr && singleSiteTimestampMs
       ? singleSiteTimestampMs
       : activeFrame?.timestampMs ?? Date.now();
+  const displayTs = Number.isFinite(rawDisplayTs) ? rawDisplayTs : Date.now();
 
   const minsDelta = Math.max(0, Math.round((Date.now() - displayTs) / 60000));
   const isForecastFrame = !isSingleWsr && activeFrame != null && activeFrame.kind !== 'observed';
@@ -204,11 +210,11 @@ export function TimelineDock(props: TimelineDockProps) {
             }
           >
             {isBuffering && (useLevel2Timeline ? level2ReadyIndices.length < 2 : readyCount < 3) ? (
-              <Loader2 size={16} className="spin" />
+              <Loader2 size={16} className="spin" aria-hidden="true" />
             ) : isPlaying ? (
-              <Pause size={16} />
+              <Pause size={16} aria-hidden="true" />
             ) : (
-              <Play size={16} />
+              <Play size={16} aria-hidden="true" />
             )}
           </button>
 
@@ -221,7 +227,7 @@ export function TimelineDock(props: TimelineDockProps) {
             aria-label={useLevel2Timeline ? 'Previous Level II scan' : 'Previous radar frame'}
             title="Step back (←)"
           >
-            <ChevronLeft size={16} />
+            <ChevronLeft size={16} aria-hidden="true" />
           </button>
 
           <button
@@ -233,7 +239,7 @@ export function TimelineDock(props: TimelineDockProps) {
             aria-label={useLevel2Timeline ? 'Next Level II scan' : 'Next radar frame'}
             title="Step forward (→)"
           >
-            <ChevronRight size={16} />
+            <ChevronRight size={16} aria-hidden="true" />
           </button>
         </div>
 
@@ -294,12 +300,7 @@ export function TimelineDock(props: TimelineDockProps) {
         <div className="time-meta">
           <div className="time-info-stack">
             <div className="time-readout">
-              <span className="time-local">
-                {new Intl.DateTimeFormat(undefined, {
-                  hour: 'numeric',
-                  minute: '2-digit',
-                }).format(new Date(displayTs))}
-              </span>
+              <span className="time-local">{LOCAL_TIME_FMT.format(new Date(displayTs))}</span>
               <span className="time-utc">{formatUtcTime(displayTs)}</span>
             </div>
             <div className="timeline-status-slot">
@@ -335,7 +336,7 @@ export function TimelineDock(props: TimelineDockProps) {
                 )
               ) : isBuffering ? (
                 <span className="buffer-pill" title="Buffering historical radar frames">
-                  <Loader2 size={10} className="spin" />
+                  <Loader2 size={10} className="spin" aria-hidden="true" />
                   {readyCount}/{frames.length}
                 </span>
               ) : isForecastFrame && activeFrame?.kind === 'nowcast' && activeFrame.hrrrBlendWeight ? (

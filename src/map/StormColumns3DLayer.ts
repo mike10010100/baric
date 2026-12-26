@@ -5,8 +5,10 @@ import type { ResolvedTheme, StormCellAttribute } from '../types/radar';
 import {
   buildProjectionVertexSource,
   getProjectionUniformLocations,
-  linkProgramStrict,
+  resetCustomLayerGlState,
+  safeLinkProgram,
   uploadProjectionUniforms,
+  withSavedSetupGlState,
   type ProjectionUniformLocations,
 } from './projectionUniforms';
 
@@ -20,7 +22,6 @@ in vec3 a_pos;    // (mercX, mercY, elevM)
 in vec4 a_color;  // (r, g, b, alpha)
 in vec3 a_meta;   // (vNorm [0..1], kind [0..3], phase)
 
-uniform float u_time;
 uniform float u_pitchBlend;
 
 out vec4 v_color;
@@ -119,6 +120,7 @@ void main() {
 
 interface ColumnsProgramBundle {
   program: WebGLProgram;
+  vao: WebGLVertexArrayObject | null;
   projLocs: ProjectionUniformLocations;
   aPos: number;
   aColor: number;
@@ -131,20 +133,48 @@ interface ColumnsProgramBundle {
 function buildColumnsProgram(
   gl: WebGL2RenderingContext,
   shaderData: maplibregl.CustomRenderMethodInput['shaderData'],
-): ColumnsProgramBundle {
+  vbo: WebGLBuffer,
+): ColumnsProgramBundle | null {
   const vs = buildProjectionVertexSource(shaderData, COLUMNS_VERTEX_BODY);
-  const program = linkProgramStrict(
+  const program = safeLinkProgram(
     gl,
     vs,
     COLUMNS_FRAGMENT_300,
     `StormColumns3D:${shaderData.variantName}`,
   );
+  if (!program) return null;
+
+  const aPos = gl.getAttribLocation(program, 'a_pos');
+  const aColor = gl.getAttribLocation(program, 'a_color');
+  const aMeta = gl.getAttribLocation(program, 'a_meta');
+  const vao = gl.createVertexArray();
+  if (vao) {
+    const stride = FLOATS_PER_VERT * 4;
+    gl.bindVertexArray(vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+    if (aPos >= 0) {
+      gl.enableVertexAttribArray(aPos);
+      gl.vertexAttribPointer(aPos, 3, gl.FLOAT, false, stride, 0);
+    }
+    if (aColor >= 0) {
+      gl.enableVertexAttribArray(aColor);
+      gl.vertexAttribPointer(aColor, 4, gl.FLOAT, false, stride, 12);
+    }
+    if (aMeta >= 0) {
+      gl.enableVertexAttribArray(aMeta);
+      gl.vertexAttribPointer(aMeta, 3, gl.FLOAT, false, stride, 28);
+    }
+    gl.bindVertexArray(null);
+    gl.bindBuffer(gl.ARRAY_BUFFER, null);
+  }
+
   return {
     program,
+    vao,
     projLocs: getProjectionUniformLocations(gl, program),
-    aPos: gl.getAttribLocation(program, 'a_pos'),
-    aColor: gl.getAttribLocation(program, 'a_color'),
-    aMeta: gl.getAttribLocation(program, 'a_meta'),
+    aPos,
+    aColor,
+    aMeta,
     uTime: gl.getUniformLocation(program, 'u_time'),
     uPitchBlend: gl.getUniformLocation(program, 'u_pitchBlend'),
     uIsDark: gl.getUniformLocation(program, 'u_isDark'),
@@ -163,6 +193,7 @@ function hexToRgbNorm(hex: string): [number, number, number] {
   const clean = hex.startsWith('#') ? hex.slice(1) : hex;
   if (clean.length !== 6) return [0.22, 0.74, 0.97];
   const n = parseInt(clean, 16);
+  if (Number.isNaN(n)) return [0.22, 0.74, 0.97];
   return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255];
 }
 
@@ -193,10 +224,11 @@ export class StormColumns3DLayer implements maplibregl.CustomLayerInterface {
   readonly renderingMode = '3d' as const;
 
   private map: maplibregl.Map | null = null;
+  private gl: WebGL2RenderingContext | null = null;
   private programs = new Map<string, ColumnsProgramBundle>();
   private vbo: WebGLBuffer | null = null;
   private vboCapacityFloats = 0;
-  private scratch = new Float32Array(65536);
+  private scratch = new Float32Array(0);
   private reducedMotion = false;
   private startMs = performance.now();
 
@@ -223,28 +255,52 @@ export class StormColumns3DLayer implements maplibregl.CustomLayerInterface {
     this.map?.triggerRepaint();
   }
 
-  onAdd(map: maplibregl.Map, gl: WebGL2RenderingContext): void {
-    this.map = map;
+  private disposeGlResources(gl: WebGL2RenderingContext): void {
+    if (!gl.isContextLost()) {
+      for (const b of this.programs.values()) {
+        if (b.vao) gl.deleteVertexArray(b.vao);
+        gl.deleteProgram(b.program);
+      }
+      if (this.vbo) gl.deleteBuffer(this.vbo);
+    }
     this.programs.clear();
-    this.vbo = gl.createBuffer();
+    this.vbo = null;
     this.vboCapacityFloats = 0;
   }
 
+  onAdd(map: maplibregl.Map, gl: WebGL2RenderingContext): void {
+    if (this.gl === gl) {
+      this.disposeGlResources(gl);
+    } else {
+      this.programs.clear();
+      this.vbo = null;
+      this.vboCapacityFloats = 0;
+    }
+    this.map = map;
+    this.gl = gl;
+    if (gl.isContextLost()) return;
+    withSavedSetupGlState(gl, () => {
+      this.vbo = gl.createBuffer();
+      this.vboCapacityFloats = 0;
+    });
+  }
+
   onRemove(_map: maplibregl.Map, gl: WebGL2RenderingContext): void {
-    for (const b of this.programs.values()) gl.deleteProgram(b.program);
-    this.programs.clear();
-    if (this.vbo) gl.deleteBuffer(this.vbo);
-    this.vbo = null;
+    this.disposeGlResources(gl);
+    this.scratch = new Float32Array(0);
+    this.gl = null;
     this.map = null;
   }
 
   private getOrCompileProgram(
     gl: WebGL2RenderingContext,
     shaderData: maplibregl.CustomRenderMethodInput['shaderData'],
-  ): ColumnsProgramBundle {
+  ): ColumnsProgramBundle | null {
+    if (!this.vbo) return null;
     const existing = this.programs.get(shaderData.variantName);
     if (existing) return existing;
-    const bundle = buildColumnsProgram(gl, shaderData);
+    const bundle = buildColumnsProgram(gl, shaderData, this.vbo);
+    if (!bundle) return null;
     this.programs.set(shaderData.variantName, bundle);
     return bundle;
   }
@@ -265,7 +321,7 @@ export class StormColumns3DLayer implements maplibregl.CustomLayerInterface {
     args: maplibregl.CustomRenderMethodInput,
   ): void {
     const cfg = this.config;
-    if (!cfg.view3D || !this.vbo || !this.map) return;
+    if (!cfg.view3D || !this.vbo || !this.map || gl.isContextLost()) return;
 
     const showCells = cfg.stormTracksEnabled && cfg.cells.length > 0;
     const showFlashes = cfg.lightningEnabled && cfg.flashes.length > 0;
@@ -399,6 +455,8 @@ export class StormColumns3DLayer implements maplibregl.CustomLayerInterface {
       for (let i = 0; i < cfg.cells.length; i++) {
         const cell = cfg.cells[i];
         if (
+          !Number.isFinite(cell.lat) ||
+          !Number.isFinite(cell.lon) ||
           cell.lat < south ||
           cell.lat > north ||
           cell.lon < west ||
@@ -473,7 +531,15 @@ export class StormColumns3DLayer implements maplibregl.CustomLayerInterface {
 
       for (let i = 0; i < cfg.flashes.length; i++) {
         const fl = cfg.flashes[i];
-        if (fl.lat < south || fl.lat > north || fl.lon < west || fl.lon > east) {
+        if (
+          !Number.isFinite(fl.lat) ||
+          !Number.isFinite(fl.lon) ||
+          !Number.isFinite(fl.intensity) ||
+          fl.lat < south ||
+          fl.lat > north ||
+          fl.lon < west ||
+          fl.lon > east
+        ) {
           continue;
         }
         const [mx, my] = lngLatToMercator(fl.lon, fl.lat);
@@ -502,45 +568,61 @@ export class StormColumns3DLayer implements maplibregl.CustomLayerInterface {
     if (vertCount === 0) return;
 
     const bundle = this.getOrCompileProgram(gl, args.shaderData);
+    if (!bundle) return;
     const elapsedSec = this.reducedMotion ? 0 : (performance.now() - this.startMs) / 1000;
 
-    gl.useProgram(bundle.program);
-    gl.disable(gl.STENCIL_TEST);
-    gl.disable(gl.CULL_FACE);
-    gl.enable(gl.DEPTH_TEST);
-    gl.depthFunc(gl.LEQUAL);
-    gl.depthMask(false);
-    gl.colorMask(true, true, true, true);
-    gl.enable(gl.BLEND);
-    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    try {
+      gl.useProgram(bundle.program);
+      gl.disable(gl.STENCIL_TEST);
+      gl.disable(gl.CULL_FACE);
+      gl.enable(gl.DEPTH_TEST);
+      gl.depthFunc(gl.LEQUAL);
+      gl.depthMask(false);
+      gl.colorMask(true, true, true, true);
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
 
-    uploadProjectionUniforms(gl, bundle.projLocs, proj);
-    gl.uniform1f(bundle.uTime, elapsedSec);
-    gl.uniform1f(bundle.uPitchBlend, pitchBlend);
-    gl.uniform1f(bundle.uIsDark, cfg.theme === 'dark' ? 1.0 : 0.0);
+      uploadProjectionUniforms(gl, bundle.projLocs, proj);
+      gl.uniform1f(bundle.uTime, elapsedSec);
+      gl.uniform1f(bundle.uPitchBlend, pitchBlend);
+      gl.uniform1f(bundle.uIsDark, cfg.theme === 'dark' ? 1.0 : 0.0);
 
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.vbo);
-    const slice = this.scratch.subarray(0, ptr);
-    if (ptr > this.vboCapacityFloats) {
-      this.vboCapacityFloats = Math.max(ptr, this.vboCapacityFloats * 2 || 65536);
-      gl.bufferData(gl.ARRAY_BUFFER, this.vboCapacityFloats * 4, gl.DYNAMIC_DRAW);
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.vbo);
+      const slice = this.scratch.subarray(0, ptr);
+      if (ptr > this.vboCapacityFloats) {
+        this.vboCapacityFloats = Math.max(ptr, this.vboCapacityFloats * 2 || 65536);
+        gl.bufferData(gl.ARRAY_BUFFER, this.vboCapacityFloats * 4, gl.DYNAMIC_DRAW);
+      }
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, slice);
+
+      if (bundle.vao) {
+        gl.bindVertexArray(bundle.vao);
+      } else {
+        const stride = FLOATS_PER_VERT * 4;
+        if (bundle.aPos >= 0) {
+          gl.enableVertexAttribArray(bundle.aPos);
+          gl.vertexAttribPointer(bundle.aPos, 3, gl.FLOAT, false, stride, 0);
+        }
+        if (bundle.aColor >= 0) {
+          gl.enableVertexAttribArray(bundle.aColor);
+          gl.vertexAttribPointer(bundle.aColor, 4, gl.FLOAT, false, stride, 12);
+        }
+        if (bundle.aMeta >= 0) {
+          gl.enableVertexAttribArray(bundle.aMeta);
+          gl.vertexAttribPointer(bundle.aMeta, 3, gl.FLOAT, false, stride, 28);
+        }
+      }
+
+      gl.drawArrays(gl.TRIANGLES, 0, vertCount);
+
+      if (!bundle.vao) {
+        if (bundle.aPos >= 0) gl.disableVertexAttribArray(bundle.aPos);
+        if (bundle.aColor >= 0) gl.disableVertexAttribArray(bundle.aColor);
+        if (bundle.aMeta >= 0) gl.disableVertexAttribArray(bundle.aMeta);
+      }
+    } finally {
+      resetCustomLayerGlState(gl);
     }
-    gl.bufferSubData(gl.ARRAY_BUFFER, 0, slice);
-
-    const stride = FLOATS_PER_VERT * 4;
-    gl.enableVertexAttribArray(bundle.aPos);
-    gl.vertexAttribPointer(bundle.aPos, 3, gl.FLOAT, false, stride, 0);
-    gl.enableVertexAttribArray(bundle.aColor);
-    gl.vertexAttribPointer(bundle.aColor, 4, gl.FLOAT, false, stride, 12);
-    gl.enableVertexAttribArray(bundle.aMeta);
-    gl.vertexAttribPointer(bundle.aMeta, 3, gl.FLOAT, false, stride, 28);
-
-    gl.drawArrays(gl.TRIANGLES, 0, vertCount);
-
-    gl.depthMask(true);
-    gl.disableVertexAttribArray(bundle.aPos);
-    gl.disableVertexAttribArray(bundle.aColor);
-    gl.disableVertexAttribArray(bundle.aMeta);
 
     if (needsPulse && !this.reducedMotion && !document.hidden) {
       this.map.triggerRepaint();

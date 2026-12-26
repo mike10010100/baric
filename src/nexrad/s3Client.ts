@@ -14,6 +14,16 @@ export interface Level2ScanRef {
 }
 
 const BUCKET_URL = 'https://unidata-nexrad-level2.s3.amazonaws.com';
+const S3_LIST_TIMEOUT_MS = 15_000;
+
+function decodeXmlEntities(raw: string): string {
+  return raw
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'");
+}
 
 function utcDatePrefix(date: Date, stationId: string): string {
   const yyyy = date.getUTCFullYear();
@@ -38,16 +48,26 @@ function parseS3ListXml(xml: string): Level2ScanRef[] {
 
   while ((match = itemRe.exec(xml)) !== null) {
     const body = match[1];
-    const key = body.match(/<Key>([^<]+)<\/Key>/)?.[1];
-    if (!key || key.endsWith('_MDM') || key.endsWith('.tar')) continue;
+    const rawKey = body.match(/<Key>([^<]+)<\/Key>/)?.[1];
+    const key = rawKey ? decodeXmlEntities(rawKey).trim() : '';
+    if (
+      !key ||
+      key.startsWith('/') ||
+      key.includes('..') ||
+      key.endsWith('_MDM') ||
+      key.endsWith('.tar')
+    ) {
+      continue;
+    }
 
     const sizeStr = body.match(/<Size>(\d+)<\/Size>/)?.[1] ?? '0';
     const modStr = body.match(/<LastModified>([^<]+)<\/LastModified>/)?.[1] ?? '';
     const size = parseInt(sizeStr, 10);
     // Filter tiny corrupt stubs
-    if (size < 50000) continue;
+    if (!Number.isFinite(size) || size < 50000) continue;
 
-    const lastModifiedMs = Date.parse(modStr) || Date.now();
+    const parsedMod = Date.parse(modStr);
+    const lastModifiedMs = Number.isFinite(parsedMod) ? parsedMod : Date.now();
     const timestampMs = parseScanTimestampFromKey(key, lastModifiedMs);
     const d = new Date(timestampMs);
     const label = `${String(d.getUTCHours()).padStart(2, '0')}:${String(d.getUTCMinutes()).padStart(2, '0')}Z`;
@@ -67,10 +87,28 @@ function parseS3ListXml(xml: string): Level2ScanRef[] {
 
 async function listPrefix(prefix: string, signal?: AbortSignal): Promise<Level2ScanRef[]> {
   const url = `${BUCKET_URL}/?list-type=2&prefix=${encodeURIComponent(prefix)}`;
-  const res = await fetch(url, { mode: 'cors', signal });
-  if (!res.ok) throw new Error(`S3 list HTTP ${res.status}`);
-  const xml = await res.text();
-  return parseS3ListXml(xml);
+  const controller = new AbortController();
+  const onOuterAbort = () => controller.abort(signal?.reason);
+  if (signal) {
+    if (signal.aborted) {
+      controller.abort(signal.reason);
+    } else {
+      signal.addEventListener('abort', onOuterAbort, { once: true });
+    }
+  }
+  const timer = setTimeout(
+    () => controller.abort(new DOMException('S3 list timeout', 'TimeoutError')),
+    S3_LIST_TIMEOUT_MS,
+  );
+  try {
+    const res = await fetch(url, { mode: 'cors', signal: controller.signal });
+    if (!res.ok) throw new Error(`S3 list HTTP ${res.status}`);
+    const xml = await res.text();
+    return parseS3ListXml(xml);
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', onOuterAbort);
+  }
 }
 
 /**
@@ -81,17 +119,30 @@ export async function listRecentLevel2Scans(
   limit = 6,
   signal?: AbortSignal,
 ): Promise<Level2ScanRef[]> {
+  const safeLimit = Number.isFinite(limit) ? Math.max(0, Math.floor(limit)) : 6;
+  const cleanId = stationId.trim().toUpperCase();
+  if (safeLimit === 0 || !/^[A-Z0-9]{3,5}$/.test(cleanId)) return [];
+
   const now = new Date();
-  const todayPrefix = utcDatePrefix(now, stationId);
+  const todayPrefix = utcDatePrefix(now, cleanId);
   let scans = await listPrefix(todayPrefix, signal);
 
-  if (scans.length < limit) {
+  if (scans.length < safeLimit) {
+    if (signal?.aborted) {
+      throw signal.reason ?? new DOMException('Aborted', 'AbortError');
+    }
     const yesterday = new Date(now.getTime() - 86400 * 1000);
-    const yPrefix = utcDatePrefix(yesterday, stationId);
-    const prevScans = await listPrefix(yPrefix, signal).catch(() => []);
-    scans = [...prevScans, ...scans];
+    const yPrefix = utcDatePrefix(yesterday, cleanId);
+    const prevScans = await listPrefix(yPrefix, signal).catch((err) => {
+      if (signal?.aborted) throw err;
+      return [] as Level2ScanRef[];
+    });
+    const byKey = new Map<string, Level2ScanRef>();
+    for (const s of prevScans) byKey.set(s.key, s);
+    for (const s of scans) byKey.set(s.key, s);
+    scans = Array.from(byKey.values());
   }
 
   scans.sort((a, b) => a.timestampMs - b.timestampMs);
-  return scans.slice(-limit);
+  return scans.slice(-safeLimit);
 }

@@ -70,26 +70,30 @@ function precipTypeWord(t: PrecipType, capitalize = true): string {
 }
 
 function formatDurationShort(mins: number): string {
-  if (mins < 60) return `${mins} min`;
-  const h = Math.floor(mins / 60);
-  const m = mins % 60;
+  const safeMins = Number.isFinite(mins) ? Math.max(0, Math.round(mins)) : 0;
+  if (safeMins < 60) return `${safeMins} min`;
+  const h = Math.floor(safeMins / 60);
+  const m = safeMins % 60;
   return m === 0 ? `${h}h` : `${h}h ${m}m`;
 }
 
 function formatClockFromOffset(offsetMin: number): string {
+  const safeOffset = Number.isFinite(offsetMin) ? offsetMin : 0;
   return new Intl.DateTimeFormat(undefined, {
     hour: 'numeric',
     minute: '2-digit',
-  }).format(new Date(Date.now() + offsetMin * 60_000));
+  }).format(new Date(Date.now() + safeOffset * 60_000));
 }
 
 function dbzToLevel01(dbz: number): number {
-  if (dbz < 12) return 0;
+  if (!Number.isFinite(dbz) || dbz < 12) return 0;
   return Math.max(0.14, Math.min(1, (dbz - 8) / 48));
 }
 
 function precipMm15ToLevel01(mm15: number, snowCm15: number): number {
-  const effective = Math.max(mm15, snowCm15 * 0.8);
+  const safeMm = Number.isFinite(mm15) && mm15 > 0 ? mm15 : 0;
+  const safeSnow = Number.isFinite(snowCm15) && snowCm15 > 0 ? snowCm15 : 0;
+  const effective = Math.max(safeMm, safeSnow * 0.8);
   if (effective < 0.06) return 0;
   return Math.max(0.14, Math.min(1, Math.sqrt(effective / 2.2)));
 }
@@ -114,11 +118,21 @@ function traceUpwindRadarRay(
     winterPrecip?: boolean,
   ) => FineRadarSample,
 ): FineRaySlot[] | null {
-  if (!steering || steering.speedKmh < 6) return null;
+  if (
+    !steering ||
+    !Number.isFinite(steering.speedKmh) ||
+    !Number.isFinite(steering.fromDeg) ||
+    steering.speedKmh < 6 ||
+    !Number.isFinite(lat) ||
+    !Number.isFinite(lon) ||
+    Math.abs(lat) > 85
+  ) {
+    return null;
+  }
 
   const slots: FineRaySlot[] = [];
-  const perpLeft = (steering.fromDeg + 270) % 360;
-  const perpRight = (steering.fromDeg + 90) % 360;
+  const perpLeft = (((steering.fromDeg + 270) % 360) + 360) % 360;
+  const perpRight = (((steering.fromDeg + 90) % 360) + 360) % 360;
   let anyCovered = false;
 
   for (let i = 0; i < RAY_SLOTS; i++) {
@@ -186,7 +200,17 @@ export function computePrecipEta(
   const types = new Array<PrecipType>(slots).fill('rain');
   const fromRadar = new Array<boolean>(slots).fill(false);
 
-  const minutely = weather.minutely15 ?? [];
+  const minutely = Array.isArray(weather.minutely15) ? weather.minutely15 : [];
+  const hourlyList = Array.isArray(weather.hourly) ? weather.hourly : [];
+  const safeZoom = Number.isFinite(mapZoom) ? mapZoom : 6;
+  const hasValidCoord =
+    Number.isFinite(weather.lat) &&
+    Number.isFinite(weather.lon) &&
+    Math.abs(weather.lat) <= 85;
+  const currentPrecipMm = Number.isFinite(weather.precipMm) ? weather.precipMm : 0;
+  const currentWeatherCode = Number.isFinite(weather.weatherCode) ? weather.weatherCode : 0;
+  const currentTempC = Number.isFinite(weather.temperatureC) ? weather.temperatureC : 10;
+
   let usedRadarFlow = false;
   let usedUpwindRay = false;
 
@@ -194,53 +218,67 @@ export function computePrecipEta(
   const steering =
     options?.steeringOverride !== undefined
       ? options.steeringOverride
-      : sampleSteeringVectorAt(weather.lat, weather.lon, {
-          hourFloat: 0,
-          fallbackPointWind:
-            weather.steeringWindKmh != null && weather.steeringWindFromDeg != null
-              ? {
-                  speedKmh: weather.steeringWindKmh,
-                  fromDeg: weather.steeringWindFromDeg,
-                }
-              : null,
-        });
+      : hasValidCoord
+        ? sampleSteeringVectorAt(weather.lat, weather.lon, {
+            hourFloat: 0,
+            fallbackPointWind:
+              weather.steeringWindKmh != null && weather.steeringWindFromDeg != null
+                ? {
+                    speedKmh: weather.steeringWindKmh,
+                    fromDeg: weather.steeringWindFromDeg,
+                  }
+                : null,
+          })
+        : null;
 
-  const upwindRay = traceUpwindRadarRay(
-    weather.lat,
-    weather.lon,
-    mapZoom,
-    winterPrecip,
-    steering,
-    sampleFine,
-  );
+  const upwindRay = hasValidCoord
+    ? traceUpwindRadarRay(
+        weather.lat,
+        weather.lon,
+        safeZoom,
+        winterPrecip,
+        steering,
+        sampleFine,
+      )
+    : null;
 
   // Map cached radar/nowcast/HRRR frames by nearest 15-minute slot
   const radarBySlot = new Map<number, { dbz: number; precipType: PrecipType; kind: string }>();
-  const liveFine0 = sampleFine(weather.lat, weather.lon, mapZoom, winterPrecip);
-  if (liveFine0.covered && liveFine0.dbz >= RAY_MIN_DBZ) {
-    radarBySlot.set(0, { dbz: liveFine0.dbz, precipType: liveFine0.precipType, kind: 'live' });
-  } else {
-    const liveSample = sampleCompositeAt(weather.lat, weather.lon, mapZoom, '', winterPrecip);
-    if (liveSample) {
-      radarBySlot.set(0, { ...liveSample, kind: 'live' });
+  if (hasValidCoord) {
+    const liveFine0 = sampleFine(weather.lat, weather.lon, safeZoom, winterPrecip);
+    if (liveFine0.covered && Number.isFinite(liveFine0.dbz) && liveFine0.dbz >= RAY_MIN_DBZ) {
+      radarBySlot.set(0, { dbz: liveFine0.dbz, precipType: liveFine0.precipType, kind: 'live' });
+    } else {
+      const liveSample = sampleCompositeAt(weather.lat, weather.lon, safeZoom, '', winterPrecip);
+      if (liveSample) {
+        radarBySlot.set(0, { ...liveSample, kind: 'live' });
+      }
     }
-  }
-  for (const f of frames) {
-    if (f.kind === 'observed' || !f.forecastMinutes) continue;
-    const slotIdx = Math.round(f.forecastMinutes / 15);
-    if (slotIdx < 1 || slotIdx >= slots) continue;
-    const sample = sampleCompositeAt(weather.lat, weather.lon, mapZoom, f.isoTime, winterPrecip);
-    if (sample) {
-      radarBySlot.set(slotIdx, { ...sample, kind: f.kind });
+    for (const f of frames) {
+      if (
+        f.kind === 'observed' ||
+        typeof f.forecastMinutes !== 'number' ||
+        !Number.isFinite(f.forecastMinutes) ||
+        f.forecastMinutes <= 0
+      ) {
+        continue;
+      }
+      const slotIdx = Math.round(f.forecastMinutes / 15);
+      if (slotIdx < 1 || slotIdx >= slots) continue;
+      const sample = sampleCompositeAt(weather.lat, weather.lon, safeZoom, f.isoTime, winterPrecip);
+      if (sample) {
+        radarBySlot.set(slotIdx, { ...sample, kind: f.kind });
+      }
     }
   }
 
   for (let i = 0; i < slots; i++) {
     const m = minutely[i];
-    const mPrecip = m?.precipMm ?? 0;
-    const mSnow = m?.snowCm ?? 0;
-    const mRain = m?.rainMm ?? 0;
-    const mCode = m?.weatherCode ?? (i === 0 ? weather.weatherCode : 0);
+    const mPrecip = m && Number.isFinite(m.precipMm) ? m.precipMm : 0;
+    const mSnow = m && Number.isFinite(m.snowCm) ? m.snowCm : 0;
+    const mRain = m && Number.isFinite(m.rainMm) ? m.rainMm : 0;
+    const mCode =
+      m && Number.isFinite(m.weatherCode) ? m.weatherCode : i === 0 ? currentWeatherCode : 0;
 
     const mLevel = precipMm15ToLevel01(mPrecip, mSnow);
     const mType = precipTypeFromWmo(mCode, mSnow, mRain);
@@ -281,26 +319,28 @@ export function computePrecipEta(
     } else if (mLevel > 0) {
       // If high-res upwind radar covers this near-term slot completely and sees clear sky,
       // dampen ghost NWP drizzle slightly in bars while still honoring strong NWP signals
-      if (rayCoveredAll && i === 0 && weather.precipMm < 0.05 && mLevel < 0.25) {
+      if (rayCoveredAll && i === 0 && currentPrecipMm < 0.05 && mLevel < 0.25) {
         levels[i] = 0;
       } else {
         levels[i] = mLevel;
         types[i] = mType;
         activeFlags[i] = true;
       }
-    } else if (i === 0 && weather.precipMm > 0.05) {
-      levels[0] = precipMm15ToLevel01(weather.precipMm * 0.25, 0);
-      types[0] = precipTypeFromWmo(weather.weatherCode, 0, weather.precipMm);
+    } else if (i === 0 && currentPrecipMm > 0.05) {
+      levels[0] = precipMm15ToLevel01(currentPrecipMm * 0.25, 0);
+      types[0] = precipTypeFromWmo(currentWeatherCode, 0, currentPrecipMm);
       activeFlags[0] = true;
     }
   }
 
   // Fallback to hourly precip if minutely_15 was unavailable for an extreme remote coordinate
-  if (minutely.length === 0 && weather.hourly.length > 0) {
-    for (let h = 0; h < Math.min(6, weather.hourly.length); h++) {
-      const hr = weather.hourly[h];
-      if (hr.precipMm > 0.1 || hr.precipProb >= 65) {
-        const lvl = hr.precipMm > 0.1 ? precipMm15ToLevel01(hr.precipMm * 0.25, 0) : 0.22;
+  if (minutely.length === 0 && hourlyList.length > 0) {
+    for (let h = 0; h < Math.min(6, hourlyList.length); h++) {
+      const hr = hourlyList[h];
+      const hrPrecip = hr && Number.isFinite(hr.precipMm) ? hr.precipMm : 0;
+      const hrProb = hr && Number.isFinite(hr.precipProb) ? hr.precipProb : 0;
+      if (hrPrecip > 0.1 || hrProb >= 65) {
+        const lvl = hrPrecip > 0.1 ? precipMm15ToLevel01(hrPrecip * 0.25, 0) : 0.22;
         for (let q = 0; q < 4; q++) {
           const idx = h * 4 + q;
           if (idx < slots && !activeFlags[idx]) {
@@ -362,7 +402,7 @@ export function computePrecipEta(
           const fallbackType: PrecipType =
             types[bucketIdx] !== 'rain'
               ? types[bucketIdx]
-              : weather.temperatureC <= 0.5
+              : currentTempC <= 0.5
                 ? 'snow'
                 : 'rain';
           fineStartType = winterPrecip ? cur.precipType : fallbackType;

@@ -30,6 +30,9 @@ function sampleLevelAtCell(
   if (!uArr || !vArr) return null;
   const o0 = h0 * cellCount + idx;
   const o1 = h1 * cellCount + idx;
+  if (o0 < 0 || o1 < 0 || o0 >= uArr.length || o1 >= uArr.length || o0 >= vArr.length || o1 >= vArr.length) {
+    return null;
+  }
   const u0 = uArr[o0];
   const v0 = vArr[o0];
   const u1 = uArr[o1];
@@ -46,6 +49,7 @@ function sampleLevelAtCell(
 }
 
 function encodeWindByte(valMs: number): number {
+  if (!Number.isFinite(valMs)) return 128;
   return Math.max(0, Math.min(255, Math.round(128 + (valMs / SAT_WIND_MAX_MS) * 127)));
 }
 
@@ -61,13 +65,25 @@ export function packSatelliteWindTexture(
   grid: WindGrid,
   hourFloat = 0,
 ): PackedSatelliteWindTex {
-  const { cols, rows, hours, west, south, east, north } = grid;
+  const cols = Number.isInteger(grid?.cols) && grid.cols > 0 ? grid.cols : 0;
+  const rows = Number.isInteger(grid?.rows) && grid.rows > 0 ? grid.rows : 0;
+  const hours = Number.isInteger(grid?.hours) && grid.hours > 0 ? grid.hours : 0;
+  const west = Number.isFinite(grid?.west) ? grid.west : -180;
+  const south = Number.isFinite(grid?.south) ? grid.south : -90;
+  const east = Number.isFinite(grid?.east) ? grid.east : 180;
+  const north = Number.isFinite(grid?.north) ? grid.north : 90;
+
+  if (cols === 0 || rows === 0 || hours === 0) {
+    return { cols, rows, west, south, east, north, rgba: new Uint8Array(0), hasData: false };
+  }
+
   const cellCount = rows * cols;
   const rgba = new Uint8Array(cellCount * 4);
 
-  const clampedH = Math.max(0, Math.min(Math.max(0, hours - 1), hourFloat));
+  const safeHour = Number.isFinite(hourFloat) ? hourFloat : 0;
+  const clampedH = Math.max(0, Math.min(hours - 1, safeHour));
   const h0 = Math.floor(clampedH);
-  const h1 = Math.min(Math.max(0, hours - 1), h0 + 1);
+  const h1 = Math.min(hours - 1, h0 + 1);
   const th = clampedH - h0;
 
   let hasData = false;
@@ -108,7 +124,10 @@ export function decodeSatelliteWindRgba(
   gByte: number,
   aByte: number,
 ): { uMs: number; vMs: number; weight: number } {
-  const weight = aByte / 255;
+  if (!Number.isFinite(rByte) || !Number.isFinite(gByte) || !Number.isFinite(aByte)) {
+    return { uMs: 0, vMs: 0, weight: 0 };
+  }
+  const weight = Math.max(0, Math.min(1, aByte / 255));
   const uMs = ((rByte - 128) / 127) * SAT_WIND_MAX_MS * weight;
   const vMs = ((gByte - 128) / 127) * SAT_WIND_MAX_MS * weight;
   return { uMs, vMs, weight };
@@ -116,5 +135,7 @@ export function decodeSatelliteWindRgba(
 
 /** Scale factor multiplying `(uMs, -vMs) / cos(lat)` into normalized tile-UV displacement over `dtSec`. */
 export function computeSatelliteAdvectFactor(z: number, dtSec: number): number {
-  return (dtSec * (2 ** z)) / EARTH_CIRCUMFERENCE_M;
+  if (!Number.isFinite(z) || !Number.isFinite(dtSec)) return 0;
+  const clampedZ = Math.max(0, Math.min(22, z));
+  return (dtSec * (2 ** clampedZ)) / EARTH_CIRCUMFERENCE_M;
 }

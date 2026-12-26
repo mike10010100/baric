@@ -190,7 +190,7 @@ export function ProDock(props: ProDockProps) {
     el.style.setProperty('--attr-min', '0');
     el.style.setProperty('--attr-max', '50');
     el.style.setProperty('--control-value', String(minDbz));
-  }, [minDbz]);
+  }, [minDbz, isOpen]);
 
   const uniqueElevs = level2Volume ? getUniqueElevations(level2Volume).slice(0, 8) : [];
   const volumeMoments = new Set<SingleSiteProduct>();
@@ -405,7 +405,7 @@ export function ProDock(props: ProDockProps) {
               className="text-action-btn"
               onClick={() => onSelectStation(null)}
             >
-              <X size={13} /> Exit Dome
+              <X size={13} aria-hidden="true" /> Exit Dome
             </button>
           )}
         </div>
@@ -461,14 +461,14 @@ export function ProDock(props: ProDockProps) {
               <>
                 {level2Status && (
                   <div className="decode-status">
-                    <Loader2 size={14} className="spin" />
+                    <Loader2 size={14} className="spin" aria-hidden="true" />
                     <span>{level2Status}</span>
                   </div>
                 )}
 
                 {level2Error && (
                   <div className="decode-error" role="alert">
-                    <AlertTriangle size={14} />
+                    <AlertTriangle size={14} aria-hidden="true" />
                     <span>{level2Error}</span>
                   </div>
                 )}
@@ -600,6 +600,7 @@ export function ProDock(props: ProDockProps) {
                         type="button"
                         disabled={!available}
                         className={`moment-btn ${selectedMoment === m ? 'is-active' : ''}`}
+                        aria-pressed={selectedMoment === m}
                         onClick={() => onSelectMoment(m)}
                         title={spec.description}
                       >
@@ -678,13 +679,13 @@ export function ProDock(props: ProDockProps) {
                           min={0}
                           max={355}
                           step={5}
-                          value={Math.round(stormMotion.fromDeg / 5) * 5 % 360}
+                          value={(((Math.round(stormMotion.fromDeg / 5) * 5) % 360) + 360) % 360}
                           style={
                             {
                               '--attr-min': 0,
                               '--attr-max': 355,
                               '--control-value':
-                                Math.round(stormMotion.fromDeg / 5) * 5 % 360,
+                                (((Math.round(stormMotion.fromDeg / 5) * 5) % 360) + 360) % 360,
                             } as React.CSSProperties
                           }
                           aria-label="Storm motion direction from degrees"
@@ -729,6 +730,7 @@ export function ProDock(props: ProDockProps) {
                           key={deg}
                           type="button"
                           className={`tilt-chip ${Math.abs(selectedElevationDeg - deg) < 0.18 ? 'is-active' : ''}`}
+                          aria-pressed={Math.abs(selectedElevationDeg - deg) < 0.18}
                           onClick={() => onSelectElevationDeg(deg)}
                         >
                           {deg.toFixed(1)}°
@@ -764,7 +766,7 @@ export function ProDock(props: ProDockProps) {
                                 : 'Play 60 FPS polar loop (Space)'
                           }
                         >
-                          {isPlaying ? <Pause size={11} /> : <Play size={11} />}
+                          {isPlaying ? <Pause size={11} aria-hidden="true" /> : <Play size={11} aria-hidden="true" />}
                           <span>{isPlaying ? 'Pause' : 'Play'}</span>
                         </button>
                       </div>
@@ -821,6 +823,7 @@ export function ProDock(props: ProDockProps) {
                   <button
                     type="button"
                     className={`seg-btn ${tdwrProduct === 'bref1' ? 'is-active' : ''}`}
+                    aria-pressed={tdwrProduct === 'bref1'}
                     onClick={() => onSelectTdwrProduct('bref1')}
                   >
                     Reflectivity
@@ -828,6 +831,7 @@ export function ProDock(props: ProDockProps) {
                   <button
                     type="button"
                     className={`seg-btn ${tdwrProduct === 'bvel' ? 'is-active' : ''}`}
+                    aria-pressed={tdwrProduct === 'bvel'}
                     onClick={() => onSelectTdwrProduct('bvel')}
                   >
                     Base Velocity
@@ -853,6 +857,7 @@ export function ProDock(props: ProDockProps) {
               key={opt.id}
               type="button"
               className={`composite-item ${compositeMode === opt.id ? 'is-active' : ''}`}
+              aria-pressed={compositeMode === opt.id}
               onClick={() => onChangeCompositeMode(opt.id)}
             >
               <span className="composite-label">{opt.label}</span>
@@ -878,7 +883,7 @@ export function ProDock(props: ProDockProps) {
             onClick={onToggleWind}
             aria-pressed={windEnabled}
           >
-            <Wind size={13} /> Wind Flow
+            <Wind size={13} aria-hidden="true" /> Wind Flow
           </button>
           <button
             type="button"
@@ -894,7 +899,7 @@ export function ProDock(props: ProDockProps) {
             onClick={onToggleMeasureMode}
             aria-pressed={measureMode}
           >
-            <Ruler size={13} /> Measure ETA
+            <Ruler size={13} aria-hidden="true" /> Measure ETA
           </button>
           <button
             type="button"
@@ -902,7 +907,7 @@ export function ProDock(props: ProDockProps) {
             onClick={onToggleFuture}
             aria-pressed={futureEnabled}
           >
-            <Sparkles size={13} /> Future +6h
+            <Sparkles size={13} aria-hidden="true" /> Future +6h
           </button>
           <button
             type="button"
@@ -1056,7 +1061,7 @@ export function ProDock(props: ProDockProps) {
             aria-pressed={overlays.stormTracks}
             title="Live NEXRAD storm cell tracks (+15m–45m), hail cores, Mesocyclones & TVS (T)"
           >
-            <Compass size={13} /> Storm Tracks
+            <Compass size={13} aria-hidden="true" /> Storm Tracks
             {overlays.stormTracks && stormSevereCount > 0 && (
               <span className="overlay-chip-badge">{stormSevereCount}</span>
             )}
@@ -1068,7 +1073,7 @@ export function ProDock(props: ProDockProps) {
             aria-pressed={overlays.lightning}
             title="Live GOES-19 / GOES-18 GLM Lightning Flash Extent Density (L)"
           >
-            <Zap size={13} /> GLM Lightning
+            <Zap size={13} aria-hidden="true" /> GLM Lightning
           </button>
           <button
             type="button"
@@ -1076,7 +1081,7 @@ export function ProDock(props: ProDockProps) {
             onClick={() => onUpdateOverlays({ nwsAlerts: !overlays.nwsAlerts })}
             aria-pressed={overlays.nwsAlerts}
           >
-            <AlertTriangle size={13} /> NWS Warnings
+            <AlertTriangle size={13} aria-hidden="true" /> NWS Warnings
           </button>
           <button
             type="button"
@@ -1084,7 +1089,7 @@ export function ProDock(props: ProDockProps) {
             onClick={() => onUpdateOverlays({ spcOutlook: !overlays.spcOutlook })}
             aria-pressed={overlays.spcOutlook}
           >
-            <Flame size={13} /> SPC Day 1
+            <Flame size={13} aria-hidden="true" /> SPC Day 1
           </button>
           <button
             type="button"
@@ -1092,7 +1097,7 @@ export function ProDock(props: ProDockProps) {
             onClick={() => onUpdateOverlays({ stormReports: !overlays.stormReports })}
             aria-pressed={overlays.stormReports}
           >
-            <Target size={13} /> Storm Reports
+            <Target size={13} aria-hidden="true" /> Storm Reports
           </button>
           <button
             type="button"
@@ -1100,7 +1105,7 @@ export function ProDock(props: ProDockProps) {
             onClick={() => onUpdateOverlays({ radarDomes: !overlays.radarDomes })}
             aria-pressed={overlays.radarDomes}
           >
-            <Radio size={13} /> Radar Domes
+            <Radio size={13} aria-hidden="true" /> Radar Domes
           </button>
           <button
             type="button"
@@ -1108,7 +1113,7 @@ export function ProDock(props: ProDockProps) {
             onClick={() => onUpdateOverlays({ rangeRings: !overlays.rangeRings })}
             aria-pressed={overlays.rangeRings}
           >
-            <Radar size={13} /> Range Rings
+            <Radar size={13} aria-hidden="true" /> Range Rings
           </button>
         </div>
       </div>
@@ -1126,6 +1131,7 @@ export function ProDock(props: ProDockProps) {
                 key={pid}
                 type="button"
                 className={`palette-card ${palette === pid ? 'is-active' : ''}`}
+                aria-pressed={palette === pid}
                 onClick={() => onChangePalette(pid)}
               >
                 <span

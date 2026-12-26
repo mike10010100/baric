@@ -1,5 +1,10 @@
 import { findNearestStation } from '../data/stations';
+import { fetchWithTimeout, safeParseJson } from '../utils/fetchWithTimeout';
 import type { PointWeather, RadarStation, SearchResult } from '../types/radar';
+
+function finiteOr(val: unknown, fallback: number): number {
+  return typeof val === 'number' && Number.isFinite(val) ? val : fallback;
+}
 
 interface OpenMeteoGeocodeItem {
   id: number;
@@ -40,20 +45,37 @@ export async function searchLocations(
     }));
 
   try {
-    const res = await fetch(
+    const res = await fetchWithTimeout(
       `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(q)}&count=6&language=en&format=json`,
       { signal },
+      7_000,
     );
     if (!res.ok) return stationMatches;
-    const data = (await res.json()) as { results?: OpenMeteoGeocodeItem[] };
-    const placeMatches: SearchResult[] = (data.results ?? []).map((item) => ({
-      id: `place:${item.id}`,
-      kind: 'place',
-      title: item.name,
-      subtitle: [item.admin1, item.country].filter(Boolean).join(', '),
-      lat: item.latitude,
-      lon: item.longitude,
-    }));
+    const data = await safeParseJson<{ results?: OpenMeteoGeocodeItem[] }>(res);
+    const results = Array.isArray(data?.results) ? data.results : [];
+    const placeMatches: SearchResult[] = [];
+    for (const item of results) {
+      if (
+        !item ||
+        typeof item !== 'object' ||
+        typeof item.name !== 'string' ||
+        !item.name.trim() ||
+        typeof item.latitude !== 'number' ||
+        !Number.isFinite(item.latitude) ||
+        typeof item.longitude !== 'number' ||
+        !Number.isFinite(item.longitude)
+      ) {
+        continue;
+      }
+      placeMatches.push({
+        id: `place:${item.id ?? `${item.latitude.toFixed(3)},${item.longitude.toFixed(3)}`}`,
+        kind: 'place',
+        title: item.name,
+        subtitle: [item.admin1, item.country].filter(Boolean).join(', '),
+        lat: item.latitude,
+        lon: item.longitude,
+      });
+    }
     // Put exact 4-letter radar ID matches first; otherwise places first
     if (/^[kptr][a-z]{3}$/i.test(q)) {
       return [...stationMatches, ...placeMatches].slice(0, 8);
@@ -87,7 +109,11 @@ export async function fetchPointWeather(
   lon: number,
   stations: RadarStation[],
   labelOverride?: string,
+  signal?: AbortSignal,
 ): Promise<PointWeather> {
+  if (!Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180) {
+    throw new Error('Invalid coordinates for weather lookup');
+  }
   const omUrl =
     `https://api.open-meteo.com/v1/forecast?latitude=${lat.toFixed(4)}&longitude=${lon.toFixed(4)}` +
     `&current=temperature_2m,relative_humidity_2m,apparent_temperature,is_day,precipitation,pressure_msl,weather_code,wind_speed_10m,wind_direction_10m,wind_gusts_10m` +
@@ -95,22 +121,44 @@ export async function fetchPointWeather(
     `&hourly=temperature_2m,precipitation_probability,precipitation,pressure_msl,wind_speed_700hPa,wind_direction_700hPa&forecast_hours=18&timezone=auto`;
 
   const [omRes, nwsPoint] = await Promise.all([
-    fetch(omUrl).then((r) => (r.ok ? r.json() : null)),
-    fetchNwsPointSummary(lat, lon),
+    fetchWithTimeout(omUrl, { signal }, 10_000)
+      .then((r) => (r.ok ? safeParseJson<Record<string, unknown>>(r) : null))
+      .catch(() => null),
+    fetchNwsPointSummary(lat, lon, signal),
   ]);
 
-  if (!omRes?.current) {
+  const rawCur =
+    omRes && typeof omRes === 'object' && !Array.isArray(omRes)
+      ? (omRes.current as Record<string, unknown> | undefined)
+      : undefined;
+  if (!rawCur || typeof rawCur !== 'object') {
     throw new Error('Unable to load weather conditions for this location');
   }
 
-  const cur = omRes.current;
-  const hourlyTimes: string[] = omRes.hourly?.time ?? [];
-  const hourlyTemp: number[] = omRes.hourly?.temperature_2m ?? [];
-  const hourlyProb: number[] = omRes.hourly?.precipitation_probability ?? [];
-  const hourlyPrecip: number[] = omRes.hourly?.precipitation ?? [];
-  const hourlyPress: number[] = omRes.hourly?.pressure_msl ?? [];
-  const hourly700Spd: number[] = omRes.hourly?.wind_speed_700hPa ?? [];
-  const hourly700Dir: number[] = omRes.hourly?.wind_direction_700hPa ?? [];
+  const rawHourly =
+    omRes?.hourly && typeof omRes.hourly === 'object'
+      ? (omRes.hourly as Record<string, unknown>)
+      : {};
+  const rawMinutely =
+    omRes?.minutely_15 && typeof omRes.minutely_15 === 'object'
+      ? (omRes.minutely_15 as Record<string, unknown>)
+      : {};
+
+  const hourlyTimes: string[] = Array.isArray(rawHourly.time)
+    ? rawHourly.time.filter((x): x is string => typeof x === 'string')
+    : [];
+  const hourlyTemp: unknown[] = Array.isArray(rawHourly.temperature_2m) ? rawHourly.temperature_2m : [];
+  const hourlyProb: unknown[] = Array.isArray(rawHourly.precipitation_probability)
+    ? rawHourly.precipitation_probability
+    : [];
+  const hourlyPrecip: unknown[] = Array.isArray(rawHourly.precipitation) ? rawHourly.precipitation : [];
+  const hourlyPress: unknown[] = Array.isArray(rawHourly.pressure_msl) ? rawHourly.pressure_msl : [];
+  const hourly700Spd: unknown[] = Array.isArray(rawHourly.wind_speed_700hPa)
+    ? rawHourly.wind_speed_700hPa
+    : [];
+  const hourly700Dir: unknown[] = Array.isArray(rawHourly.wind_direction_700hPa)
+    ? rawHourly.wind_direction_700hPa
+    : [];
   const steeringWindKmh =
     typeof hourly700Spd[0] === 'number' && Number.isFinite(hourly700Spd[0])
       ? hourly700Spd[0]
@@ -120,22 +168,27 @@ export async function fetchPointWeather(
       ? hourly700Dir[0]
       : undefined;
 
-  const m15Times: string[] = omRes.minutely_15?.time ?? [];
-  const m15Precip: number[] = omRes.minutely_15?.precipitation ?? [];
-  const m15Rain: number[] = omRes.minutely_15?.rain ?? [];
-  const m15Snow: number[] = omRes.minutely_15?.snowfall ?? [];
-  const m15Code: number[] = omRes.minutely_15?.weather_code ?? [];
+  const m15Times: string[] = Array.isArray(rawMinutely.time)
+    ? rawMinutely.time.filter((x): x is string => typeof x === 'string')
+    : [];
+  const m15Precip: unknown[] = Array.isArray(rawMinutely.precipitation) ? rawMinutely.precipitation : [];
+  const m15Rain: unknown[] = Array.isArray(rawMinutely.rain) ? rawMinutely.rain : [];
+  const m15Snow: unknown[] = Array.isArray(rawMinutely.snowfall) ? rawMinutely.snowfall : [];
+  const m15Code: unknown[] = Array.isArray(rawMinutely.weather_code) ? rawMinutely.weather_code : [];
   const minutely15 = m15Times.slice(0, 24).map((time, idx) => ({
     time,
-    precipMm: m15Precip[idx] ?? 0,
-    rainMm: m15Rain[idx] ?? 0,
-    snowCm: m15Snow[idx] ?? 0,
-    weatherCode: m15Code[idx] ?? 0,
+    precipMm: finiteOr(m15Precip[idx], 0),
+    rainMm: finiteOr(m15Rain[idx], 0),
+    snowCm: finiteOr(m15Snow[idx], 0),
+    weatherCode: finiteOr(m15Code[idx], 0),
   }));
 
+  const curTempC = finiteOr(rawCur.temperature_2m, 0);
+  const curWindSpd = finiteOr(rawCur.wind_speed_10m, 0);
+
   const pressureHpa =
-    typeof cur.pressure_msl === 'number' && Number.isFinite(cur.pressure_msl)
-      ? cur.pressure_msl
+    typeof rawCur.pressure_msl === 'number' && Number.isFinite(rawCur.pressure_msl)
+      ? rawCur.pressure_msl
       : typeof hourlyPress[0] === 'number' && Number.isFinite(hourlyPress[0])
         ? hourlyPress[0]
         : null;
@@ -147,9 +200,9 @@ export async function fetchPointWeather(
 
   const hourly = hourlyTimes.slice(0, 12).map((time, idx) => ({
     time,
-    tempC: hourlyTemp[idx] ?? cur.temperature_2m,
-    precipProb: hourlyProb[idx] ?? 0,
-    precipMm: hourlyPrecip[idx] ?? 0,
+    tempC: finiteOr(hourlyTemp[idx], curTempC),
+    precipProb: finiteOr(hourlyProb[idx], 0),
+    precipMm: finiteOr(hourlyPrecip[idx], 0),
   }));
 
   const nearestStation = findNearestStation(lat, lon, stations, false) ?? undefined;
@@ -162,19 +215,19 @@ export async function fetchPointWeather(
       nwsPoint?.placeName ??
       `${Math.abs(lat).toFixed(2)}°${lat >= 0 ? 'N' : 'S'}, ${Math.abs(lon).toFixed(2)}°${lon >= 0 ? 'E' : 'W'}`,
     admin: nwsPoint?.state,
-    temperatureC: cur.temperature_2m,
-    apparentTempC: cur.apparent_temperature,
-    humidityPct: cur.relative_humidity_2m,
-    windSpeedKmh: cur.wind_speed_10m,
-    windDirectionDeg: cur.wind_direction_10m,
-    windGustKmh: cur.wind_gusts_10m ?? cur.wind_speed_10m,
+    temperatureC: curTempC,
+    apparentTempC: finiteOr(rawCur.apparent_temperature, curTempC),
+    humidityPct: finiteOr(rawCur.relative_humidity_2m, 0),
+    windSpeedKmh: curWindSpd,
+    windDirectionDeg: finiteOr(rawCur.wind_direction_10m, 0),
+    windGustKmh: finiteOr(rawCur.wind_gusts_10m, curWindSpd),
     steeringWindKmh,
     steeringWindFromDeg,
-    precipMm: cur.precipitation ?? 0,
+    precipMm: finiteOr(rawCur.precipitation, 0),
     pressureHpa,
     pressureTrend,
-    weatherCode: cur.weather_code ?? 0,
-    isDay: cur.is_day === 1,
+    weatherCode: finiteOr(rawCur.weather_code, 0),
+    isDay: rawCur.is_day === 1,
     minutely15,
     hourly,
     nwsSummary: nwsPoint?.forecast,
@@ -195,42 +248,54 @@ interface NwsPointSummaryResult {
 async function fetchNwsPointSummary(
   lat: number,
   lon: number,
+  signal?: AbortSignal,
 ): Promise<NwsPointSummaryResult | null> {
   // Only query api.weather.gov inside broad US bounding box
   if (lat < 17 || lat > 72 || lon < -179 || lon > -64) return null;
   try {
-    const res = await fetch(
+    const res = await fetchWithTimeout(
       `https://api.weather.gov/points/${lat.toFixed(4)},${lon.toFixed(4)}`,
-      { headers: { Accept: 'application/geo+json' } },
+      { headers: { Accept: 'application/geo+json' }, signal },
+      6_000,
     );
     if (!res.ok) return null;
-    const json = (await res.json()) as {
+    const json = await safeParseJson<{
       properties?: {
         relativeLocation?: { properties?: { city?: string; state?: string } };
         forecast?: string;
       };
-    };
-    const city = json.properties?.relativeLocation?.properties?.city;
-    const state = json.properties?.relativeLocation?.properties?.state;
+    }>(res);
+    const city = json?.properties?.relativeLocation?.properties?.city;
+    const state = json?.properties?.relativeLocation?.properties?.state;
     const placeName = city && state ? `${city}, ${state}` : city;
     let forecast: NwsPointSummaryResult['forecast'];
 
-    if (json.properties?.forecast) {
-      const fRes = await fetch(json.properties.forecast, {
-        headers: { Accept: 'application/geo+json' },
-      });
+    const forecastUrl = json?.properties?.forecast;
+    if (typeof forecastUrl === 'string' && forecastUrl.startsWith('https://api.weather.gov/')) {
+      const fRes = await fetchWithTimeout(
+        forecastUrl,
+        { headers: { Accept: 'application/geo+json' }, signal },
+        6_000,
+      );
       if (fRes.ok) {
-        const fJson = (await fRes.json()) as {
+        const fJson = await safeParseJson<{
           properties?: {
             periods?: Array<{
-              name: string;
-              shortForecast: string;
-              detailedForecast: string;
+              name?: string;
+              shortForecast?: string;
+              detailedForecast?: string;
             }>;
           };
-        };
-        const first = fJson.properties?.periods?.[0];
-        if (first) {
+        }>(fRes);
+        const first = Array.isArray(fJson?.properties?.periods)
+          ? fJson.properties.periods[0]
+          : undefined;
+        if (
+          first &&
+          typeof first.name === 'string' &&
+          typeof first.shortForecast === 'string' &&
+          typeof first.detailedForecast === 'string'
+        ) {
           forecast = {
             periodName: first.name,
             shortForecast: first.shortForecast,
@@ -247,5 +312,7 @@ async function fetchNwsPointSummary(
 
 export function compassFromDeg(deg: number): string {
   const dirs = ['N', 'NNE', 'NE', 'ENE', 'E', 'ESE', 'SE', 'SSE', 'S', 'SSW', 'SW', 'WSW', 'W', 'WNW', 'NW', 'NNW'];
-  return dirs[Math.round(((deg % 360) / 22.5)) % 16];
+  if (!Number.isFinite(deg)) return 'N';
+  const norm = ((deg % 360) + 360) % 360;
+  return dirs[Math.round(norm / 22.5) % 16];
 }

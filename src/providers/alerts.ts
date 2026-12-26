@@ -1,5 +1,37 @@
+import { fetchWithTimeout, safeParseJson } from '../utils/fetchWithTimeout';
 import { reportClientError } from './telemetry';
 import type { WeatherAlertFeature } from '../types/radar';
+
+const VALID_SEVERITIES = new Set<WeatherAlertFeature['severity']>([
+  'Extreme',
+  'Severe',
+  'Moderate',
+  'Minor',
+  'Unknown',
+]);
+
+let fallbackIdCounter = 0;
+function safeRandomId(prefix: string): string {
+  try {
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+      return `${prefix}-${crypto.randomUUID()}`;
+    }
+  } catch {
+    // Non-secure context fallback
+  }
+  fallbackIdCounter = (fallbackIdCounter + 1) % 1_000_000;
+  return `${prefix}-${Date.now().toString(36)}-${fallbackIdCounter.toString(36)}`;
+}
+
+function isValidGeoJsonGeometry(geom: unknown): geom is GeoJSON.Geometry {
+  if (!geom || typeof geom !== 'object' || Array.isArray(geom)) return false;
+  const g = geom as { type?: unknown; coordinates?: unknown; geometries?: unknown };
+  if (typeof g.type !== 'string') return false;
+  if (g.type === 'GeometryCollection') {
+    return Array.isArray(g.geometries);
+  }
+  return Array.isArray(g.coordinates);
+}
 
 export function classifyAlertColor(event: string): string {
   const e = event.toLowerCase();
@@ -54,10 +86,11 @@ export interface AlertsBundle {
 /**
  * Fetches active official NWS alerts with map geometries directly from api.weather.gov.
  */
-export async function fetchActiveNwsAlerts(): Promise<AlertsBundle> {
-  const res = await fetch(
+export async function fetchActiveNwsAlerts(signal?: AbortSignal): Promise<AlertsBundle> {
+  const res = await fetchWithTimeout(
     'https://api.weather.gov/alerts/active?status=actual&message_type=alert',
-    { headers: { Accept: 'application/geo+json' } },
+    { headers: { Accept: 'application/geo+json' }, signal },
+    10_000,
   );
   if (!res.ok) {
     if (res.status >= 500 || res.status === 429) {
@@ -65,21 +98,26 @@ export async function fetchActiveNwsAlerts(): Promise<AlertsBundle> {
     }
     throw new Error(`NWS alerts HTTP ${res.status}`);
   }
-  const data = (await res.json()) as { features?: RawNwsAlertFeature[] };
+  const data = await safeParseJson<{ features?: RawNwsAlertFeature[] }>(res);
+  const rawFeatures = Array.isArray(data?.features) ? data.features : [];
   const alerts: WeatherAlertFeature[] = [];
   const geoFeatures: GeoJSON.Feature[] = [];
 
-  for (const raw of data.features ?? []) {
-    if (!raw.geometry || !raw.properties?.event) continue;
+  for (const raw of rawFeatures) {
+    if (!raw || typeof raw !== 'object') continue;
+    if (!isValidGeoJsonGeometry(raw.geometry) || !raw.properties?.event) continue;
     const p = raw.properties;
-    const color = classifyAlertColor(p.event ?? '');
+    const event = String(p.event);
+    const color = classifyAlertColor(event);
+    const severity: WeatherAlertFeature['severity'] =
+      p.severity && VALID_SEVERITIES.has(p.severity) ? p.severity : 'Unknown';
     const alert: WeatherAlertFeature = {
-      id: p.id ?? raw.id ?? crypto.randomUUID(),
-      event: p.event ?? 'Weather Alert',
-      severity: p.severity ?? 'Unknown',
+      id: p.id ?? raw.id ?? safeRandomId('nws'),
+      event,
+      severity,
       urgency: p.urgency ?? 'Unknown',
       certainty: p.certainty ?? 'Unknown',
-      headline: p.headline ?? p.event ?? 'Active Weather Alert',
+      headline: p.headline ?? event,
       description: p.description ?? '',
       instruction: p.instruction ?? null,
       areaDesc: p.areaDesc ?? '',
@@ -120,12 +158,6 @@ function titleCase(s: string): string {
     .join(' ');
 }
 
-function fetchWithTimeout(url: string, init: RequestInit = {}, timeoutMs = 7500): Promise<Response> {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-  return fetch(url, { ...init, signal: ctrl.signal }).finally(() => clearTimeout(timer));
-}
-
 interface RawEcccAlertFeature {
   id?: string;
   geometry?: GeoJSON.Geometry | null;
@@ -148,13 +180,21 @@ interface RawEcccAlertFeature {
  * Fetches live official Canada weather warnings & watches directly from ECCC OGC API
  * (`api.weather.gc.ca`, `Access-Control-Allow-Origin: *`).
  */
-export async function fetchActiveEcccAlerts(): Promise<WeatherAlertFeature[]> {
+export async function fetchActiveEcccAlerts(
+  signal?: AbortSignal,
+): Promise<WeatherAlertFeature[]> {
   const urls = [
     'https://api.weather.gc.ca/collections/weather-alerts/items?f=json&limit=250&alert_type=warning',
     'https://api.weather.gc.ca/collections/weather-alerts/items?f=json&limit=60&alert_type=watch',
   ];
   const responses = await Promise.allSettled(
-    urls.map((u) => fetchWithTimeout(u, { headers: { Accept: 'application/geo+json, application/json' } })),
+    urls.map((u) =>
+      fetchWithTimeout(
+        u,
+        { headers: { Accept: 'application/geo+json, application/json' }, signal },
+        9_000,
+      ),
+    ),
   );
 
   const alerts: WeatherAlertFeature[] = [];
@@ -163,10 +203,12 @@ export async function fetchActiveEcccAlerts(): Promise<WeatherAlertFeature[]> {
 
   for (const r of responses) {
     if (r.status !== 'fulfilled' || !r.value.ok) continue;
-    const data = (await r.value.json()) as { features?: RawEcccAlertFeature[] };
-    for (const raw of data.features ?? []) {
+    const data = await safeParseJson<{ features?: RawEcccAlertFeature[] }>(r.value);
+    const rawFeatures = Array.isArray(data?.features) ? data.features : [];
+    for (const raw of rawFeatures) {
+      if (!raw || typeof raw !== 'object') continue;
       const p = raw.properties;
-      if (!raw.geometry || !p) continue;
+      if (!isValidGeoJsonGeometry(raw.geometry) || !p) continue;
       if (String(p.status_en ?? '').toLowerCase() === 'ended') continue;
       if (p.expiration_datetime) {
         const expMs = Date.parse(p.expiration_datetime);
@@ -237,18 +279,23 @@ interface RawMetNorwayFeature {
  * Fetches live official Norway & Nordic Marine CAP alerts from MET Norway MetAlerts
  * (`api.met.no`, `Access-Control-Allow-Origin: *`, English CAP feed).
  */
-export async function fetchActiveMetNorwayAlerts(): Promise<WeatherAlertFeature[]> {
+export async function fetchActiveMetNorwayAlerts(
+  signal?: AbortSignal,
+): Promise<WeatherAlertFeature[]> {
   const res = await fetchWithTimeout(
     'https://api.met.no/weatherapi/metalerts/2.0/current.json?lang=en',
-    { headers: { Accept: 'application/json' } },
+    { headers: { Accept: 'application/json' }, signal },
+    9_000,
   );
   if (!res.ok) return [];
-  const data = (await res.json()) as { features?: RawMetNorwayFeature[] };
+  const data = await safeParseJson<{ features?: RawMetNorwayFeature[] }>(res);
+  const rawFeatures = Array.isArray(data?.features) ? data.features : [];
   const alerts: WeatherAlertFeature[] = [];
 
-  for (const raw of data.features ?? []) {
+  for (const raw of rawFeatures) {
+    if (!raw || typeof raw !== 'object') continue;
     const p = raw.properties;
-    if (!raw.geometry || !p) continue;
+    if (!isValidGeoJsonGeometry(raw.geometry) || !p) continue;
     const event = titleCase(p.eventAwarenessName || p.event || 'Weather Warning');
     const sevRaw = String(p.severity ?? '').toLowerCase();
     const levelRaw = String(p.awareness_level ?? '').toLowerCase();
@@ -263,7 +310,7 @@ export async function fetchActiveMetNorwayAlerts(): Promise<WeatherAlertFeature[
 
     const descParts = [p.description, p.consequences].filter(Boolean);
     alerts.push({
-      id: `metno-${p.id ?? crypto.randomUUID()}`,
+      id: p.id ? `metno-${p.id}` : safeRandomId('metno'),
       event,
       severity,
       urgency: severity === 'Extreme' || severity === 'Severe' ? 'Immediate' : 'Expected',
@@ -286,11 +333,11 @@ export async function fetchActiveMetNorwayAlerts(): Promise<WeatherAlertFeature[
  * Fetches live severe-weather warning polygons in parallel across US NWS, Canada ECCC,
  * and MET Norway MetAlerts. Every agency degrades gracefully on timeout without blocking others.
  */
-export async function fetchAllActiveAlerts(): Promise<AlertsBundle> {
+export async function fetchAllActiveAlerts(signal?: AbortSignal): Promise<AlertsBundle> {
   const [nwsRes, ecccRes, metNoRes] = await Promise.allSettled([
-    fetchActiveNwsAlerts(),
-    fetchActiveEcccAlerts(),
-    fetchActiveMetNorwayAlerts(),
+    fetchActiveNwsAlerts(signal),
+    fetchActiveEcccAlerts(signal),
+    fetchActiveMetNorwayAlerts(signal),
   ]);
 
   const alerts: WeatherAlertFeature[] = [];
@@ -322,24 +369,46 @@ export async function fetchAllActiveAlerts(): Promise<AlertsBundle> {
 /**
  * Fetches live SPC Day 1 Categorical Convective Outlook GeoJSON from NOAA MapServer.
  */
-export async function fetchSpcDay1Outlook(): Promise<GeoJSON.FeatureCollection> {
+export async function fetchSpcDay1Outlook(
+  signal?: AbortSignal,
+): Promise<GeoJSON.FeatureCollection> {
   const url =
     'https://mapservices.weather.noaa.gov/vector/rest/services/outlooks/SPC_wx_outlks/MapServer/1/query?where=1%3D1&outFields=*&f=geojson';
-  const res = await fetch(url);
+  const res = await fetchWithTimeout(url, { signal }, 10_000);
   if (!res.ok) throw new Error(`SPC Outlook HTTP ${res.status}`);
-  const data = (await res.json()) as GeoJSON.FeatureCollection;
-  return data;
+  const data = await safeParseJson<GeoJSON.FeatureCollection>(res);
+  if (!data || data.type !== 'FeatureCollection' || !Array.isArray(data.features)) {
+    throw new Error('Malformed SPC Outlook GeoJSON');
+  }
+  return {
+    type: 'FeatureCollection',
+    features: data.features.filter(
+      (f): f is GeoJSON.Feature =>
+        Boolean(f && typeof f === 'object' && isValidGeoJsonGeometry(f.geometry)),
+    ),
+  };
 }
 
 /**
  * Fetches last 24h NWS Local Storm Reports (tornado, hail, wind, snow, flood) from IEM.
  */
-export async function fetchLocalStormReports(): Promise<GeoJSON.FeatureCollection> {
-  const res = await fetch('https://mesonet.agron.iastate.edu/geojson/lsr.geojson');
+export async function fetchLocalStormReports(
+  signal?: AbortSignal,
+): Promise<GeoJSON.FeatureCollection> {
+  const res = await fetchWithTimeout(
+    'https://mesonet.agron.iastate.edu/geojson/lsr.geojson',
+    { signal },
+    10_000,
+  );
   if (!res.ok) throw new Error(`LSR HTTP ${res.status}`);
-  const data = (await res.json()) as GeoJSON.FeatureCollection;
+  const data = await safeParseJson<GeoJSON.FeatureCollection>(res);
+  if (!data || !Array.isArray(data.features)) {
+    throw new Error('Malformed LSR GeoJSON');
+  }
+  const normalizedFeatures: GeoJSON.Feature[] = [];
   // Normalize colors by report type code
   for (const f of data.features) {
+    if (!f || typeof f !== 'object' || !isValidGeoJsonGeometry(f.geometry)) continue;
     const p = (f.properties ?? {}) as Record<string, unknown>;
     const typ = String(p.typetext ?? p.type ?? '').toUpperCase();
     let color = '#38bdf8';
@@ -360,9 +429,15 @@ export async function fetchLocalStormReports(): Promise<GeoJSON.FeatureCollectio
       color = '#10b981';
       symbol = 'F';
     }
-    f.properties = { ...p, _color: color, _symbol: symbol };
+    normalizedFeatures.push({
+      ...f,
+      properties: { ...p, _color: color, _symbol: symbol },
+    });
   }
-  return data;
+  return {
+    type: 'FeatureCollection',
+    features: normalizedFeatures,
+  };
 }
 
 /**
@@ -373,9 +448,12 @@ export function findAlertsAtPoint(
   lon: number,
   alerts: WeatherAlertFeature[],
 ): WeatherAlertFeature[] {
+  if (!Number.isFinite(lat) || !Number.isFinite(lon) || !Array.isArray(alerts)) {
+    return [];
+  }
   const matches: WeatherAlertFeature[] = [];
   for (const alert of alerts) {
-    if (pointInGeometry(lon, lat, alert.geometry)) {
+    if (alert?.geometry && pointInGeometry(lon, lat, alert.geometry)) {
       matches.push(alert);
     }
   }
@@ -383,11 +461,15 @@ export function findAlertsAtPoint(
 }
 
 function pointInGeometry(x: number, y: number, geom: GeoJSON.Geometry): boolean {
-  if (geom.type === 'Polygon') {
+  if (!geom || typeof geom !== 'object') return false;
+  if (geom.type === 'Polygon' && Array.isArray(geom.coordinates)) {
     return pointInPolygonRings(x, y, geom.coordinates);
   }
-  if (geom.type === 'MultiPolygon') {
-    return geom.coordinates.some((poly) => pointInPolygonRings(x, y, poly));
+  if (geom.type === 'MultiPolygon' && Array.isArray(geom.coordinates)) {
+    return geom.coordinates.some((poly) => Array.isArray(poly) && pointInPolygonRings(x, y, poly));
+  }
+  if (geom.type === 'GeometryCollection' && Array.isArray(geom.geometries)) {
+    return geom.geometries.some((g) => pointInGeometry(x, y, g));
   }
   return false;
 }
@@ -401,12 +483,24 @@ function pointInPolygonRings(x: number, y: number, rings: GeoJSON.Position[][]):
 }
 
 function pointInRing(x: number, y: number, ring: GeoJSON.Position[]): boolean {
+  if (!Array.isArray(ring) || ring.length < 3) return false;
   let inside = false;
   for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
-    const xi = ring[i][0];
-    const yi = ring[i][1];
-    const xj = ring[j][0];
-    const yj = ring[j][1];
+    const pi = ring[i];
+    const pj = ring[j];
+    if (!Array.isArray(pi) || !Array.isArray(pj) || pi.length < 2 || pj.length < 2) continue;
+    const xi = pi[0];
+    const yi = pi[1];
+    const xj = pj[0];
+    const yj = pj[1];
+    if (
+      !Number.isFinite(xi) ||
+      !Number.isFinite(yi) ||
+      !Number.isFinite(xj) ||
+      !Number.isFinite(yj)
+    ) {
+      continue;
+    }
     const intersect =
       yi > y !== yj > y && x < ((xj - xi) * (y - yi)) / (yj - yi || 1e-12) + xi;
     if (intersect) inside = !inside;

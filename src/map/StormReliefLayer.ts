@@ -36,8 +36,10 @@ import {
   buildProjectionVertexSource,
   buildUnitGridMesh,
   getProjectionUniformLocations,
-  linkProgramStrict,
+  resetCustomLayerGlState,
+  safeLinkProgram,
   uploadProjectionUniforms,
+  withSavedSetupGlState,
   type ProjectionUniformLocations,
 } from './projectionUniforms';
 import {
@@ -337,7 +339,6 @@ uniform float u_bloom;
 uniform float u_texelSize;
 uniform float u_padFrac;
 uniform float u_hPadFrac;
-uniform float u_hTexelSize;
 uniform float u_smoothMerc;
 uniform float u_heightMode;
 uniform float u_pitchBlend;
@@ -535,6 +536,7 @@ void main() {
 
 interface ReliefProgramBundle {
   program: WebGLProgram;
+  vao: WebGLVertexArrayObject | null;
   aUv: number;
   projLocs: ProjectionUniformLocations;
   uTileRect: WebGLUniformLocation | null;
@@ -569,11 +571,26 @@ function buildReliefProgramBundle(
   gl: WebGL2RenderingContext,
   vertexSource: string,
   label: string,
-): ReliefProgramBundle {
-  const program = linkProgramStrict(gl, vertexSource, STORM_RELIEF_FRAGMENT_300, label);
+  meshBuf: WebGLBuffer,
+): ReliefProgramBundle | null {
+  const program = safeLinkProgram(gl, vertexSource, STORM_RELIEF_FRAGMENT_300, label);
+  if (!program) return null;
+  const aUv = gl.getAttribLocation(program, 'a_uv');
+  const vao = gl.createVertexArray();
+  if (vao) {
+    gl.bindVertexArray(vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, meshBuf);
+    if (aUv >= 0) {
+      gl.enableVertexAttribArray(aUv);
+      gl.vertexAttribPointer(aUv, 2, gl.FLOAT, false, 0, 0);
+    }
+    gl.bindVertexArray(null);
+    gl.bindBuffer(gl.ARRAY_BUFFER, null);
+  }
   return {
     program,
-    aUv: gl.getAttribLocation(program, 'a_uv'),
+    vao,
+    aUv,
     projLocs: getProjectionUniformLocations(gl, program),
     uTileRect: gl.getUniformLocation(program, 'u_tileRect'),
     uFieldSubRect: gl.getUniformLocation(program, 'u_fieldSubRect'),
@@ -688,7 +705,7 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
   private heightTextures = new Map<string, TexEntry>();
   private flowTextures = new Map<string, TexEntry>();
   private useCounter = 0;
-  private packScratch = new Uint8Array(560 * 560 * 4);
+  private packScratch = new Uint8Array(0);
   private interacting = false;
   private playhead = 0;
   private lastPrewarmSig = '';
@@ -711,6 +728,7 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
   };
   private uploadedPalette: PaletteId | null = null;
   private lastSmooth = true;
+  private filterDirty = false;
 
   setConfig(next: StormReliefConfig): void {
     const smoothChanged = next.smooth !== this.lastSmooth;
@@ -719,20 +737,28 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
     if (this.playhead > maxIdx) {
       this.playhead = maxIdx;
     }
-    if (smoothChanged && this.gl) {
+    if (smoothChanged) {
       this.lastSmooth = next.smooth;
-      const filter = next.smooth ? this.gl.LINEAR : this.gl.NEAREST;
-      this.gl.activeTexture(this.gl.TEXTURE0);
-      for (const entry of this.fieldTextures.values()) {
-        this.gl.bindTexture(this.gl.TEXTURE_2D, entry.tex);
-        this.gl.texParameteri(this.gl.TEXTURE_2D, this.gl.TEXTURE_MIN_FILTER, filter);
-        this.gl.texParameteri(this.gl.TEXTURE_2D, this.gl.TEXTURE_MAG_FILTER, filter);
-      }
+      this.filterDirty = true;
     }
     this.map?.triggerRepaint();
   }
 
+  private applyPendingFilterUpdate(gl: WebGL2RenderingContext): void {
+    if (!this.filterDirty) return;
+    this.filterDirty = false;
+    if (this.fieldTextures.size === 0) return;
+    const filter = this.config.smooth ? gl.LINEAR : gl.NEAREST;
+    gl.activeTexture(gl.TEXTURE0);
+    for (const entry of this.fieldTextures.values()) {
+      gl.bindTexture(gl.TEXTURE_2D, entry.tex);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+    }
+  }
+
   setPlayhead(playhead: number): void {
+    if (!Number.isFinite(playhead)) return;
     this.playhead = playhead;
     if (this.config.enabled) {
       this.map?.triggerRepaint();
@@ -752,76 +778,119 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
     }
   }
 
-  onAdd(map: maplibregl.Map, gl: WebGL2RenderingContext): void {
-    this.map = map;
-    this.gl = gl;
+  private disposeGlResources(gl: WebGL2RenderingContext): void {
+    if (!gl.isContextLost()) {
+      for (const b of this.programs.values()) {
+        if (b.vao) gl.deleteVertexArray(b.vao);
+        gl.deleteProgram(b.program);
+      }
+      if (this.meshBuf) gl.deleteBuffer(this.meshBuf);
+      if (this.precipLutTex) gl.deleteTexture(this.precipLutTex);
+      if (this.neutralFlowTex) gl.deleteTexture(this.neutralFlowTex);
+      if (this.zeroHeightTex) gl.deleteTexture(this.zeroHeightTex);
+      for (const e of this.fieldTextures.values()) gl.deleteTexture(e.tex);
+      for (const e of this.heightTextures.values()) gl.deleteTexture(e.tex);
+      for (const e of this.flowTextures.values()) gl.deleteTexture(e.tex);
+    }
     this.programs.clear();
-
-    const divs = isCompactGpu() ? 64 : 80;
-    const mesh = buildUnitGridMesh(divs, divs);
-    this.meshVertCount = mesh.length / 2;
-    this.meshBuf = gl.createBuffer();
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.meshBuf);
-    gl.bufferData(gl.ARRAY_BUFFER, mesh, gl.STATIC_DRAW);
-
-    this.precipLutTex = gl.createTexture();
-    this.neutralFlowTex = gl.createTexture();
-    this.zeroHeightTex = gl.createTexture();
-
-    gl.activeTexture(gl.TEXTURE2);
-    gl.bindTexture(gl.TEXTURE_2D, this.neutralFlowTex);
-    gl.texImage2D(
-      gl.TEXTURE_2D,
-      0,
-      gl.RGBA,
-      1,
-      1,
-      0,
-      gl.RGBA,
-      gl.UNSIGNED_BYTE,
-      new Uint8Array([128, 128, 0, 255]),
-    );
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-
-    gl.activeTexture(gl.TEXTURE4);
-    gl.bindTexture(gl.TEXTURE_2D, this.zeroHeightTex);
-    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-    gl.texImage2D(
-      gl.TEXTURE_2D,
-      0,
-      gl.R8,
-      1,
-      1,
-      0,
-      gl.RED,
-      gl.UNSIGNED_BYTE,
-      new Uint8Array([0]),
-    );
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-
-    this.uploadedPalette = null;
-  }
-
-  onRemove(_map: maplibregl.Map, gl: WebGL2RenderingContext): void {
-    for (const b of this.programs.values()) gl.deleteProgram(b.program);
-    this.programs.clear();
-    if (this.meshBuf) gl.deleteBuffer(this.meshBuf);
-    if (this.precipLutTex) gl.deleteTexture(this.precipLutTex);
-    if (this.neutralFlowTex) gl.deleteTexture(this.neutralFlowTex);
-    if (this.zeroHeightTex) gl.deleteTexture(this.zeroHeightTex);
-    for (const e of this.fieldTextures.values()) gl.deleteTexture(e.tex);
-    for (const e of this.heightTextures.values()) gl.deleteTexture(e.tex);
-    for (const e of this.flowTextures.values()) gl.deleteTexture(e.tex);
     this.fieldTextures.clear();
     this.heightTextures.clear();
     this.flowTextures.clear();
     this.meshBuf = null;
+    this.precipLutTex = null;
+    this.neutralFlowTex = null;
+    this.zeroHeightTex = null;
+    this.uploadedPalette = null;
+    this.filterDirty = false;
+  }
+
+  onAdd(map: maplibregl.Map, gl: WebGL2RenderingContext): void {
+    if (this.gl === gl) {
+      this.disposeGlResources(gl);
+    } else {
+      this.programs.clear();
+      this.fieldTextures.clear();
+      this.heightTextures.clear();
+      this.flowTextures.clear();
+      this.meshBuf = null;
+      this.precipLutTex = null;
+      this.neutralFlowTex = null;
+      this.zeroHeightTex = null;
+      this.uploadedPalette = null;
+      this.filterDirty = false;
+    }
+    this.map = map;
+    this.gl = gl;
+    this.lastPrewarmSig = '';
+
+    if (gl.isContextLost()) return;
+
+    withSavedSetupGlState(gl, () => {
+      const divs = isCompactGpu() ? 64 : 80;
+      const mesh = buildUnitGridMesh(divs, divs);
+      this.meshVertCount = mesh.length / 2;
+      const meshBuf = gl.createBuffer();
+      const precipLutTex = gl.createTexture();
+      const neutralFlowTex = gl.createTexture();
+      const zeroHeightTex = gl.createTexture();
+      if (!meshBuf || !precipLutTex || !neutralFlowTex || !zeroHeightTex) {
+        if (meshBuf) gl.deleteBuffer(meshBuf);
+        if (precipLutTex) gl.deleteTexture(precipLutTex);
+        if (neutralFlowTex) gl.deleteTexture(neutralFlowTex);
+        if (zeroHeightTex) gl.deleteTexture(zeroHeightTex);
+        return;
+      }
+
+      this.meshBuf = meshBuf;
+      gl.bindBuffer(gl.ARRAY_BUFFER, meshBuf);
+      gl.bufferData(gl.ARRAY_BUFFER, mesh, gl.STATIC_DRAW);
+
+      this.precipLutTex = precipLutTex;
+      this.neutralFlowTex = neutralFlowTex;
+      this.zeroHeightTex = zeroHeightTex;
+
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, neutralFlowTex);
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+      gl.texImage2D(
+        gl.TEXTURE_2D,
+        0,
+        gl.RGBA,
+        1,
+        1,
+        0,
+        gl.RGBA,
+        gl.UNSIGNED_BYTE,
+        new Uint8Array([128, 128, 0, 255]),
+      );
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+
+      gl.bindTexture(gl.TEXTURE_2D, zeroHeightTex);
+      gl.texImage2D(
+        gl.TEXTURE_2D,
+        0,
+        gl.R8,
+        1,
+        1,
+        0,
+        gl.RED,
+        gl.UNSIGNED_BYTE,
+        new Uint8Array([0]),
+      );
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    });
+  }
+
+  onRemove(_map: maplibregl.Map, gl: WebGL2RenderingContext): void {
+    this.disposeGlResources(gl);
+    this.lastPrewarmSig = '';
+    this.packScratch = new Uint8Array(0);
     this.gl = null;
     this.map = null;
   }
@@ -829,11 +898,18 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
   private getOrCompileProgram(
     gl: WebGL2RenderingContext,
     shaderData: maplibregl.CustomRenderMethodInput['shaderData'],
-  ): ReliefProgramBundle {
+  ): ReliefProgramBundle | null {
+    if (!this.meshBuf) return null;
     const existing = this.programs.get(shaderData.variantName);
     if (existing) return existing;
     const vs = buildProjectionVertexSource(shaderData, STORM_RELIEF_VERTEX_BODY);
-    const bundle = buildReliefProgramBundle(gl, vs, `StormRelief3D:${shaderData.variantName}`);
+    const bundle = buildReliefProgramBundle(
+      gl,
+      vs,
+      `StormRelief3D:${shaderData.variantName}`,
+      this.meshBuf,
+    );
+    if (!bundle) return null;
     this.programs.set(shaderData.variantName, bundle);
     return bundle;
   }
@@ -856,6 +932,7 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
     gl.bindTexture(gl.TEXTURE_2D, this.precipLutTex);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 256, 4, 0, gl.RGBA, gl.UNSIGNED_BYTE, packed);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
@@ -934,7 +1011,7 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
     canadaRing?: Array<Uint8Array | undefined>,
     canadaKnownMask = 0x1ff,
     canadaResPx?: number,
-  ): TexEntry {
+  ): TexEntry | null {
     let nbrMask = primaryKnownMask << 9;
     for (let i = 0; i < 9; i++) {
       if (primaryRing[i]) nbrMask |= 1 << i;
@@ -1002,12 +1079,14 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
       }
     }
 
-    const tex = existing ? existing.tex : gl.createTexture()!;
+    const tex = existing ? existing.tex : gl.createTexture();
+    if (!tex) return null;
     const filter = this.config.smooth ? gl.LINEAR : gl.NEAREST;
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, size, size, 0, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
@@ -1037,7 +1116,7 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
     key: string,
     heightRing: Array<Uint8Array | undefined>,
     knownMask: number,
-  ): TexEntry {
+  ): TexEntry | null {
     let nbrMask = knownMask << 9;
     for (let i = 0; i < 9; i++) {
       if (heightRing[i]) nbrMask |= 1 << i;
@@ -1053,7 +1132,8 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
 
     const padded = buildClampedPaddedField(heightRing, knownMask, ECHO_TOP_TILE_RES, HEIGHT_PAD_PX);
     const size = padded.size;
-    const tex = existing ? existing.tex : gl.createTexture()!;
+    const tex = existing ? existing.tex : gl.createTexture();
+    if (!tex) return null;
     gl.activeTexture(gl.TEXTURE4);
     gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
@@ -1068,6 +1148,7 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
       gl.UNSIGNED_BYTE,
       padded.data,
     );
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
@@ -1112,7 +1193,8 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
       }
       return null;
     }
-    const tex = gl.createTexture()!;
+    const tex = gl.createTexture();
+    if (!tex) return null;
     gl.activeTexture(gl.TEXTURE2);
     gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
@@ -1127,6 +1209,7 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
       gl.UNSIGNED_BYTE,
       cached.rgba,
     );
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
@@ -1155,7 +1238,11 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
       cfg.compositeMode === 'us-ptype' ||
       cfg.frames.length === 0 ||
       !this.meshBuf ||
-      !this.map
+      !this.precipLutTex ||
+      !this.neutralFlowTex ||
+      !this.zeroHeightTex ||
+      !this.map ||
+      gl.isContextLost()
     ) {
       return;
     }
@@ -1178,7 +1265,7 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
     if (lodTiles.length === 0) return;
 
     const bundle = this.getOrCompileProgram(gl, args.shaderData);
-    this.uploadLuts(gl, cfg.palette);
+    if (!bundle) return;
 
     const frameA = cfg.frames[idxA];
     const frameB = cfg.frames[idxB];
@@ -1192,7 +1279,11 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
     const tilesToDraw: PreparedReliefTile[] = [];
     const deferredNeighborRequests: Array<{ iso: string; z: number; x: number; y: number }> = [];
 
-    for (let ti = 0; ti < lodTiles.length; ti++) {
+    try {
+      this.applyPendingFilterUpdate(gl);
+      this.uploadLuts(gl, cfg.palette);
+
+      for (let ti = 0; ti < lodTiles.length; ti++) {
       const { z, x, y, srcZ, srcX, srcY } = lodTiles[ti];
       const n = 2 ** z;
       const span = 1 / n;
@@ -1260,8 +1351,8 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
         frameA.kind !== 'hrrr' && tileIntersectsNoaaEchoTops(idealHZ, idealHX, idealHY);
 
       let heightMode = 0;
-      let heightTexA = this.zeroHeightTex!;
-      let heightTexB = this.zeroHeightTex!;
+      let heightTexA = this.zeroHeightTex;
+      let heightTexB = this.zeroHeightTex;
       let hPadFrac = 0;
       let hTexelSize = 1 / ECHO_TOP_TILE_RES;
       let usedHZ = idealHZ;
@@ -1314,8 +1405,8 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
           // shader's feathered CONUS stratiform deck lifts sub-18 dBZ clouds seamlessly while
           // still tapering cleanly to 0 outside NOAA coverage (unless estimatedOutsideConus is on).
           heightMode = cfg.estimatedOutsideConus ? 2 : 1;
-          heightTexA = this.zeroHeightTex!;
-          heightTexB = this.zeroHeightTex!;
+          heightTexA = this.zeroHeightTex;
+          heightTexB = this.zeroHeightTex;
           if (tileMorphing && frameB.kind !== 'hrrr') {
             const cachedHB = getCachedEchoTopTile(frameB.isoTime, usedHZ, usedHX, usedHY);
             if (!cachedHB) {
@@ -1329,9 +1420,11 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
               );
               const hKeyB = `h:${frameB.isoTime || 'live'}/${usedHZ}/${usedHX}/${usedHY}`;
               const hEntryB = this.getOrUploadHeightTexture(gl, hKeyB, hRingB, hKnownB);
-              heightTexB = hEntryB.tex;
-              hPadFrac = hEntryB.padPx / (hEntryB.resPx + 2 * hEntryB.padPx);
-              hTexelSize = 1 / (hEntryB.resPx + 2 * hEntryB.padPx);
+              if (hEntryB) {
+                heightTexB = hEntryB.tex;
+                hPadFrac = hEntryB.padPx / (hEntryB.resPx + 2 * hEntryB.padPx);
+                hTexelSize = 1 / (hEntryB.resPx + 2 * hEntryB.padPx);
+              }
             }
           }
         } else {
@@ -1359,10 +1452,12 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
           }
           const hKeyA = `h:${usedIsoA || 'live'}/${usedHZ}/${usedHX}/${usedHY}`;
           const hEntryA = this.getOrUploadHeightTexture(gl, hKeyA, hRingA, hKnownA);
-          heightTexA = hEntryA.tex;
-          heightTexB = hEntryA.tex;
-          hPadFrac = hEntryA.padPx / (hEntryA.resPx + 2 * hEntryA.padPx);
-          hTexelSize = 1 / (hEntryA.resPx + 2 * hEntryA.padPx);
+          if (hEntryA) {
+            heightTexA = hEntryA.tex;
+            heightTexB = hEntryA.tex;
+            hPadFrac = hEntryA.padPx / (hEntryA.resPx + 2 * hEntryA.padPx);
+            hTexelSize = 1 / (hEntryA.resPx + 2 * hEntryA.padPx);
+          }
 
           if (tileMorphing && frameB.kind !== 'hrrr') {
             const cachedHB = getCachedEchoTopTile(frameB.isoTime, usedHZ, usedHX, usedHY);
@@ -1376,9 +1471,12 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
                 usedHY,
               );
               const hKeyB = `h:${frameB.isoTime || 'live'}/${usedHZ}/${usedHX}/${usedHY}`;
-              heightTexB = this.getOrUploadHeightTexture(gl, hKeyB, hRingB, hKnownB).tex;
+              const hEntryB = this.getOrUploadHeightTexture(gl, hKeyB, hRingB, hKnownB);
+              if (hEntryB) {
+                heightTexB = hEntryB.tex;
+              }
             } else {
-              heightTexB = this.zeroHeightTex!;
+              heightTexB = this.zeroHeightTex;
             }
           }
         }
@@ -1429,9 +1527,10 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
         caPairA?.knownMask,
         256,
       );
+      if (!texEntryA) continue;
 
       let texB = texEntryA.tex;
-      let flowTex = this.neutralFlowTex!;
+      let flowTex = this.neutralFlowTex;
       let blendT = 0;
       let hasFlow = 0;
 
@@ -1473,20 +1572,22 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
           caPairB?.knownMask,
           256,
         );
-        texB = texEntryB.tex;
-        blendT = rawFrac;
+        if (texEntryB) {
+          texB = texEntryB.tex;
+          blendT = rawFrac;
 
-        if (
-          allowOpticalFlow &&
-          resA === resB &&
-          ringA.some(Boolean) &&
-          ringB.some(Boolean)
-        ) {
-          const fKey = `gpuflow:${mode}/${wTag}/${resA}/${frameA.isoTime || 'live'}:${frameA.iemOffset}->${frameB.isoTime || 'live'}:${frameB.iemOffset}/${srcZ}/${srcX}/${srcY}`;
-          const flowEntry = this.getOrRequestFlowTexture(gl, fKey, ringA, ringB, resA);
-          if (flowEntry) {
-            flowTex = flowEntry.tex;
-            hasFlow = 1;
+          if (
+            allowOpticalFlow &&
+            resA === resB &&
+            ringA.some(Boolean) &&
+            ringB.some(Boolean)
+          ) {
+            const fKey = `gpuflow:${mode}/${wTag}/${resA}/${frameA.isoTime || 'live'}:${frameA.iemOffset}->${frameB.isoTime || 'live'}:${frameB.iemOffset}/${srcZ}/${srcX}/${srcY}`;
+            const flowEntry = this.getOrRequestFlowTexture(gl, fKey, ringA, ringB, resA);
+            if (flowEntry) {
+              flowTex = flowEntry.tex;
+              hasFlow = 1;
+            }
           }
         }
       }
@@ -1560,113 +1661,119 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
       requestEchoTopTileAsync(r.iso, r.z, r.x, r.y, 'low');
     }
 
-    if (tilesToDraw.length === 0) return;
+      if (tilesToDraw.length === 0) return;
 
-    // Adaptive continental-to-metro vertical exaggeration + smooth oblique pitch compensation
-    // (offsets wide-angle FOV depth foreshortening at low viewing angles so storms stay proud & dramatic!)
-    const zoom = this.map.getZoom();
-    const reliefMult = Math.max(0.65, Math.min(2.0, cfg.terrainExaggeration / 1.35));
-    const zoomExag = Math.max(
-      1.75,
-      Math.min(9.5, 1.75 + Math.pow(Math.max(0, 8.8 - zoom), 1.35) * 0.82),
-    );
-    const pitchLift = 1.0 + Math.pow(Math.max(0, (pitch - 28) / 44), 1.25) * 0.52;
-    const heightScaleM = ECHO_TOP_MAX_M * zoomExag * reliefMult * pitchLift;
-    const slopeGain = Math.max(3.4, Math.min(8.2, 3.8 + (8.0 - zoom) * 0.58)) * reliefMult;
+      // Adaptive continental-to-metro vertical exaggeration + smooth oblique pitch compensation
+      // (offsets wide-angle FOV depth foreshortening at low viewing angles so storms stay proud & dramatic!)
+      const zoom = this.map.getZoom();
+      const reliefMult = Math.max(0.65, Math.min(2.0, cfg.terrainExaggeration / 1.35));
+      const zoomExag = Math.max(
+        1.75,
+        Math.min(9.5, 1.75 + Math.pow(Math.max(0, 8.8 - zoom), 1.35) * 0.82),
+      );
+      const pitchLift = 1.0 + Math.pow(Math.max(0, (pitch - 28) / 44), 1.25) * 0.52;
+      const heightScaleM = ECHO_TOP_MAX_M * zoomExag * reliefMult * pitchLift;
+      const slopeGain = Math.max(3.4, Math.min(8.2, 3.8 + (8.0 - zoom) * 0.58)) * reliefMult;
 
-    gl.useProgram(bundle.program);
-    gl.disable(gl.STENCIL_TEST);
-    gl.disable(gl.CULL_FACE);
-    gl.enable(gl.DEPTH_TEST);
-    gl.depthFunc(gl.LEQUAL);
+      gl.useProgram(bundle.program);
+      gl.disable(gl.STENCIL_TEST);
+      gl.disable(gl.CULL_FACE);
+      gl.enable(gl.DEPTH_TEST);
+      gl.depthFunc(gl.LEQUAL);
 
-    uploadProjectionUniforms(gl, bundle.projLocs, proj);
-    gl.uniform1f(bundle.uMaxFlowUv, MAX_FLOW_UV);
-    gl.uniform1f(bundle.uSmoothMerc, computeWorldSmoothMerc(zoom));
-    gl.uniform1f(bundle.uOpacity, Math.min(0.95, cfg.opacity * 1.04));
-    gl.uniform1f(bundle.uMinDbzNorm, Math.max(0, Math.min(0.85, cfg.minDbz / 75)));
-    gl.uniform1f(bundle.uBloom, cfg.stormBloom && cfg.theme === 'dark' ? 1.0 : 0.0);
-    gl.uniform1f(bundle.uHeightScaleM, heightScaleM);
-    gl.uniform1f(bundle.uPitchBlend, pitchBlend);
-    gl.uniform1f(bundle.uIsDark, cfg.theme === 'dark' ? 1.0 : 0.0);
-    gl.uniform1f(bundle.uSlopeGain, slopeGain);
+      uploadProjectionUniforms(gl, bundle.projLocs, proj);
+      gl.uniform1f(bundle.uMaxFlowUv, MAX_FLOW_UV);
+      gl.uniform1f(bundle.uSmoothMerc, computeWorldSmoothMerc(zoom));
+      gl.uniform1f(bundle.uOpacity, Math.min(0.95, cfg.opacity * 1.04));
+      gl.uniform1f(bundle.uMinDbzNorm, Math.max(0, Math.min(0.85, cfg.minDbz / 75)));
+      gl.uniform1f(bundle.uBloom, cfg.stormBloom && cfg.theme === 'dark' ? 1.0 : 0.0);
+      gl.uniform1f(bundle.uHeightScaleM, heightScaleM);
+      gl.uniform1f(bundle.uPitchBlend, pitchBlend);
+      gl.uniform1f(bundle.uIsDark, cfg.theme === 'dark' ? 1.0 : 0.0);
+      gl.uniform1f(bundle.uSlopeGain, slopeGain);
 
-    gl.activeTexture(gl.TEXTURE3);
-    gl.bindTexture(gl.TEXTURE_2D, this.precipLutTex);
-    gl.uniform1i(bundle.uPrecipLut, 3);
+      gl.activeTexture(gl.TEXTURE3);
+      gl.bindTexture(gl.TEXTURE_2D, this.precipLutTex);
+      gl.uniform1i(bundle.uPrecipLut, 3);
 
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.meshBuf);
-    gl.enableVertexAttribArray(bundle.aUv);
-    gl.vertexAttribPointer(bundle.aUv, 2, gl.FLOAT, false, 0, 0);
-
-    const drawAllTiles = () => {
-      for (let i = 0; i < tilesToDraw.length; i++) {
-        const t = tilesToDraw[i];
-        gl.uniform4f(bundle.uTileRect, t.x * t.span, t.y * t.span, t.span, t.span);
-        gl.uniform4f(
-          bundle.uFieldSubRect,
-          t.fieldSubX,
-          t.fieldSubY,
-          t.fieldSubW,
-          t.fieldSubH,
-        );
-        gl.uniform4f(
-          bundle.uHeightSubRect,
-          t.heightSubX,
-          t.heightSubY,
-          t.heightSubW,
-          t.heightSubH,
-        );
-        gl.uniform1f(bundle.uBlendT, t.blendT);
-        gl.uniform1f(bundle.uHasFlow, t.hasFlow);
-        gl.uniform1f(bundle.uTexelSize, t.texelSize);
-        gl.uniform1f(bundle.uPadFrac, t.padFrac);
-        gl.uniform1f(bundle.uHPadFrac, t.hPadFrac);
-        gl.uniform1f(bundle.uHTexelSize, t.hTexelSize);
-        gl.uniform1f(bundle.uHeightMode, t.heightMode);
-
-        gl.activeTexture(gl.TEXTURE0);
-        gl.bindTexture(gl.TEXTURE_2D, t.texA);
-        gl.uniform1i(bundle.uTexA, 0);
-
-        gl.activeTexture(gl.TEXTURE1);
-        gl.bindTexture(gl.TEXTURE_2D, t.texB);
-        gl.uniform1i(bundle.uTexB, 1);
-
-        gl.activeTexture(gl.TEXTURE2);
-        gl.bindTexture(gl.TEXTURE_2D, t.flowTex);
-        gl.uniform1i(bundle.uFlowTex, 2);
-
-        gl.activeTexture(gl.TEXTURE4);
-        gl.bindTexture(gl.TEXTURE_2D, t.heightTexA);
-        gl.uniform1i(bundle.uHeightTexA, 4);
-
-        gl.activeTexture(gl.TEXTURE5);
-        gl.bindTexture(gl.TEXTURE_2D, t.heightTexB);
-        gl.uniform1i(bundle.uHeightTexB, 5);
-
-        gl.drawArrays(gl.TRIANGLES, 0, this.meshVertCount);
+      if (bundle.vao) {
+        gl.bindVertexArray(bundle.vao);
+      } else if (bundle.aUv >= 0) {
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.meshBuf);
+        gl.enableVertexAttribArray(bundle.aUv);
+        gl.vertexAttribPointer(bundle.aUv, 2, gl.FLOAT, false, 0, 0);
       }
-    };
 
-    // Pass 1: Hardware depth pre-pass against terrain & foreground storm towers (eliminates translucent backface overdraw!)
-    gl.disable(gl.BLEND);
-    gl.colorMask(false, false, false, false);
-    gl.depthMask(true);
-    gl.uniform1f(bundle.uDepthOnly, 1.0);
-    drawAllTiles();
+      const drawAllTiles = () => {
+        for (let i = 0; i < tilesToDraw.length; i++) {
+          const t = tilesToDraw[i];
+          gl.uniform4f(bundle.uTileRect, t.x * t.span, t.y * t.span, t.span, t.span);
+          gl.uniform4f(
+            bundle.uFieldSubRect,
+            t.fieldSubX,
+            t.fieldSubY,
+            t.fieldSubW,
+            t.fieldSubH,
+          );
+          gl.uniform4f(
+            bundle.uHeightSubRect,
+            t.heightSubX,
+            t.heightSubY,
+            t.heightSubW,
+            t.heightSubH,
+          );
+          gl.uniform1f(bundle.uBlendT, t.blendT);
+          gl.uniform1f(bundle.uHasFlow, t.hasFlow);
+          gl.uniform1f(bundle.uTexelSize, t.texelSize);
+          gl.uniform1f(bundle.uPadFrac, t.padFrac);
+          gl.uniform1f(bundle.uHPadFrac, t.hPadFrac);
+          gl.uniform1f(bundle.uHTexelSize, t.hTexelSize);
+          gl.uniform1f(bundle.uHeightMode, t.heightMode);
 
-    // Pass 2: Shaded front-most 3D storm-canopy pass blended seamlessly over terrain & ground footprint
-    gl.colorMask(true, true, true, true);
-    gl.depthMask(false);
-    gl.enable(gl.BLEND);
-    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-    gl.uniform1f(bundle.uDepthOnly, 0.0);
-    drawAllTiles();
+          gl.activeTexture(gl.TEXTURE0);
+          gl.bindTexture(gl.TEXTURE_2D, t.texA);
+          gl.uniform1i(bundle.uTexA, 0);
 
-    // Restore clean GL state for subsequent MapLibre layers
-    gl.depthMask(true);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.disableVertexAttribArray(bundle.aUv);
+          gl.activeTexture(gl.TEXTURE1);
+          gl.bindTexture(gl.TEXTURE_2D, t.texB);
+          gl.uniform1i(bundle.uTexB, 1);
+
+          gl.activeTexture(gl.TEXTURE2);
+          gl.bindTexture(gl.TEXTURE_2D, t.flowTex);
+          gl.uniform1i(bundle.uFlowTex, 2);
+
+          gl.activeTexture(gl.TEXTURE4);
+          gl.bindTexture(gl.TEXTURE_2D, t.heightTexA);
+          gl.uniform1i(bundle.uHeightTexA, 4);
+
+          gl.activeTexture(gl.TEXTURE5);
+          gl.bindTexture(gl.TEXTURE_2D, t.heightTexB);
+          gl.uniform1i(bundle.uHeightTexB, 5);
+
+          gl.drawArrays(gl.TRIANGLES, 0, this.meshVertCount);
+        }
+      };
+
+      // Pass 1: Hardware depth pre-pass against terrain & foreground storm towers (eliminates translucent backface overdraw!)
+      gl.disable(gl.BLEND);
+      gl.colorMask(false, false, false, false);
+      gl.depthMask(true);
+      gl.uniform1f(bundle.uDepthOnly, 1.0);
+      drawAllTiles();
+
+      // Pass 2: Shaded front-most 3D storm-canopy pass blended seamlessly over terrain & ground footprint
+      gl.colorMask(true, true, true, true);
+      gl.depthMask(false);
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+      gl.uniform1f(bundle.uDepthOnly, 0.0);
+      drawAllTiles();
+
+      if (!bundle.vao && bundle.aUv >= 0) {
+        gl.disableVertexAttribArray(bundle.aUv);
+      }
+    } finally {
+      resetCustomLayerGlState(gl);
+    }
   }
 }

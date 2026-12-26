@@ -1,8 +1,14 @@
+import { fetchWithTimeout, safeParseJson } from '../utils/fetchWithTimeout';
 import type {
   StormCellAttribute,
   StormSeverityTier,
   StormTracksBundle,
 } from '../types/radar';
+
+function finiteNum(val: unknown, fallback = 0): number {
+  const n = typeof val === 'number' ? val : typeof val === 'string' && val.trim() ? Number(val) : NaN;
+  return Number.isFinite(n) ? n : fallback;
+}
 
 const IEM_NEXRAD_ATTR_URL = 'https://mesonet.agron.iastate.edu/geojson/nexrad_attr.geojson';
 
@@ -45,6 +51,14 @@ export function destinationPoint(
   bearingDeg: number,
   distKm: number,
 ): [number, number] {
+  if (
+    !Number.isFinite(lat) ||
+    !Number.isFinite(lon) ||
+    !Number.isFinite(bearingDeg) ||
+    !Number.isFinite(distKm)
+  ) {
+    return [Number.isFinite(lon) ? lon : 0, Number.isFinite(lat) ? lat : 0];
+  }
   const ang = distKm / EARTH_RADIUS_KM;
   const brng = bearingDeg * DEG2RAD;
   const lat1 = lat * DEG2RAD;
@@ -63,7 +77,8 @@ export function destinationPoint(
       Math.sin(brng) * sinAng * cosLat1,
       cosAng - sinLat1 * Math.sin(lat2),
     );
-  return [lon2 * RAD2DEG, lat2 * RAD2DEG];
+  const normLon = ((((lon2 * RAD2DEG) + 540) % 360) + 360) % 360 - 180;
+  return [normLon, lat2 * RAD2DEG];
 }
 
 /** Converts 3-letter IEM NEXRAD code (e.g. "OKX", "ADW", "JUA", "HKM") to standard 4-letter ICAO station ID. */
@@ -185,31 +200,38 @@ export function createEmptyStormTracksBundle(): StormTracksBundle {
 export async function fetchNexradStormTracks(
   signal?: AbortSignal,
 ): Promise<StormTracksBundle> {
-  const res = await fetch(IEM_NEXRAD_ATTR_URL, {
-    headers: { Accept: 'application/geo+json, application/json' },
-    signal,
-  });
+  const res = await fetchWithTimeout(
+    IEM_NEXRAD_ATTR_URL,
+    {
+      headers: { Accept: 'application/geo+json, application/json' },
+      signal,
+    },
+    10_000,
+  );
   if (!res.ok) {
     throw new Error(`IEM NEXRAD storm attributes HTTP ${res.status}`);
   }
-  const raw = (await res.json()) as { features?: RawNexradAttrFeature[] };
-  const rawFeatures = Array.isArray(raw.features) ? raw.features : [];
+  const raw = await safeParseJson<{ features?: RawNexradAttrFeature[] }>(res);
+  const rawFeatures = Array.isArray(raw?.features) ? raw.features : [];
   if (rawFeatures.length === 0) {
     return createEmptyStormTracksBundle();
   }
 
-  // Parse and deduplicate overlapping adjacent-radar detections into a ~0.11° (~11 km) spatial grid,
+  // Parse and deduplicate overlapping adjacent-radar detections into a ~0.16° (~16 km) spatial grid,
   // preserving the highest-severity (TVS > Meso > Hail > Max dBZ > VIL) detection per storm core.
   const spatialBest = new Map<string, StormCellAttribute>();
   const usedIds = new Set<string>();
 
   for (const f of rawFeatures) {
+    if (!f || typeof f !== 'object') continue;
     const coords = f.geometry?.coordinates;
     const p = f.properties;
-    if (!coords || coords.length < 2 || !p) continue;
+    if (!Array.isArray(coords) || coords.length < 2 || !p) continue;
     const lon = Number(coords[0]);
     const lat = Number(coords[1]);
-    if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue;
+    if (!Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180) {
+      continue;
+    }
 
     const nexrad = String(p.nexrad ?? '').trim().toUpperCase();
     const stormId = String(p.storm_id ?? '').trim().toUpperCase() || '??';
@@ -220,20 +242,22 @@ export async function fetchNexradStormTracks(
       rawTvs === 'TVS' ? 'TVS' : rawTvs === 'ETVS' ? 'ETVS' : 'NONE';
 
     const mesoNum =
-      p.meso !== undefined && p.meso !== null && String(p.meso).toUpperCase() !== 'NONE'
+      (typeof p.meso === 'number' || typeof p.meso === 'string') &&
+      String(p.meso).trim().toUpperCase() !== 'NONE' &&
+      String(p.meso).trim() !== ''
         ? Number(p.meso)
         : NaN;
     const meso = Number.isFinite(mesoNum) && mesoNum > 0 ? Math.round(mesoNum) : null;
 
-    const posh = Math.max(0, Math.min(100, Number(p.posh) || 0));
-    const poh = Math.max(0, Math.min(100, Number(p.poh) || 0));
-    const maxHailIn = Math.max(0, Number(p.max_size) || 0);
-    const vil = Math.max(0, Math.round(Number(p.vil) || 0));
-    const maxDbz = Math.max(0, Math.round(Number(p.max_dbz) || 0));
-    const maxDbzHeightKft = Math.max(0, Number(p.max_dbz_height) || 0);
-    const topKft = Math.max(0, Number(p.top) || 0);
-    const motionFromDeg = ((Number(p.drct) || 0) % 360 + 360) % 360;
-    const speedKt = Math.max(0, Math.min(150, Math.round(Number(p.sknt) || 0)));
+    const posh = Math.max(0, Math.min(100, finiteNum(p.posh, 0)));
+    const poh = Math.max(0, Math.min(100, finiteNum(p.poh, 0)));
+    const maxHailIn = Math.max(0, finiteNum(p.max_size, 0));
+    const vil = Math.max(0, Math.round(finiteNum(p.vil, 0)));
+    const maxDbz = Math.max(0, Math.round(finiteNum(p.max_dbz, 0)));
+    const maxDbzHeightKft = Math.max(0, finiteNum(p.max_dbz_height, 0));
+    const topKft = Math.max(0, finiteNum(p.top, 0));
+    const motionFromDeg = ((finiteNum(p.drct, 0) % 360) + 360) % 360;
+    const speedKt = Math.max(0, Math.min(150, Math.round(finiteNum(p.sknt, 0))));
     const motionToDeg = (motionFromDeg + 180) % 360;
 
     // Skip very weak sub-42 dBZ benign showers unless they carry TVS, true Meso (>=5), or Hail probability
@@ -260,7 +284,12 @@ export async function fetchNexradStormTracks(
 
     let id = `${nexrad}-${stormId}`;
     if (usedIds.has(id)) {
-      id = `${id}-${Math.round(lat * 100)}_${Math.round(lon * 100)}`;
+      const baseWithCoord = `${id}-${Math.round(lat * 100)}_${Math.round(lon * 100)}`;
+      id = baseWithCoord;
+      let suffix = 2;
+      while (usedIds.has(id)) {
+        id = `${baseWithCoord}-${suffix++}`;
+      }
     }
     usedIds.add(id);
 
@@ -271,8 +300,8 @@ export async function fetchNexradStormTracks(
       stormId,
       lat,
       lon,
-      azimuthDeg: Math.round(Number(p.azimuth) || 0),
-      rangeNm: Math.round(Number(p.range) || 0),
+      azimuthDeg: Math.round(finiteNum(p.azimuth, 0)),
+      rangeNm: Math.round(finiteNum(p.range, 0)),
       tvs,
       meso,
       posh,

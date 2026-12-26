@@ -421,44 +421,73 @@ function detectPressureCenters(
   return [...filterByKind('L'), ...filterByKind('H')];
 }
 
-export function generateIsobarsFromGrid(input: IsobarFieldInput): IsobarGeoJsonBundle {
-  const { west, south, east, north, cols, rows, hours, pressureHpa, hourFloat } = input;
-  const empty: IsobarGeoJsonBundle = {
+export function createEmptyIsobarBundle(): IsobarGeoJsonBundle {
+  return {
     contours: { type: 'FeatureCollection', features: [] },
     centers: { type: 'FeatureCollection', features: [] },
     stepHpa: 4,
     minHpa: 1013,
     maxHpa: 1013,
   };
+}
+
+const MIN_VALID_MSL_HPA = 850;
+const MAX_VALID_MSL_HPA = 1100;
+const MAX_CONTOUR_LEVELS = 80;
+
+function isValidMslHpa(v: number): boolean {
+  return Number.isFinite(v) && v >= MIN_VALID_MSL_HPA && v <= MAX_VALID_MSL_HPA;
+}
+
+export function generateIsobarsFromGrid(input: IsobarFieldInput): IsobarGeoJsonBundle {
+  const empty = createEmptyIsobarBundle();
+  if (!input || !input.pressureHpa) return empty;
+  const { west, south, east, north, cols, rows, hours, pressureHpa, hourFloat } = input;
+
+  if (
+    !Number.isInteger(cols) ||
+    !Number.isInteger(rows) ||
+    cols < 2 ||
+    rows < 2 ||
+    !Number.isInteger(hours) ||
+    hours < 1 ||
+    !Number.isFinite(west) ||
+    !Number.isFinite(east) ||
+    !Number.isFinite(south) ||
+    !Number.isFinite(north) ||
+    east <= west ||
+    north <= south
+  ) {
+    return empty;
+  }
 
   const cellCount = cols * rows;
-  if (cellCount === 0 || pressureHpa.length < cellCount) return empty;
+  const effectiveHours = Math.min(hours, Math.floor(pressureHpa.length / cellCount));
+  if (effectiveHours < 1) return empty;
 
-  const clampedH = Math.max(0, Math.min(hours - 1, hourFloat));
+  const safeHourFloat = Number.isFinite(hourFloat) ? hourFloat : 0;
+  const clampedH = Math.max(0, Math.min(effectiveHours - 1, safeHourFloat));
   const h0 = Math.floor(clampedH);
-  const h1 = Math.min(hours - 1, h0 + 1);
+  const h1 = Math.min(effectiveHours - 1, h0 + 1);
   const th = clampedH - h0;
 
-  // Build temporal slice and fill any isolated NaN with grid mean
+  // Build temporal slice and fill any isolated missing/out-of-range values with grid mean
   const slice = new Float32Array(cellCount);
   let validSum = 0;
   let validCount = 0;
   for (let i = 0; i < cellCount; i++) {
     const a = pressureHpa[h0 * cellCount + i];
     const b = pressureHpa[h1 * cellCount + i];
-    const val =
-      Number.isFinite(a) && Number.isFinite(b)
-        ? a + (b - a) * th
-        : Number.isFinite(a)
-          ? a
-          : b;
+    const aOk = isValidMslHpa(a);
+    const bOk = isValidMslHpa(b);
+    const val = aOk && bOk ? a + (b - a) * th : aOk ? a : bOk ? b : Number.NaN;
     slice[i] = val;
     if (Number.isFinite(val)) {
       validSum += val;
       validCount++;
     }
   }
-  if (validCount < cellCount * 0.5) return empty;
+  if (validCount < cellCount * 0.5 || validCount === 0) return empty;
   const meanVal = validSum / validCount;
   for (let i = 0; i < cellCount; i++) {
     if (!Number.isFinite(slice[i])) slice[i] = meanVal;
@@ -499,6 +528,7 @@ export function generateIsobarsFromGrid(input: IsobarFieldInput): IsobarGeoJsonB
     }
   }
 
+  if (!Number.isFinite(minHpa) || !Number.isFinite(maxHpa)) return empty;
   const spanHpa = maxHpa - minHpa;
   const stepHpa = spanHpa < 10 ? 2 : 4;
   const startLevel = Math.ceil(minHpa / stepHpa) * stepHpa;
@@ -510,7 +540,12 @@ export function generateIsobarsFromGrid(input: IsobarFieldInput): IsobarGeoJsonB
   const latStep = spanLat / (SUB_ROWS - 1);
 
   const contourFeatures: GeoJSON.Feature[] = [];
-  for (let level = startLevel; level <= endLevel; level += stepHpa) {
+  let levelCount = 0;
+  for (
+    let level = startLevel;
+    level <= endLevel && levelCount < MAX_CONTOUR_LEVELS;
+    level += stepHpa, levelCount++
+  ) {
     const polylines = traceContourLevel(
       smooth,
       SUB_COLS,
