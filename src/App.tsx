@@ -1742,7 +1742,6 @@ export default function App() {
         basemapLoading={themePrefs.basemapLoading}
         onChangeBasemap={themePrefs.setBasemap}
         onCycleBasemap={themePrefs.handleCycleBasemap}
-        onSettingsOpen={closeLocationInspector}
         units={themePrefs.units}
         onChangeUnits={themePrefs.setUnits}
         palette={palette}

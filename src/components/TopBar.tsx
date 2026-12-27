@@ -81,7 +81,6 @@ interface TopBarProps {
   basemapLoading?: boolean;
   onChangeBasemap: (style: BasemapStyle) => void;
   onCycleBasemap: () => void;
-  onSettingsOpen?: () => void;
   units: UnitPreferences;
   onChangeUnits: (u: UnitPreferences) => void;
   palette: PaletteId;
@@ -175,7 +174,6 @@ export function TopBar(props: TopBarProps) {
     basemapLoading = false,
     onChangeBasemap,
     onCycleBasemap,
-    onSettingsOpen,
     units,
     onChangeUnits,
     palette,
@@ -218,7 +216,6 @@ export function TopBar(props: TopBarProps) {
       setSettingsOpen(open);
       if (open) {
         setSettingsMounted(true);
-        onSettingsOpen?.();
       }
     };
     pop.addEventListener('toggle', onToggle);
@@ -226,7 +223,7 @@ export function TopBar(props: TopBarProps) {
       pop.removeEventListener('toggle', onToggle);
       document.documentElement.classList.remove('baric-settings-open');
     };
-  }, [onSettingsOpen]);
+  }, []);
 
   const hideSettingsPopover = () => {
     settingsPopoverRef.current?.hidePopover?.();

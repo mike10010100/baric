@@ -186,6 +186,7 @@ function SatelliteAndWindButtons(props: {
           className={`action-btn sat-btn ${satActive ? 'is-on' : ''}`}
           onClick={onToggleClouds}
           aria-pressed={satActive}
+          aria-label="Clouds and satellite overlay"
           title={cloudsTitle}
         >
           <Cloud size={15} aria-hidden="true" />
@@ -213,6 +214,7 @@ function SatelliteAndWindButtons(props: {
           className={`action-btn wind-btn ${windEnabled ? 'is-on' : ''}`}
           onClick={onToggleWind}
           aria-pressed={windEnabled}
+          aria-label="Wind streamlines overlay"
           title="Toggle 60 FPS animated GPU wind streamlines (W)"
         >
           <Wind size={15} aria-hidden="true" />
@@ -309,6 +311,7 @@ function RailLayerButtons(props: {
         className={`action-btn temp-btn action-item-temp ${tempEnabled ? 'is-on' : ''}`}
         onClick={onToggleTemp}
         aria-pressed={tempEnabled}
+        aria-label="Surface temperature overlay"
         title="Toggle live 2 m Surface Temperature Gradient & local microclimate labels (E)"
       >
         <Thermometer size={15} aria-hidden="true" />
@@ -320,6 +323,7 @@ function RailLayerButtons(props: {
         className={`action-btn isobars-btn action-item-isobars ${isobarsEnabled ? 'is-on' : ''}`}
         onClick={onToggleIsobars}
         aria-pressed={isobarsEnabled}
+        aria-label="Pressure isobars overlay"
         title="Toggle live Baric Isobars & High/Low pressure centers (I)"
       >
         <IsobarButtonIcon />
@@ -331,6 +335,7 @@ function RailLayerButtons(props: {
         className={`action-btn waves-btn action-item-waves ${wavesEnabled ? 'is-on' : ''}`}
         onClick={onToggleWaves}
         aria-pressed={wavesEnabled}
+        aria-label="Marine wave height overlay"
         title="Toggle live Marine Wave Height & Swell overlay — Global Oceans & Great Lakes (O)"
       >
         <Waves size={15} aria-hidden="true" />
@@ -341,6 +346,11 @@ function RailLayerButtons(props: {
         type="button"
         className={`action-btn alerts-btn action-item-alerts ${alertsEnabled ? 'is-on' : ''}`}
         onClick={onToggleAlerts}
+        aria-label={
+          alertsCount > 0
+            ? `Weather alerts overlay, ${alertsCount} active`
+            : 'Weather alerts overlay'
+        }
         title="Toggle live Weather Alerts (US NWS · Canada ECCC · MET Norway · SMHI)"
         aria-pressed={alertsEnabled}
       >
@@ -368,6 +378,7 @@ function RailLayerButtons(props: {
         onClick={onCycleBasemap}
         aria-pressed={basemap !== 'vector'}
         aria-busy={basemapLoading || undefined}
+        aria-label={`Cycle map basemap, current ${BASEMAP_SPECS[basemap].label}`}
         title={`Map Basemap: ${BASEMAP_SPECS[basemap].label} — click to cycle Vector · Satellite · Night · Live Earth (B)`}
       >
         {basemapLoading ? (
