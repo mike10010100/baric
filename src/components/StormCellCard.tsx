@@ -63,6 +63,24 @@ function severityTitle(cell: StormCellAttribute): string {
   }
 }
 
+function formatScitTrackSummary(cell: StormCellAttribute): string | null {
+  if (cell.trackSource !== 'nst') return null;
+  if (cell.isNewCell) return 'SCIT NEW · no forecast yet';
+  const parts: string[] = [];
+  if (cell.forecastHorizonMin && cell.forecastHorizonMin > 0) {
+    parts.push(`SCIT +${cell.forecastHorizonMin}m`);
+  } else {
+    parts.push('SCIT suppressed');
+  }
+  if (cell.pastPointsCount && cell.pastPointsCount > 0) {
+    parts.push(`${cell.pastPointsCount} past`);
+  }
+  if (cell.fcstErrNm != null && cell.fcstErrNm > 0) {
+    parts.push(`±${cell.fcstErrNm.toFixed(1)} nm`);
+  }
+  return parts.join(' · ');
+}
+
 export function StormCellCard({
   cell,
   units,
@@ -81,14 +99,17 @@ export function StormCellCard({
 
   const ageLabel = formatAge(cell.validIso);
   const motionHeading = formatWindCompass(cell.motionToDeg);
-  const motionText =
-    cell.speedKt >= 5
+  const motionText = cell.isNewCell
+    ? 'New cell'
+    : cell.speedKt >= 5
       ? `${motionHeading} at ${formatStormSpeed(cell.speedKt, units)}`
       : 'Stationary';
-  const motionSub =
-    cell.speedKt >= 5
-      ? `From ${String(cell.motionFromDeg).padStart(3, '0')}° · ${cell.speedKt} kt`
-      : 'No steady drift';
+  const scitSummary = formatScitTrackSummary(cell);
+  const motionSub = cell.isNewCell
+    ? (scitSummary ?? 'Tracking motion…')
+    : cell.speedKt >= 5
+      ? (scitSummary ?? `From ${String(cell.motionFromDeg).padStart(3, '0')}° · ${cell.speedKt} kt`)
+      : (scitSummary ?? 'No steady drift');
 
   const hasHail = cell.maxHailIn > 0 || cell.poh > 0 || cell.posh > 0;
   const hailPrimary =

@@ -21,7 +21,6 @@ import {
 } from '../providers/alertWatchdog';
 import { computePrecipEta } from '../providers/precipEta';
 import { onSteeringUpdated } from '../providers/steeringFlow';
-import { fetchNexradStormTracks } from '../providers/stormTracks';
 import { onTileFieldCached } from '../providers/tileHarmonizer';
 import { fetchPointWeather } from '../providers/weather';
 import type {
@@ -231,14 +230,17 @@ export function useLocationAndWatchdog({
 
   const refreshStormTracks = useCallback(() => {
     if (!stormTracksEnabledRef.current) return;
-    fetchNexradStormTracks()
+    void import('../providers/stormTracks')
+      .then(({ fetchNexradStormTracks }) =>
+        fetchNexradStormTracks(undefined, cameraViewRef.current.center),
+      )
       .then((bundle) => {
         if (!mountedRef.current) return;
         setStormTracksBundle(bundle);
         setSelectedStormCell((prev) => (prev ? (bundle.cellsById[prev.id] ?? null) : null));
       })
       .catch(() => {});
-  }, []);
+  }, [cameraViewRef]);
 
   // Load multi-agency alerts & run startup geolocation on mount
   useEffect(() => {
@@ -310,7 +312,10 @@ export function useLocationAndWatchdog({
     if (!stormTracksEnabled) return undefined;
     const ctrl = new AbortController();
     const loadTracks = () => {
-      fetchNexradStormTracks(ctrl.signal)
+      void import('../providers/stormTracks')
+        .then(({ fetchNexradStormTracks }) =>
+          fetchNexradStormTracks(ctrl.signal, cameraViewRef.current.center),
+        )
         .then((bundle) => {
           setStormTracksBundle(bundle);
           setSelectedStormCell((prev) => (prev ? (bundle.cellsById[prev.id] ?? null) : null));
@@ -328,7 +333,7 @@ export function useLocationAndWatchdog({
       ctrl.abort();
       window.clearInterval(timer);
     };
-  }, [stormTracksEnabled, pageVisibleRef]);
+  }, [stormTracksEnabled, pageVisibleRef, cameraViewRef]);
 
   const closeLocationInspector = useCallback(() => {
     pointWeatherReqIdRef.current++;

@@ -1,5 +1,5 @@
 import { sampleSteeringVectorAt, type SteeringVector } from './steeringFlow';
-import { destinationPoint } from './stormTracks';
+import { destinationPoint } from '../utils/geoMeasure';
 import { sampleCompositeAt, sampleLiveFieldFineAt, type FineRadarSample } from './tileHarmonizer';
 import type { Minutely15Point, PointWeather, PrecipType, TimelineFrame } from '../types/radar';
 

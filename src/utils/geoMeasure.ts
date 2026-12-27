@@ -39,6 +39,41 @@ export function bearingDeg(a: MeasurePoint, b: MeasurePoint): number {
 }
 
 /**
+ * Great-circle destination point starting at (lat, lon) traveling `distKm` on `bearingDeg`.
+ */
+export function destinationPoint(
+  lat: number,
+  lon: number,
+  bearing: number,
+  distKm: number,
+): [number, number] {
+  if (
+    !Number.isFinite(lat) ||
+    !Number.isFinite(lon) ||
+    !Number.isFinite(bearing) ||
+    !Number.isFinite(distKm)
+  ) {
+    return [Number.isFinite(lon) ? lon : 0, Number.isFinite(lat) ? lat : 0];
+  }
+  const ang = distKm / EARTH_RADIUS_KM;
+  const brng = bearing * DEG2RAD;
+  const lat1 = lat * DEG2RAD;
+  const lon1 = lon * DEG2RAD;
+  const sinLat1 = Math.sin(lat1);
+  const cosLat1 = Math.cos(lat1);
+  const sinAng = Math.sin(ang);
+  const cosAng = Math.cos(ang);
+
+  const lat2 = Math.asin(
+    Math.max(-1, Math.min(1, sinLat1 * cosAng + cosLat1 * sinAng * Math.cos(brng))),
+  );
+  const lon2 =
+    lon1 + Math.atan2(Math.sin(brng) * sinAng * cosLat1, cosAng - sinLat1 * Math.sin(lat2));
+  const normLon = ((((lon2 * RAD2DEG + 540) % 360) + 360) % 360) - 180;
+  return [normLon, lat2 * RAD2DEG];
+}
+
+/**
  * Generates smooth great-circle intermediate coordinates [lon, lat] for crisp geodesic rendering.
  */
 export function buildGeodesicLine(
