@@ -43,6 +43,7 @@ function formatAqTelemetry(telemetry: CursorTelemetry): string | null {
 }
 
 function formatAccumTelemetry(telemetry: CursorTelemetry, units: UnitPreferences): string | null {
+  if (telemetry.forecastAccumLabel) return telemetry.forecastAccumLabel;
   if (telemetry.accumSnowDepthM != null && telemetry.accumSnowDepthM >= 0.005) {
     const val =
       units.distance === 'mi'

@@ -169,6 +169,7 @@ function makeBatchedForecastItem(hours: number) {
       dew_point_2m: fillNum(hours, 6.4),
       precipitation_probability: fillNum(hours, 15),
       precipitation: fillNum(hours, 0),
+      rain: fillNum(hours, 0),
       snowfall: fillNum(hours, 0),
       weather_code: fillNum(hours, 2),
       wind_speed_10m: fillNum(hours, 14),
@@ -411,8 +412,14 @@ async function installJourneyMocks(
       const lats = (searchParams.get('latitude') ?? '').split(',').filter(Boolean);
       const firstLon = (searchParams.get('longitude') ?? '').split(',').find(Boolean);
       if (lats.length > 1) {
-        const requestedHours = Number(searchParams.get('forecast_hours') ?? '7');
-        const hours = Number.isFinite(requestedHours) && requestedHours > 7 ? requestedHours : 7;
+        const requestedHours = Number(searchParams.get('forecast_hours') ?? '');
+        const requestedDays = Number(searchParams.get('forecast_days') ?? '');
+        const hours =
+          Number.isFinite(requestedHours) && requestedHours > 7
+            ? requestedHours
+            : Number.isFinite(requestedDays) && requestedDays > 0
+              ? requestedDays * 24
+              : 7;
         await route.fulfill({
           status: 200,
           contentType: 'application/json',
@@ -546,6 +553,20 @@ async function installJourneyMocks(
         await route.fulfill({ status: 200, contentType: 'image/png', body: TINY_PNG });
         return;
       }
+    }
+
+    if (hostname === 'services9.arcgis.com') {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ type: 'FeatureCollection', features: [] }),
+      });
+      return;
+    }
+
+    if (hostname === 'mapservices.weather.noaa.gov') {
+      await route.fulfill({ status: 200, contentType: 'image/png', body: TINY_PNG });
+      return;
     }
 
     if (hostname === 'unidata-nexrad-level2.s3.amazonaws.com') {
@@ -1043,10 +1064,29 @@ test.describe('Trip Corridor, Nerd Dock & Measure journeys', () => {
     await expect(mileposts.getByRole('listitem').last()).toContainText('Boulder');
     await expect(tripPanel.getByText(/Driving route via OSRM/i)).toBeVisible();
 
-    // Adjust departure time preset and swap endpoints
+    // Adjust departure time preset (including 7-day synoptic horizon + forecast map sync) and swap endpoints
     const plus2hBtn = tripPanel.getByRole('button', { name: '+2h', exact: true });
     await plus2hBtn.click();
     await expect(plus2hBtn).toHaveAttribute('aria-pressed', 'true');
+
+    const plus72hBtn = tripPanel.getByRole('button', { name: '+72h', exact: true });
+    await plus72hBtn.click();
+    await expect(plus72hBtn).toHaveAttribute('aria-pressed', 'true');
+    await expect(tripPanel.getByText(/Days 3–6 synoptic rough plan/i)).toBeVisible();
+
+    // Toggle 72h Snow forecast overlay and sync 6h slice to departure slider
+    const fcstMapGroup = tripPanel.getByRole('group', { name: '72-hour forecast map overlays' });
+    const snowMapBtn = fcstMapGroup.getByRole('button', { name: 'Snow', exact: true });
+    await snowMapBtn.click();
+    await expect(snowMapBtn).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.getByText('Snow Fcst · 72h')).toBeVisible();
+
+    const stepAtDepartBtn = fcstMapGroup.getByRole('button', { name: '6h @ Depart', exact: true });
+    await stepAtDepartBtn.click();
+    await expect(stepAtDepartBtn).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.getByText('Snow Fcst · +66–72h')).toBeVisible();
+    await snowMapBtn.click();
+    await expect(snowMapBtn).toHaveAttribute('aria-pressed', 'false');
 
     await tripPanel.getByRole('button', { name: 'Swap start and destination' }).click();
     await expect(originInput).toHaveValue(/Boulder/i);

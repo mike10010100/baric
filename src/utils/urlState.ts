@@ -2,6 +2,7 @@ import type {
   AirQualityMode,
   BasemapStyle,
   CompositeMode,
+  ForecastAccumStep,
   OverlayState,
   PaletteId,
   PrecipAccumMode,
@@ -37,6 +38,7 @@ export interface ParsedUrlState {
   metarsEnabled?: boolean;
   airQualityMode?: AirQualityMode;
   precipAccumMode?: PrecipAccumMode;
+  forecastAccumStep?: ForecastAccumStep;
   tropicalEnabled?: boolean;
   wavesEnabled?: boolean;
   tempEnabled?: boolean;
@@ -85,6 +87,7 @@ export interface ShareableAppState {
   metarsEnabled?: boolean;
   airQualityMode?: AirQualityMode;
   precipAccumMode?: PrecipAccumMode;
+  forecastAccumStep?: ForecastAccumStep;
   tropicalEnabled?: boolean;
   wavesEnabled: boolean;
   tempEnabled: boolean;
@@ -309,6 +312,43 @@ function parseTempParam(params: URLSearchParams, out: ParsedUrlState): void {
   }
 }
 
+const ACCUM_URL_MAP: Record<string, PrecipAccumMode> = {
+  '24h': 'qpe24',
+  qpe24: 'qpe24',
+  '1': 'qpe24',
+  '72h': 'qpe72',
+  qpe72: 'qpe72',
+  snow: 'snow',
+  'snow-fcst': 'snowFcst',
+  snowfcst: 'snowFcst',
+  'ice-fcst': 'iceFcst',
+  icefcst: 'iceFcst',
+  'qpf-fcst': 'qpfFcst',
+  qpf: 'qpfFcst',
+  '0': 'off',
+  off: 'off',
+};
+
+function parseAccumAndStepParams(params: URLSearchParams, out: ParsedUrlState): void {
+  const accumRaw = params.get('accum')?.toLowerCase();
+  if (accumRaw && Object.hasOwn(ACCUM_URL_MAP, accumRaw)) {
+    out.precipAccumMode = ACCUM_URL_MAP[accumRaw];
+    out.hasAnyParam = true;
+  }
+  const fstepRaw = params.get('fstep')?.toLowerCase();
+  if (fstepRaw === 'total' || fstepRaw === '72h') {
+    out.forecastAccumStep = 'total';
+    out.hasAnyParam = true;
+    return;
+  }
+  if (!fstepRaw) return;
+  const parsedStep = Number(fstepRaw);
+  if (Number.isFinite(parsedStep) && parsedStep >= 0 && parsedStep <= 66) {
+    out.forecastAccumStep = Math.floor(parsedStep / 6) * 6;
+    out.hasAnyParam = true;
+  }
+}
+
 function parseOverlayParams(params: URLSearchParams, out: ParsedUrlState): void {
   // Accept both `&nerd=1` and legacy `&pro=1` so existing shared links keep working
   const nerdVal = parseBoolParam(params.get('nerd')) ?? parseBoolParam(params.get('pro'));
@@ -339,21 +379,7 @@ function parseOverlayParams(params: URLSearchParams, out: ParsedUrlState): void 
     out.airQualityMode = 'off';
     out.hasAnyParam = true;
   }
-  const accumRaw = params.get('accum')?.toLowerCase();
-  const accumMap: Record<string, PrecipAccumMode> = {
-    '24h': 'qpe24',
-    qpe24: 'qpe24',
-    '1': 'qpe24',
-    '72h': 'qpe72',
-    qpe72: 'qpe72',
-    snow: 'snow',
-    '0': 'off',
-    off: 'off',
-  };
-  if (accumRaw && accumRaw in accumMap) {
-    out.precipAccumMode = accumMap[accumRaw];
-    out.hasAnyParam = true;
-  }
+  parseAccumAndStepParams(params, out);
   applyBoolField(params, 'tropical', out, (v) => {
     out.tropicalEnabled = v;
   });
@@ -575,6 +601,16 @@ function appendOverlayParams(parts: string[], state: ShareableAppState): void {
     [state.precipAccumMode === 'qpe24', 'accum=24h'],
     [state.precipAccumMode === 'qpe72', 'accum=72h'],
     [state.precipAccumMode === 'snow', 'accum=snow'],
+    [state.precipAccumMode === 'snowFcst', 'accum=snow-fcst'],
+    [state.precipAccumMode === 'iceFcst', 'accum=ice-fcst'],
+    [state.precipAccumMode === 'qpfFcst', 'accum=qpf-fcst'],
+    [
+      (state.precipAccumMode === 'snowFcst' ||
+        state.precipAccumMode === 'iceFcst' ||
+        state.precipAccumMode === 'qpfFcst') &&
+        typeof state.forecastAccumStep === 'number',
+      `fstep=${typeof state.forecastAccumStep === 'number' ? Math.floor(Math.max(0, Math.min(66, state.forecastAccumStep)) / 6) * 6 : 0}`,
+    ],
     [Boolean(state.tropicalEnabled), 'tropical=1'],
     [state.wavesEnabled, 'waves=1'],
     [state.tempEnabled, state.tempField === 'dewpoint' ? 'temp=dew' : 'temp=1'],

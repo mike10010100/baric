@@ -241,18 +241,26 @@ function WindAndShadersSection(props: {
           active={precipAccumMode !== 'off'}
           onClick={onCyclePrecipAccum}
           variant="is-waves"
-          title="Cycle 24h Rain (QPE), 72h Rain (QPE), Ground Snow Depth, or Off (R)"
+          title="Cycle 72h Snow/Ice/QPF Forecasts (NOAA NDFD/WPC + Global), Past 24h/72h Rain, Ground Snow Depth, or Off (R)"
         >
-          {precipAccumMode === 'snow' ? (
+          {precipAccumMode === 'snow' ||
+          precipAccumMode === 'snowFcst' ||
+          precipAccumMode === 'iceFcst' ? (
             <Snowflake size={13} aria-hidden="true" />
           ) : (
             <CloudRain size={13} aria-hidden="true" />
           )}{' '}
-          {precipAccumMode === 'qpe72'
-            ? '72h Rain'
-            : precipAccumMode === 'snow'
-              ? 'Snow Depth'
-              : 'Rain · Snow'}
+          {precipAccumMode === 'snowFcst'
+            ? '72h Snow'
+            : precipAccumMode === 'iceFcst'
+              ? '72h Ice'
+              : precipAccumMode === 'qpfFcst'
+                ? '72h QPF'
+                : precipAccumMode === 'qpe72'
+                  ? '72h Rain'
+                  : precipAccumMode === 'snow'
+                    ? 'Snow Depth'
+                    : 'Snow · Rain'}
         </OverlayToggleChip>
         <OverlayToggleChip
           active={tropicalEnabled}

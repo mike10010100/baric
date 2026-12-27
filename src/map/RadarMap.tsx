@@ -17,27 +17,32 @@ import { sampleSteeringVectorAt, setSharedWindGrid } from '../providers/steering
 import type * as TemperatureModule from '../providers/temperature';
 import { onTileFieldCached, registerBaricTileProtocol } from '../providers/tileHarmonizer';
 import { fetchWindGrid, windGridCoversViewport } from '../providers/wind';
+import type * as WinterForecastModule from '../providers/winterForecast';
 import type { DualPaneSyncBus } from '../utils/dualPaneSync';
-import type {
-  AirQualityGrid,
-  AirQualityMode,
-  BasemapStyle,
-  BuoyObservation,
-  MarineGrid,
-  MetarObservation,
-  OverlayState,
-  PrecipAccumGrid,
-  PrecipAccumMode,
-  RadarQualityState,
-  ResolvedTheme,
-  StormTracksBundle,
-  TempOverlayField,
-  TemperatureGrid,
-  TimelineFrame,
-  UnitPreferences,
-  WeatherFrontsBundle,
-  WindAltitude,
-  WindGrid,
+import {
+  isForecastAccumMode,
+  type AirQualityGrid,
+  type AirQualityMode,
+  type BasemapStyle,
+  type BuoyObservation,
+  type ForecastAccumMode,
+  type ForecastAccumStep,
+  type MarineGrid,
+  type MetarObservation,
+  type OverlayState,
+  type PrecipAccumGrid,
+  type PrecipAccumMode,
+  type RadarQualityState,
+  type ResolvedTheme,
+  type StormTracksBundle,
+  type TempOverlayField,
+  type TemperatureGrid,
+  type TimelineFrame,
+  type UnitPreferences,
+  type WeatherFrontsBundle,
+  type WindAltitude,
+  type WindGrid,
+  type WinterForecastGrid,
 } from '../types/radar';
 import type { AirQualityLayer } from './AirQualityLayer';
 import { GpuRadarLayer } from './GpuRadarLayer';
@@ -228,6 +233,7 @@ interface AirQualityRefreshInput {
 
 interface PrecipAccumRefreshInput {
   precipAccumMode?: PrecipAccumMode;
+  forecastAccumStep?: ForecastAccumStep;
   units: UnitPreferences;
   basemap: BasemapStyle;
   theme: ResolvedTheme;
@@ -1119,18 +1125,32 @@ interface PrecipAccumControllerDeps {
   accumLayerRef: { current: PrecipAccumLayer | null };
   ensureAccumLayer: () => void;
   accumGridRef: { current: PrecipAccumGrid | null };
+  winterForecastGridRef: { current: WinterForecastGrid | null };
+  winterForecastModRef: { current: typeof WinterForecastModule | null };
+  ndfdGeoRef: { current: GeoJSON.FeatureCollection | null };
   accumAbortRef: { current: AbortController | null };
   getLatest: () => RadarMapProps;
 }
 
+function hideWinterForecastIfLoaded(
+  deps: Pick<PrecipAccumControllerDeps, 'map' | 'winterForecastModRef'>,
+  theme: ResolvedTheme,
+): void {
+  if (!deps.winterForecastModRef.current) return;
+  void import('./winterForecastOverlays').then(({ applyWinterForecastOverlaysToMap }) =>
+    applyWinterForecastOverlaysToMap(deps.map, 'off', 'total', null, null, theme),
+  );
+}
+
 function applyAccumOverlayVisuals(
-  deps: Pick<PrecipAccumControllerDeps, 'map' | 'accumLayerRef'>,
+  deps: Pick<PrecipAccumControllerDeps, 'map' | 'accumLayerRef' | 'winterForecastModRef'>,
   grid: PrecipAccumGrid | null,
   mode: PrecipAccumMode,
   theme: ResolvedTheme,
   units: UnitPreferences,
 ): void {
-  deps.accumLayerRef.current?.setConfig({ mode, theme, grid });
+  deps.accumLayerRef.current?.setConfig({ mode, step: 'total', theme, grid });
+  hideWinterForecastIfLoaded(deps, theme);
   if (mode === 'off') {
     if (!grid && !deps.accumLayerRef.current) return;
     void import('./precipAccumOverlays').then(({ applyPrecipAccumOverlaysToMap }) =>
@@ -1146,6 +1166,68 @@ function applyAccumOverlayVisuals(
     .catch(() => {});
 }
 
+function applyForecastOverlayVisuals(
+  deps: Pick<
+    PrecipAccumControllerDeps,
+    'map' | 'accumLayerRef' | 'winterForecastGridRef' | 'winterForecastModRef' | 'ndfdGeoRef'
+  >,
+  mode: ForecastAccumMode,
+  step: ForecastAccumStep,
+  theme: ResolvedTheme,
+  units: UnitPreferences,
+): void {
+  const wfMod = deps.winterForecastModRef.current;
+  const wfGrid = deps.winterForecastGridRef.current;
+  const sliceGrid = wfMod && wfGrid ? wfMod.extractForecastSliceAsAccumGrid(wfGrid, step) : null;
+  deps.accumLayerRef.current?.setConfig({ mode, step, theme, grid: sliceGrid });
+
+  void import('./precipAccumOverlays').then(({ applyPrecipAccumOverlaysToMap }) =>
+    applyPrecipAccumOverlaysToMap(deps.map, mode, null, theme),
+  );
+  void import('./winterForecastOverlays').then(({ applyWinterForecastOverlaysToMap }) => {
+    const labels =
+      wfMod && wfGrid ? wfMod.buildWinterForecastLabelsGeoJson(wfGrid, mode, step, units) : null;
+    applyWinterForecastOverlaysToMap(deps.map, mode, step, deps.ndfdGeoRef.current, labels, theme);
+  });
+}
+
+async function fetchWinterForecastForViewport(
+  deps: PrecipAccumControllerDeps,
+  vp: { west: number; south: number; east: number; north: number },
+  mode: ForecastAccumMode,
+  step: ForecastAccumStep,
+  signal: AbortSignal,
+): Promise<void> {
+  const wfMod = await import('../providers/winterForecast');
+  deps.winterForecastModRef.current = wfMod;
+  if (signal.aborted) return;
+
+  const gridPromise = wfMod.winterForecastGridCoversViewport(deps.winterForecastGridRef.current, vp)
+    ? Promise.resolve(deps.winterForecastGridRef.current)
+    : wfMod.fetchWinterForecastGrid(vp, signal).catch(() => deps.winterForecastGridRef.current);
+
+  const ndfdPromise =
+    mode === 'snowFcst' || mode === 'iceFcst'
+      ? wfMod
+          .fetchNdfdPolygons(mode === 'snowFcst' ? 'snow' : 'ice', vp, step, signal)
+          .then((b) => b.geoJson)
+          .catch(() => null)
+      : Promise.resolve(null);
+
+  const [nextGrid, ndfdGeo] = await Promise.all([gridPromise, ndfdPromise]);
+  if (signal.aborted) return;
+  deps.winterForecastGridRef.current = nextGrid;
+  deps.ndfdGeoRef.current = ndfdGeo;
+
+  const latest = deps.getLatest();
+  const latestMode: PrecipAccumMode = latest.precipAccumMode ?? 'off';
+  if (!isForecastAccumMode(latestMode)) return;
+  const latestStep: ForecastAccumStep = latest.forecastAccumStep ?? 'total';
+  const latestTheme: ResolvedTheme = latest.basemap === 'vector' ? latest.theme : 'dark';
+  applyForecastOverlayVisuals(deps, latestMode, latestStep, latestTheme, latest.units);
+  deps.map.triggerRepaint();
+}
+
 async function fetchAccumForViewport(
   deps: PrecipAccumControllerDeps,
   vp: { west: number; south: number; east: number; north: number },
@@ -1159,6 +1241,7 @@ async function fetchAccumForViewport(
   deps.accumGridRef.current = nextGrid;
   const latest = deps.getLatest();
   const latestMode: PrecipAccumMode = latest.precipAccumMode ?? 'off';
+  if (isForecastAccumMode(latestMode)) return;
   const latestTheme: ResolvedTheme = latest.basemap === 'vector' ? latest.theme : 'dark';
   applyAccumOverlayVisuals(deps, nextGrid, latestMode, latestTheme, latest.units);
   deps.map.triggerRepaint();
@@ -1167,23 +1250,32 @@ async function fetchAccumForViewport(
 function createPrecipAccumRefreshController(deps: PrecipAccumControllerDeps) {
   return (cur: PrecipAccumRefreshInput) => {
     const mode: PrecipAccumMode = cur.precipAccumMode ?? 'off';
+    const step: ForecastAccumStep = cur.forecastAccumStep ?? 'total';
     const mapTheme: ResolvedTheme = cur.basemap === 'vector' ? cur.theme : 'dark';
 
     if (mode === 'off') {
       deps.accumAbortRef.current?.abort();
       deps.accumAbortRef.current = null;
+      deps.ndfdGeoRef.current = null;
       applyAccumOverlayVisuals(deps, deps.accumGridRef.current, 'off', mapTheme, cur.units);
       return;
     }
 
     if (!deps.accumLayerRef.current) deps.ensureAccumLayer();
-    applyAccumOverlayVisuals(deps, deps.accumGridRef.current, mode, mapTheme, cur.units);
-
     const b = deps.map.getBounds();
     const vp = { west: b.getWest(), south: b.getSouth(), east: b.getEast(), north: b.getNorth() };
     deps.accumAbortRef.current?.abort();
     const ctrl = new AbortController();
     deps.accumAbortRef.current = ctrl;
+
+    if (isForecastAccumMode(mode)) {
+      applyForecastOverlayVisuals(deps, mode, step, mapTheme, cur.units);
+      void fetchWinterForecastForViewport(deps, vp, mode, step, ctrl.signal).catch(() => {});
+      return;
+    }
+
+    deps.ndfdGeoRef.current = null;
+    applyAccumOverlayVisuals(deps, deps.accumGridRef.current, mode, mapTheme, cur.units);
     void fetchAccumForViewport(deps, vp, ctrl.signal).catch(() => {});
   };
 }
@@ -1587,6 +1679,7 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
     metarsEnabled = false,
     airQualityMode = 'off',
     precipAccumMode = 'off',
+    forecastAccumStep = 'total',
     tropicalEnabled = false,
     tropicalBundle = null,
     wavesEnabled,
@@ -1697,6 +1790,9 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
   const aqAbortRef = useRef<AbortController | null>(null);
   const accumLayerRef = useRef<PrecipAccumLayer | null>(null);
   const accumGridRef = useRef<PrecipAccumGrid | null>(null);
+  const winterForecastGridRef = useRef<WinterForecastGrid | null>(null);
+  const winterForecastModRef = useRef<typeof WinterForecastModule | null>(null);
+  const ndfdGeoRef = useRef<GeoJSON.FeatureCollection | null>(null);
   const accumAbortRef = useRef<AbortController | null>(null);
   const isobarWorkerRef = useRef<Worker | null>(null);
   const isobarReqIdRef = useRef(0);
@@ -2006,6 +2102,9 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
       accumLayerRef,
       ensureAccumLayer,
       accumGridRef,
+      winterForecastGridRef,
+      winterForecastModRef,
+      ndfdGeoRef,
       accumAbortRef,
       getLatest: () => latestRef.current,
     });
@@ -2050,9 +2149,11 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
         tempGrid: tempGridRef.current,
         aqGrid: aqGridRef.current,
         accumGrid: accumGridRef.current,
+        winterForecastGrid: winterForecastGridRef.current,
         marineMod: marineModRef.current,
         tempMod: tempModRef.current,
         echoTopsMod: echoTopsModRef.current,
+        winterForecastMod: winterForecastModRef.current,
         lastMoveTsRef,
         setAlertHoverTip,
       });
@@ -2776,16 +2877,17 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
     });
   }, [airQualityMode, theme, basemap, activeFrameIndex, frames]);
 
-  // 3b8. Synchronize Observed 24h / 72h Rainfall Totals (QPE) & Snow Depth layer
+  // 3b8. Synchronize Observed Rainfall/Snow Depth & 72h/6h Forecast Snow/Ice/QPF layer
   useEffect(() => {
     if (!styleReadyRef.current) return;
     refreshAccumRef.current({
       precipAccumMode,
+      forecastAccumStep,
       units,
       theme,
       basemap,
     });
-  }, [precipAccumMode, units, theme, basemap]);
+  }, [precipAccumMode, forecastAccumStep, units, theme, basemap]);
 
   // 3b9. Synchronize Active Tropical Cyclones & NOAA NHC 5-day Forecast Cones
   useEffect(() => {
@@ -3070,7 +3172,8 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
         : 0;
     const reduced =
       typeof window !== 'undefined' &&
-      Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     map.flyTo({
       center: cameraCommand.center,
       zoom: cameraCommand.zoom,

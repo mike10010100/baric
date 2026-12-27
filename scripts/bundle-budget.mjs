@@ -31,6 +31,8 @@ const LAZY_ONLY_PRELOAD_PREFIXES = [
   'nstParser-',
   'airQuality-',
   'precipAccum-',
+  'winterForecast-',
+  'winterForecastOverlays-',
   'tropicalCyclones-',
   'LocationDrawer-',
   'ProDock-',
@@ -57,6 +59,7 @@ const FORBIDDEN_IN_ENTRY_JS = [
   { label: 'providers/stormTracks.ts', needle: 'nexrad_attr.geojson' },
   { label: 'providers/airQuality.ts', needle: 'air-quality-api.open-meteo.com' },
   { label: 'providers/precipAccum.ts', needle: 'mrms_p24h' },
+  { label: 'providers/winterForecast.ts', needle: 'NDFD_SnowFall_v1' },
   { label: 'providers/tropicalCyclones.ts', needle: 'NHC_tropical_weather' },
 ];
 

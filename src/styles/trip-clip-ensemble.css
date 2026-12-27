@@ -228,6 +228,37 @@
   color: var(--accent);
 }
 
+.trip-horizon-note {
+  font-size: 10.5px;
+  line-height: 1.3;
+  color: #f59e0b;
+  padding: 2px 2px 0;
+}
+
+.trip-fcst-map-card {
+  padding: 8px 10px;
+  border-radius: 12px;
+  background: var(--surface-sub);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.trip-fcst-map-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.trip-fcst-step-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
 .trip-preset-row {
   display: grid;
   grid-template-columns: repeat(6, minmax(0, 1fr));
