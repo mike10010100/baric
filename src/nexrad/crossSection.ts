@@ -9,7 +9,12 @@ import type {
   StormMotionVector,
 } from '../types/radar';
 import { readSliceGate, resolveRawMoment } from './level2Parser';
-import { applyStormRelativeVelocity, computeBeamHeightM, geoToPolar } from './polarMath';
+import {
+  applyStormRelativeVelocity,
+  computeBeamHeightM,
+  findNearestRadialIndex,
+  geoToPolar,
+} from './polarMath';
 
 const EARTH_RADIUS_M = 6371000;
 const DEG2RAD = Math.PI / 180;
@@ -48,11 +53,6 @@ export interface CrossSectionResult {
   peakDistKm: number | null;
 }
 
-function angularDiffDeg(a: number, b: number): number {
-  const d = Math.abs(a - b) % 360;
-  return d > 180 ? 360 - d : d;
-}
-
 function sampleRawGateAtPolar(
   tilt: Level2Tilt,
   slice: Level2MomentSlice,
@@ -64,20 +64,9 @@ function sampleRawGateAtPolar(
   if (gateIdx < 0 || gateIdx >= slice.gateCount) return Number.NaN;
 
   const az = tilt.azimuths;
-  const n = az.length;
-  if (n === 0) return Number.NaN;
+  if (az.length === 0) return Number.NaN;
 
-  let lo = 0;
-  let hi = n - 1;
-  while (lo < hi) {
-    const mid = (lo + hi) >> 1;
-    if (az[mid] < azimuthDeg) lo = mid + 1;
-    else hi = mid;
-  }
-  const prev = (lo - 1 + n) % n;
-  const bestRadial =
-    angularDiffDeg(az[prev], azimuthDeg) < angularDiffDeg(az[lo], azimuthDeg) ? prev : lo;
-
+  const bestRadial = findNearestRadialIndex(az, azimuthDeg);
   return readSliceGate(slice, bestRadial * slice.gateCount + gateIdx);
 }
 

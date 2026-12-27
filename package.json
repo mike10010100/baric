@@ -21,7 +21,7 @@
     "format:check": "prettier --check \"src/**/*.{ts,tsx,css}\" \"worker/src/**/*.ts\" \"tests/**/*.ts\" \"e2e/**/*.ts\" \"playwright.config.ts\" \"scripts/**/*.mjs\"",
     "knip": "knip",
     "test": "vitest run tests",
-    "test:coverage": "BARIC_COVERAGE=1 vitest run tests --coverage --coverage.provider=v8 --coverage.include='src/**' --coverage.include='worker/src/**' --coverage.reporter=text-summary --coverage.reporter=json-summary",
+    "test:coverage": "BARIC_COVERAGE=1 vitest run tests --coverage --coverage.provider=v8 --coverage.include='src/**' --coverage.include='worker/src/**' --coverage.reporter=text-summary --coverage.reporter=json-summary && node scripts/coverage-check.mjs --check",
     "test:e2e": "playwright test",
     "check": "npm run typecheck && npm run typecheck:worker && npm run build:worker && npm run lint && npm run complexity:check && npm run duplication:check && npm run format:check && npm run knip && npm run test && npm run build && npm run budget:check"
   },

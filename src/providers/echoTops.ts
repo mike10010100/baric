@@ -337,7 +337,6 @@ async function decodeEchoTopsOnMainThread(
   const pixelCount = size * size;
   const rawHeights = new Uint8Array(pixelCount);
   let anyData = false;
-  let anyOk = false;
   let anyFailed = false;
 
   await Promise.all(
@@ -348,7 +347,6 @@ async function decodeEchoTopsOnMainThread(
           anyFailed = true;
           return;
         }
-        anyOk = true;
         const blob = await res.blob();
         if (blob.size < 80) return;
         const bmp = await createImageBitmap(blob);
@@ -384,7 +382,7 @@ async function decodeEchoTopsOnMainThread(
   );
 
   if (!anyData) {
-    return { empty: true, cacheable: !(anyFailed && !anyOk) };
+    return { empty: true, cacheable: !anyFailed };
   }
   return {
     empty: false,
@@ -453,7 +451,9 @@ function startEchoTopFetch(job: QueuedEchoTopJob): void {
       }
     })
     .finally(() => {
-      inflightEchoTops.delete(key);
+      if (jobGen === cacheGeneration) {
+        inflightEchoTops.delete(key);
+      }
       drainEchoTopQueue();
     });
 }
@@ -653,6 +653,7 @@ export function estimateEchoTopKftFromDbz(dbz: number): number {
 export function clearEchoTopsCache(): void {
   cacheGeneration++;
   echoTopCache.clear();
+  inflightEchoTops.clear();
   queuedEchoTops.clear();
   failedRetryUntil.clear();
   notifyEchoTopListeners();

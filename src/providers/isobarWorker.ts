@@ -17,6 +17,7 @@ export interface IsobarWorkerResponse {
 }
 
 self.addEventListener('message', (ev: MessageEvent<IsobarWorkerRequest>) => {
+  if (ev.origin && ev.origin !== self.location.origin) return;
   const data = ev.data;
   if (!data || typeof data.requestId !== 'number') return;
   try {

@@ -145,7 +145,8 @@ export function detectAlertPreset(rules: AlertWatchdogRules): AlertPresetId {
       rules.lightningRadiusKm === p.lightningRadiusKm &&
       rules.highWindThresholdKmh === p.highWindThresholdKmh &&
       rules.freezeAlert === p.freezeAlert &&
-      rules.quietHoursEnabled === p.quietHoursEnabled
+      rules.quietHoursEnabled === p.quietHoursEnabled &&
+      rules.quietBypassExtreme === p.quietBypassExtreme
     ) {
       return preset.id;
     }
@@ -1097,7 +1098,8 @@ function collectConditionWatchdogAlerts(opts: {
     });
   }
 
-  if (rules.freezeAlert && wx && wx.temperatureC <= 0) {
+  if (rules.freezeAlert && wx && (wx.temperatureC <= 0 || wx.apparentTempC <= 0)) {
+    const airFreezing = wx.temperatureC <= 0;
     out.push({
       id: `freeze:${place.id}`,
       dedupeKey: `freeze:${place.id}`,
@@ -1106,8 +1108,12 @@ function collectConditionWatchdogAlerts(opts: {
       lat: place.lat,
       lon: place.lon,
       category: 'advisory',
-      title: `Freezing (${fmtTemp(wx.temperatureC, units)}) · ${place.name}`,
-      body: `Air temp at or below freezing (feels like ${fmtTemp(wx.apparentTempC, units)}) — watch for slick roads & black ice.`,
+      title: airFreezing
+        ? `Freezing (${fmtTemp(wx.temperatureC, units)}) · ${place.name}`
+        : `Feels Freezing (${fmtTemp(wx.apparentTempC, units)}) · ${place.name}`,
+      body: airFreezing
+        ? `Air temp at or below freezing (feels like ${fmtTemp(wx.apparentTempC, units)}) — watch for slick roads & black ice.`
+        : `Wind chill at or below freezing (air ${fmtTemp(wx.temperatureC, units)}, feels like ${fmtTemp(wx.apparentTempC, units)}) — dress for freezing conditions.`,
       timestampMs: nowMs,
     });
   }

@@ -251,6 +251,22 @@ export function onRainViewerManifestReady(listener: () => void): () => void {
   return () => rvManifestListeners.delete(listener);
 }
 
+function sanitizeRainViewerHost(raw: unknown): string {
+  if (typeof raw !== 'string') return 'https://tilecache.rainviewer.com';
+  try {
+    const parsed = new URL(raw.trim());
+    if (
+      parsed.protocol === 'https:' &&
+      (parsed.hostname === 'rainviewer.com' || parsed.hostname.endsWith('.rainviewer.com'))
+    ) {
+      return parsed.origin;
+    }
+  } catch {
+    // Fall back to canonical host on malformed URL
+  }
+  return 'https://tilecache.rainviewer.com';
+}
+
 /**
  * Lazily fetches RainViewer's free public ground-radar manifest (`weather-maps.json`, CORS: *, ~1.5 KB).
  * Only called when the user pans into Europe or other regions outside direct US/CA/Japan government feeds.
@@ -279,11 +295,7 @@ export function fetchRainViewerFrames(force = false): Promise<void> {
         host?: unknown;
         radar?: { past?: Array<{ time?: unknown; path?: unknown }> };
       }>(res);
-      const rawHost = typeof json?.host === 'string' ? json.host.trim().replace(/\/+$/, '') : '';
-      const validHost =
-        rawHost.startsWith('https://') && rawHost.includes('rainviewer.com')
-          ? rawHost
-          : 'https://tilecache.rainviewer.com';
+      const validHost = sanitizeRainViewerHost(json?.host);
       const rawPast = Array.isArray(json?.radar?.past) ? json.radar.past : [];
       const parsed: RainViewerFrameEntry[] = [];
       for (const item of rawPast) {

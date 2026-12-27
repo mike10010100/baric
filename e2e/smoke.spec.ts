@@ -119,12 +119,15 @@ async function installDeterministicMocks(
       return;
     }
 
-    if (reqUrl.includes('baric-api.mike10010100.com/v1/telemetry')) {
+    const parsed = new URL(reqUrl);
+    const { hostname, pathname, searchParams } = parsed;
+
+    if (hostname === 'baric-api.mike10010100.com' && pathname.startsWith('/v1/telemetry')) {
       opts.onTelemetry?.(reqUrl);
       await route.fulfill({ status: 202, contentType: 'application/json', body: '{"ok":true}' });
       return;
     }
-    if (reqUrl.includes('baric-api.mike10010100.com/v1/health')) {
+    if (hostname === 'baric-api.mike10010100.com' && pathname.startsWith('/v1/health')) {
       await route.fulfill({
         status: 200,
         contentType: 'application/json',
@@ -139,7 +142,10 @@ async function installDeterministicMocks(
       });
       return;
     }
-    if (reqUrl.includes('openfreemap.org/styles/')) {
+    if (
+      (hostname === 'tiles.openfreemap.org' || hostname.endsWith('.openfreemap.org')) &&
+      pathname.startsWith('/styles/')
+    ) {
       await route.fulfill({
         status: 200,
         contentType: 'application/json',
@@ -147,7 +153,11 @@ async function installDeterministicMocks(
       });
       return;
     }
-    if (reqUrl.includes('api.weather.gov/alerts/active') && reqUrl.includes('point=')) {
+    if (
+      hostname === 'api.weather.gov' &&
+      pathname.startsWith('/alerts/active') &&
+      searchParams.has('point')
+    ) {
       await route.fulfill({
         status: 200,
         contentType: 'application/geo+json',
@@ -177,7 +187,7 @@ async function installDeterministicMocks(
       });
       return;
     }
-    if (reqUrl.includes('api.weather.gov/alerts/active')) {
+    if (hostname === 'api.weather.gov' && pathname.startsWith('/alerts/active')) {
       await route.fulfill({
         status: 200,
         contentType: 'application/geo+json',
@@ -185,7 +195,7 @@ async function installDeterministicMocks(
       });
       return;
     }
-    if (reqUrl.includes('api.weather.gov/radar/stations')) {
+    if (hostname === 'api.weather.gov' && pathname.startsWith('/radar/stations')) {
       await route.fulfill({
         status: 200,
         contentType: 'application/geo+json',
@@ -193,7 +203,7 @@ async function installDeterministicMocks(
       });
       return;
     }
-    if (reqUrl.includes('api.weather.gov/points/')) {
+    if (hostname === 'api.weather.gov' && pathname.startsWith('/points/')) {
       await route.fulfill({
         status: 200,
         contentType: 'application/geo+json',
@@ -205,7 +215,7 @@ async function installDeterministicMocks(
       });
       return;
     }
-    if (reqUrl.includes('mesonet.agron.iastate.edu/geojson/nexrad_attr.geojson')) {
+    if (hostname === 'mesonet.agron.iastate.edu' && pathname === '/geojson/nexrad_attr.geojson') {
       await route.fulfill({
         status: 200,
         contentType: 'application/geo+json',
@@ -236,9 +246,8 @@ async function installDeterministicMocks(
       });
       return;
     }
-    if (reqUrl.includes('api.open-meteo.com/v1/forecast')) {
-      const u = new URL(reqUrl);
-      const lats = (u.searchParams.get('latitude') ?? '').split(',');
+    if (hostname === 'api.open-meteo.com' && pathname === '/v1/forecast') {
+      const lats = (searchParams.get('latitude') ?? '').split(',');
       if (lats.length > 1) {
         await route.fulfill({
           status: 200,
@@ -254,14 +263,11 @@ async function installDeterministicMocks(
       });
       return;
     }
-    if (
-      reqUrl.includes('air-quality-api.open-meteo.com') ||
-      reqUrl.includes('marine-api.open-meteo.com')
-    ) {
+    if (hostname === 'air-quality-api.open-meteo.com' || hostname === 'marine-api.open-meteo.com') {
       await route.fulfill({ status: 200, contentType: 'application/json', body: '{}' });
       return;
     }
-    if (/\.(?:png|jpe?g|webp)(?:\?|$)/i.test(reqUrl) || reqUrl.includes('tile')) {
+    if (/\.(?:png|jpe?g|webp)$/i.test(pathname) || pathname.includes('tile')) {
       await route.fulfill({ status: 200, contentType: 'image/png', body: TINY_PNG });
       return;
     }

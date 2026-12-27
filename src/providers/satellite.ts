@@ -1488,7 +1488,7 @@ function parseBaricSatUrl(url: string): {
   const match = /^baric-sat:\/\/([a-z-]+)\/(dark|light)\/(\d+)\/(\d+)\/(\d+)\/(\d+)$/.exec(url);
   if (!match) return null;
   const mode = match[1] as ActiveSatelliteMode;
-  if (!(mode in SATELLITE_LAYERS)) return null;
+  if (!Object.hasOwn(SATELLITE_LAYERS, mode)) return null;
   const z = Number(match[4]);
   const x = Number(match[5]);
   const y = Number(match[6]);

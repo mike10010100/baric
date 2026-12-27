@@ -392,6 +392,7 @@ async function runLoadStationSession(
 }
 
 self.addEventListener('message', (event: MessageEvent<WorkerRequest>) => {
+  if (event.origin && event.origin !== self.location.origin) return;
   const msg = event.data;
   if (!msg || typeof msg !== 'object') return;
 
