@@ -6,6 +6,7 @@ import {
   encodeEchoTopKftByte,
   smoothEchoTopField,
 } from './echoTopsDecoder';
+import { registerEchoTopRingReader, registerLazyCacheClearer } from './lazyCacheRegistry';
 import { tileToGeoBounds, tileToMercatorBbox, type GeoBounds } from './registry';
 import { runEchoTopsWorkerJob } from './tileHarmonizer';
 
@@ -656,3 +657,6 @@ export function clearEchoTopsCache(): void {
   failedRetryUntil.clear();
   notifyEchoTopListeners();
 }
+
+registerLazyCacheClearer(clearEchoTopsCache);
+registerEchoTopRingReader(getCachedEchoTopRingForTile);

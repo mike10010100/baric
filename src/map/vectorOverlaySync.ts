@@ -1,5 +1,5 @@
 import type * as maplibregl from 'maplibre-gl';
-import { buildBaricGlmTileUrl } from '../providers/lightning';
+import { buildBaricGlmTileUrl } from '../providers/overlayMeta';
 import { buildGeodesicLine } from '../utils/geoMeasure';
 import { formatTempDeg } from '../utils/units';
 import type {
@@ -66,6 +66,7 @@ export interface VectorOverlaySyncInput {
   stormTracksBundle: StormTracksBundle | null;
   selectedStormCellId: string | null;
   lightningBucket: number;
+  glmProtocolReady?: boolean;
   selectedPin: { lat: number; lon: number } | null;
   userLocation: { lat: number; lon: number } | null;
   measureMode: boolean;
@@ -469,7 +470,7 @@ export function syncOverlaysAndVectors(
     map,
     anchor,
     props.theme,
-    props.overlays.lightning,
+    props.overlays.lightning && (props.glmProtocolReady ?? true),
     props.lightningBucket,
   );
   syncPolygonAndPointOverlays(map, props);

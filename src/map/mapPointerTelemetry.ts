@@ -1,14 +1,10 @@
 import type * as maplibregl from 'maplibre-gl';
 import { resolveRawMoment, selectSweepForMoment } from '../nexrad/level2Parser';
 import { applyStormRelativeVelocity, samplePolarTilt } from '../nexrad/polarMath';
-import {
-  estimateEchoTopKftFromDbz,
-  isPointInNoaaEchoTops,
-  sampleEchoTopAt,
-} from '../providers/echoTops';
-import { sampleMarineAt } from '../providers/marine';
+import type * as EchoTopsModule from '../providers/echoTops';
+import type * as MarineModule from '../providers/marine';
 import { sampleSteeringVectorAt } from '../providers/steeringFlow';
-import { sampleTemperatureAt } from '../providers/temperature';
+import type * as TemperatureModule from '../providers/temperature';
 import { sampleCompositeAt } from '../providers/tileHarmonizer';
 import {
   computeVectorShearKt,
@@ -57,6 +53,9 @@ export interface MouseMoveContext {
   tempGrid: TemperatureGrid | null;
   aqGrid: AirQualityGrid | null;
   accumGrid: PrecipAccumGrid | null;
+  marineMod: typeof MarineModule | null;
+  tempMod: typeof TemperatureModule | null;
+  echoTopsMod: typeof EchoTopsModule | null;
   lastMoveTsRef: { current: number };
   setAlertHoverTip: (
     updater: AlertHoverTip | null | ((prev: AlertHoverTip | null) => AlertHoverTip | null),
@@ -387,6 +386,7 @@ function buildSingleSiteTelemetry(
 
 function resolveCursorEchoTop(
   cur: RadarMapProps,
+  echoTopsMod: typeof EchoTopsModule | null,
   zoom: number,
   activeIsoTime: string,
   isHrrr: boolean,
@@ -394,15 +394,15 @@ function resolveCursorEchoTop(
   lat: number,
   lon: number,
 ): { echoTopKft: number | null; echoTopSource: 'measured' | 'estimated' | null } {
-  if (!cur.view3D || !cur.stormRelief3D || compDbz === null) {
+  if (!cur.view3D || !cur.stormRelief3D || compDbz === null || !echoTopsMod) {
     return { echoTopKft: null, echoTopSource: null };
   }
-  const measured = !isHrrr ? sampleEchoTopAt(lat, lon, zoom, activeIsoTime) : null;
+  const measured = !isHrrr ? echoTopsMod.sampleEchoTopAt(lat, lon, zoom, activeIsoTime) : null;
   if (measured) {
     return { echoTopKft: measured.kft, echoTopSource: 'measured' };
   }
-  if (cur.estimatedRelief3D && (isHrrr || !isPointInNoaaEchoTops(lat, lon))) {
-    const est = estimateEchoTopKftFromDbz(compDbz);
+  if (cur.estimatedRelief3D && (isHrrr || !echoTopsMod.isPointInNoaaEchoTops(lat, lon))) {
+    const est = echoTopsMod.estimateEchoTopKftFromDbz(compDbz);
     if (est >= 2) {
       return { echoTopKft: est, echoTopSource: 'estimated' };
     }
@@ -518,17 +518,17 @@ function buildCompositeTelemetry(
       ? samplePressureAt(ctx.windGrid, lat, lon, forecastHour)
       : null;
   const marineSample =
-    cur.wavesEnabled && ctx.marineGrid
-      ? sampleMarineAt(ctx.marineGrid, lat, lon, forecastHour)
+    cur.wavesEnabled && ctx.marineGrid && ctx.marineMod
+      ? ctx.marineMod.sampleMarineAt(ctx.marineGrid, lat, lon, forecastHour)
       : null;
   const tempField = cur.tempField ?? 'temp';
   const tempSampleC =
-    cur.tempEnabled && ctx.tempGrid && tempField === 'temp'
-      ? sampleTemperatureAt(ctx.tempGrid, lat, lon, forecastHour, 'temp')
+    cur.tempEnabled && ctx.tempGrid && ctx.tempMod && tempField === 'temp'
+      ? ctx.tempMod.sampleTemperatureAt(ctx.tempGrid, lat, lon, forecastHour, 'temp')
       : null;
   const dewpointSampleC =
-    cur.tempEnabled && ctx.tempGrid && tempField === 'dewpoint'
-      ? sampleTemperatureAt(ctx.tempGrid, lat, lon, forecastHour, 'dewpoint')
+    cur.tempEnabled && ctx.tempGrid && ctx.tempMod && tempField === 'dewpoint'
+      ? ctx.tempMod.sampleTemperatureAt(ctx.tempGrid, lat, lon, forecastHour, 'dewpoint')
       : null;
   const aqSample = sampleHoveredAirQuality(cur, ctx.aqGrid, lat, lon, forecastHour);
   const accumSample = sampleHoveredAccum(cur, ctx.accumGrid, lat, lon);
@@ -536,6 +536,7 @@ function buildCompositeTelemetry(
 
   const { echoTopKft, echoTopSource } = resolveCursorEchoTop(
     cur,
+    ctx.echoTopsMod,
     zoom,
     activeIsoTime,
     activeFrame?.kind === 'hrrr',

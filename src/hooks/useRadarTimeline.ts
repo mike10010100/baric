@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
-import { clearEchoTopsCache } from '../providers/echoTops';
-import { clearBaricGlmCache } from '../providers/lightning';
+import { clearRegisteredLazyCaches } from '../providers/lazyCacheRegistry';
 import {
   buildForecastFrames,
   buildInitialTimeline,
@@ -11,7 +10,6 @@ import {
   hasRainViewerManifest,
   type HrrrRunMeta,
 } from '../providers/registry';
-import { clearBaricSatCache } from '../providers/satellite';
 import { clearBaricTileCache } from '../providers/tileHarmonizer';
 import type { RadarQualityState, SatelliteMode, TimelineFrame } from '../types/radar';
 
@@ -36,9 +34,7 @@ function currentSatelliteBucket(periodMs = 300_000): number {
 
 function clearLiveCaches(): void {
   clearBaricTileCache();
-  clearEchoTopsCache();
-  clearBaricGlmCache();
-  clearBaricSatCache();
+  clearRegisteredLazyCaches();
 }
 
 function triggerSecondaryFeeds(clearCache: boolean, onRefreshAlerts: () => void): void {

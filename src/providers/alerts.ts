@@ -383,6 +383,75 @@ function pickLocalized(t?: RawSmhiLocalizedText | null): string {
   return (t.en || t.sv || '').trim();
 }
 
+function extractSmhiDescriptions(
+  descriptions: NonNullable<RawSmhiWarning['warningAreas']>[number]['descriptions'],
+): { descParts: string[]; instruction: string | null } {
+  const descParts: string[] = [];
+  let instruction: string | null = null;
+  if (!Array.isArray(descriptions)) return { descParts, instruction };
+  for (const d of descriptions) {
+    const title = pickLocalized(d?.title);
+    const text = pickLocalized(d?.text);
+    if (!text) continue;
+    if (/what should i think about|att tänka på/i.test(title)) {
+      instruction = instruction ? `${instruction}\n\n${text}` : text;
+    } else {
+      descParts.push(title ? `${title}: ${text}` : text);
+    }
+  }
+  return { descParts, instruction };
+}
+
+function mapSmhiLevelToSeverity(code: string): WeatherAlertFeature['severity'] | null {
+  if (code === 'RED') return 'Extreme';
+  if (code === 'ORANGE') return 'Severe';
+  if (code === 'YELLOW') return 'Moderate';
+  return null;
+}
+
+function isSmhiAreaExpired(endIso: string | null | undefined, nowMs: number): boolean {
+  if (!endIso) return false;
+  const endMs = Date.parse(endIso);
+  return Number.isFinite(endMs) && endMs < nowMs;
+}
+
+function parseSmhiWarningArea(
+  w: RawSmhiWarning,
+  area: NonNullable<RawSmhiWarning['warningAreas']>[number],
+  baseEvent: string,
+  nowMs: number,
+): WeatherAlertFeature | null {
+  if (!area || typeof area !== 'object') return null;
+  const geom = area.area?.geometry;
+  if (!isValidGeoJsonGeometry(geom)) return null;
+
+  const severity = mapSmhiLevelToSeverity((area.warningLevel?.code ?? '').toUpperCase());
+  if (!severity || isSmhiAreaExpired(area.approximateEnd, nowMs)) return null;
+
+  const event = titleCase(baseEvent);
+  const areaName = pickLocalized(area.areaName) || 'Sweden';
+  const eventDesc = pickLocalized(area.eventDescription);
+  const { descParts, instruction } = extractSmhiDescriptions(area.descriptions);
+  const isUrgent = severity === 'Extreme' || severity === 'Severe';
+
+  return {
+    id: w.id != null && area.id != null ? `smhi-${w.id}-${area.id}` : safeRandomId('smhi'),
+    event,
+    severity,
+    urgency: isUrgent ? 'Immediate' : 'Expected',
+    certainty: 'Likely',
+    headline: eventDesc ? `${eventDesc} — ${areaName}` : `${event} — ${areaName}`,
+    description: descParts.join('\n\n') || eventDesc || event,
+    instruction,
+    areaDesc: areaName,
+    senderName: 'SMHI (Sweden)',
+    onset: area.approximateStart ?? null,
+    expires: area.approximateEnd ?? null,
+    categoryColor: classifyAlertColor(event),
+    geometry: geom,
+  };
+}
+
 /**
  * Fetches live official Swedish meteorological & marine warning polygons from SMHI
  * (`opendata-download-warnings.smhi.se`, `Access-Control-Allow-Origin: *`).
@@ -405,57 +474,8 @@ export async function fetchActiveSmhiAlerts(signal?: AbortSignal): Promise<Weath
     if (!w || typeof w !== 'object' || !Array.isArray(w.warningAreas)) continue;
     const baseEvent = pickLocalized(w.event) || 'Weather Warning';
     for (const area of w.warningAreas) {
-      if (!area || typeof area !== 'object') continue;
-      const geom = area.area?.geometry;
-      if (!isValidGeoJsonGeometry(geom)) continue;
-
-      const levelCode = (area.warningLevel?.code ?? '').toUpperCase();
-      if (levelCode !== 'RED' && levelCode !== 'ORANGE' && levelCode !== 'YELLOW') {
-        continue;
-      }
-      if (area.approximateEnd) {
-        const endMs = Date.parse(area.approximateEnd);
-        if (Number.isFinite(endMs) && endMs < nowMs) continue;
-      }
-
-      const severity: WeatherAlertFeature['severity'] =
-        levelCode === 'RED' ? 'Extreme' : levelCode === 'ORANGE' ? 'Severe' : 'Moderate';
-      const event = titleCase(baseEvent);
-      const areaName = pickLocalized(area.areaName) || 'Sweden';
-      const eventDesc = pickLocalized(area.eventDescription);
-      const headline = eventDesc ? `${eventDesc} — ${areaName}` : `${event} — ${areaName}`;
-
-      const descParts: string[] = [];
-      let instruction: string | null = null;
-      if (Array.isArray(area.descriptions)) {
-        for (const d of area.descriptions) {
-          const title = pickLocalized(d?.title);
-          const text = pickLocalized(d?.text);
-          if (!text) continue;
-          if (/what should i think about|att tänka på/i.test(title)) {
-            instruction = instruction ? `${instruction}\n\n${text}` : text;
-          } else {
-            descParts.push(title ? `${title}: ${text}` : text);
-          }
-        }
-      }
-
-      alerts.push({
-        id: w.id != null && area.id != null ? `smhi-${w.id}-${area.id}` : safeRandomId('smhi'),
-        event,
-        severity,
-        urgency: severity === 'Extreme' || severity === 'Severe' ? 'Immediate' : 'Expected',
-        certainty: 'Likely',
-        headline,
-        description: descParts.join('\n\n') || eventDesc || event,
-        instruction,
-        areaDesc: areaName,
-        senderName: 'SMHI (Sweden)',
-        onset: area.approximateStart ?? null,
-        expires: area.approximateEnd ?? null,
-        categoryColor: classifyAlertColor(event),
-        geometry: geom,
-      });
+      const parsed = parseSmhiWarningArea(w, area, baseEvent, nowMs);
+      if (parsed) alerts.push(parsed);
     }
   }
   return alerts;

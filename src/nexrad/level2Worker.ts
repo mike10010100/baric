@@ -151,37 +151,179 @@ function collectTransferables(volume: Level2Volume): Transferable[] {
   return Array.from(seen);
 }
 
-self.addEventListener('message', async (event: MessageEvent<WorkerRequest>) => {
-  const msg = event.data;
-  if (!msg || typeof msg !== 'object') return;
+function prioritizeScanInActiveSession(requestId: number, scanKey: string): void {
+  if (!activeSession || activeSession.requestId !== requestId) return;
+  const idx = activeSession.pendingQueue.findIndex((s) => s.key === scanKey);
+  if (idx > 0) {
+    const [item] = activeSession.pendingQueue.splice(idx, 1);
+    activeSession.pendingQueue.unshift(item);
+  }
+  if (idx >= 0) {
+    activeSession.urgentKeys.add(scanKey);
+    wakePausedWaiters();
+  }
+}
 
-  if (msg.type === 'cancel') {
-    cancelActiveSession();
-    return;
+function buildPendingScanQueue(
+  scans: Level2ScanRef[],
+  initialScan: Level2ScanRef,
+  cachedSet: Set<string>,
+  urgentKeys: Set<string>,
+): Level2ScanRef[] {
+  const ordered: Level2ScanRef[] = [];
+  if (!cachedSet.has(initialScan.key)) {
+    ordered.push(initialScan);
+    urgentKeys.add(initialScan.key);
+  }
+  for (let i = scans.length - 1; i >= 0; i--) {
+    const sc = scans[i];
+    if (sc.key === initialScan.key || cachedSet.has(sc.key)) continue;
+    ordered.push(sc);
+  }
+  return ordered;
+}
+
+function kickPrefetchNext(
+  session: ActiveSession,
+  prefetched: Map<string, Promise<ArrayBuffer>>,
+): void {
+  const nextUp = session.pendingQueue[0];
+  if (!nextUp || bgPaused || prefetched.size > 0 || prefetched.has(nextUp.key)) return;
+  const nextPromise = fetchScanBuffer(nextUp, session.controller.signal);
+  // Prevent unhandled rejection if session cancels or prioritizes another scan
+  nextPromise.catch(() => {});
+  prefetched.set(nextUp.key, nextPromise);
+}
+
+async function fetchOrConsumePrefetched(
+  target: Level2ScanRef,
+  prefetched: Map<string, Promise<ArrayBuffer>>,
+  signal: AbortSignal,
+): Promise<ArrayBuffer> {
+  const existing = prefetched.get(target.key);
+  if (existing) {
+    prefetched.delete(target.key);
+    return existing;
+  }
+  return fetchScanBuffer(target, signal);
+}
+
+interface ScanStepState {
+  decodedCount: number;
+  isFirstPending: boolean;
+}
+
+async function downloadTargetBuffer(
+  session: ActiveSession,
+  target: Level2ScanRef,
+  prefetched: Map<string, Promise<ArrayBuffer>>,
+  isInitial: boolean,
+  state: ScanStepState,
+): Promise<ArrayBuffer | null> {
+  try {
+    return await fetchOrConsumePrefetched(target, prefetched, session.controller.signal);
+  } catch (fetchErr) {
+    if (session.controller.signal.aborted) return null;
+    const message = fetchErr instanceof Error ? fetchErr.message : 'Scan download failed';
+    if (isInitial && state.decodedCount === 0) throw new Error(message, { cause: fetchErr });
+    post({ type: 'scan-error', requestId: session.requestId, scanKey: target.key, message });
+    state.isFirstPending = false;
+    return null;
+  }
+}
+
+function decodeTargetVolume(
+  session: ActiveSession,
+  target: Level2ScanRef,
+  buf: ArrayBuffer,
+  isInitial: boolean,
+  compactMobile: boolean | undefined,
+  state: ScanStepState,
+): Level2Volume | null {
+  try {
+    const parseOpts = isInitial
+      ? compactMobile
+        ? { compact16Bit: true }
+        : undefined
+      : { maxElevationDeg: compactMobile ? 6.5 : 12.5, compact16Bit: true };
+    return parseNexradLevel2(buf, session.stationId, target.key, parseOpts);
+  } catch (parseErr) {
+    if (session.controller.signal.aborted) return null;
+    const message = parseErr instanceof Error ? parseErr.message : 'NEXRAD decode error';
+    if (isInitial && state.decodedCount === 0) throw new Error(message, { cause: parseErr });
+    post({ type: 'scan-error', requestId: session.requestId, scanKey: target.key, message });
+    state.isFirstPending = false;
+    return null;
+  }
+}
+
+async function processNextQueuedScan(
+  session: ActiveSession,
+  scans: Level2ScanRef[],
+  initialScanKey: string,
+  compactMobile: boolean | undefined,
+  prefetched: Map<string, Promise<ArrayBuffer>>,
+  state: ScanStepState,
+): Promise<boolean> {
+  const { controller, requestId, stationId } = session;
+  const peek = session.pendingQueue[0];
+  if (controller.signal.aborted || !peek) return false;
+
+  if (!state.isFirstPending && !session.urgentKeys.has(peek.key) && bgPaused) {
+    await waitUntilResumedOrUrgent(session);
+    if (controller.signal.aborted) return false;
   }
 
-  if (msg.type === 'set-paused') {
-    bgPaused = msg.paused;
-    if (!bgPaused) wakePausedWaiters();
-    return;
+  const target = session.pendingQueue.shift();
+  if (!target) return false;
+  const isInitial = state.isFirstPending && target.key === initialScanKey;
+  session.urgentKeys.delete(target.key);
+
+  post({ type: 'scan-loading', requestId, scanKey: target.key });
+  if (isInitial) {
+    const sizeMb = (target.size / (1024 * 1024)).toFixed(1);
+    post({
+      type: 'progress',
+      requestId,
+      stage: `Streaming ${stationId} ${target.label} (${sizeMb} MB)…`,
+      scans,
+    });
   }
 
-  if (msg.type === 'prioritize-scan') {
-    if (!activeSession || activeSession.requestId !== msg.requestId) return;
-    const idx = activeSession.pendingQueue.findIndex((s) => s.key === msg.scanKey);
-    if (idx > 0) {
-      const [item] = activeSession.pendingQueue.splice(idx, 1);
-      activeSession.pendingQueue.unshift(item);
-    }
-    if (idx >= 0) {
-      activeSession.urgentKeys.add(msg.scanKey);
-      wakePausedWaiters();
-    }
-    return;
+  const buf = await downloadTargetBuffer(session, target, prefetched, isInitial, state);
+  if (controller.signal.aborted) return false;
+  if (!buf) return true;
+
+  if (isInitial) {
+    post({ type: 'progress', requestId, stage: `Decoding BZip2 + Message 31 sweeps…`, scans });
   }
+  kickPrefetchNext(session, prefetched);
 
-  if (msg.type !== 'load-station') return;
+  const volume = decodeTargetVolume(session, target, buf, isInitial, compactMobile, state);
+  if (controller.signal.aborted) return false;
+  if (!volume) return true;
 
+  state.decodedCount++;
+  const transferables = collectTransferables(volume);
+  (self as unknown as Worker).postMessage(
+    {
+      type: 'volume',
+      requestId,
+      stationId,
+      scanKey: target.key,
+      volume,
+      scans,
+      isInitial,
+    } satisfies WorkerResponse,
+    transferables,
+  );
+  state.isFirstPending = false;
+  return true;
+}
+
+async function runLoadStationSession(
+  msg: Extract<WorkerRequest, { type: 'load-station' }>,
+): Promise<void> {
   cancelActiveSession();
   const controller = new AbortController();
   const { requestId, stationId, initialScanKey, compactMobile } = msg;
@@ -199,153 +341,41 @@ self.addEventListener('message', async (event: MessageEvent<WorkerRequest>) => {
 
   const prefetched = new Map<string, Promise<ArrayBuffer>>();
   try {
-    post({
-      type: 'progress',
-      requestId,
-      stage: `Querying NOAA S3 for ${stationId}…`,
-    });
-
+    post({ type: 'progress', requestId, stage: `Querying NOAA S3 for ${stationId}…` });
     const scans = await listRecentLevel2Scans(stationId, maxScans, controller.signal);
     if (controller.signal.aborted) return;
-
     if (scans.length === 0) {
       throw new Error(`No recent NEXRAD Level II scans found for ${stationId}`);
     }
 
     post({ type: 'scans', requestId, stationId, scans });
-
-    // Determine initial display scan (requested scan or latest)
     const initialScan = initialScanKey
       ? (scans.find((s) => s.key === initialScanKey) ?? scans[scans.length - 1])
       : scans[scans.length - 1];
 
-    // Queue uncached scans: initial scan first, then newest-to-oldest so the
-    // contiguous playhead range anchored at the latest scan expands immediately!
-    const ordered: Level2ScanRef[] = [];
-    if (!cachedSet.has(initialScan.key)) {
-      ordered.push(initialScan);
-      session.urgentKeys.add(initialScan.key);
-    }
-    for (let i = scans.length - 1; i >= 0; i--) {
-      const sc = scans[i];
-      if (sc.key === initialScan.key || cachedSet.has(sc.key)) continue;
-      ordered.push(sc);
-    }
-    session.pendingQueue = ordered;
+    session.pendingQueue = buildPendingScanQueue(scans, initialScan, cachedSet, session.urgentKeys);
+    const stepState: ScanStepState = {
+      decodedCount: cachedSet.size,
+      isFirstPending: !cachedSet.has(initialScan.key),
+    };
 
-    // 1-ahead fetch pipeline: while JS decodes BZip2 + Msg31 for scan N, the browser
-    // network thread downloads scan N-1 (strictly 1 active HTTP download at a time!).
-    let decodedCount = cachedSet.size;
-    let isFirstPending = !cachedSet.has(initialScan.key);
-
-    while (session.pendingQueue.length > 0) {
-      if (controller.signal.aborted) return;
-
-      const peek = session.pendingQueue[0];
-      if (!isFirstPending && !session.urgentKeys.has(peek.key) && bgPaused) {
-        await waitUntilResumedOrUrgent(session);
-        if (controller.signal.aborted) return;
-      }
-
-      const target = session.pendingQueue.shift();
-      if (!target) break;
-      const isInitial = isFirstPending && target.key === initialScan.key;
-      session.urgentKeys.delete(target.key);
-
-      post({ type: 'scan-loading', requestId, scanKey: target.key });
-      if (isInitial) {
-        const sizeMb = (target.size / (1024 * 1024)).toFixed(1);
-        post({
-          type: 'progress',
-          requestId,
-          stage: `Streaming ${stationId} ${target.label} (${sizeMb} MB)…`,
-          scans,
-        });
-      }
-
-      let buf: ArrayBuffer;
-      try {
-        const existingPromise = prefetched.get(target.key);
-        if (existingPromise) {
-          prefetched.delete(target.key);
-          buf = await existingPromise;
-        } else {
-          buf = await fetchScanBuffer(target, controller.signal);
-        }
-      } catch (fetchErr) {
-        if (controller.signal.aborted) return;
-        const message = fetchErr instanceof Error ? fetchErr.message : 'Scan download failed';
-        if (isInitial && decodedCount === 0) {
-          throw new Error(message, { cause: fetchErr });
-        }
-        post({ type: 'scan-error', requestId, scanKey: target.key, message });
-        isFirstPending = false;
-        continue;
-      }
-
-      if (controller.signal.aborted) return;
-
-      if (isInitial) {
-        post({
-          type: 'progress',
-          requestId,
-          stage: `Decoding BZip2 + Message 31 sweeps…`,
-          scans,
-        });
-      }
-
-      // Kick off 1-ahead network fetch for the next queued scan while decoding this scan
-      const nextUp = session.pendingQueue[0];
-      if (nextUp && !bgPaused && prefetched.size === 0 && !prefetched.has(nextUp.key)) {
-        const nextPromise = fetchScanBuffer(nextUp, controller.signal);
-        // Prevent unhandled rejection if session cancels or prioritizes another scan
-        nextPromise.catch(() => {});
-        prefetched.set(nextUp.key, nextPromise);
-      }
-
-      let volume: Level2Volume;
-      try {
-        // Keep full elevation stack on the initial scan (for 3D Volumetric Raymarching & RHI
-        // cross-sections on both desktop and mobile), and preserve multi-tilt history on loop
-        // scans (<= 12.5° desktop, <= 6.5° mobile, 8-bit compacted) for animated 3D storm loops.
-        const parseOpts = isInitial
-          ? compactMobile
-            ? { compact16Bit: true }
-            : undefined
-          : { maxElevationDeg: compactMobile ? 6.5 : 12.5, compact16Bit: true };
-        volume = parseNexradLevel2(buf, stationId, target.key, parseOpts);
-      } catch (parseErr) {
-        if (controller.signal.aborted) return;
-        const message = parseErr instanceof Error ? parseErr.message : 'NEXRAD decode error';
-        if (isInitial && decodedCount === 0) {
-          throw new Error(message, { cause: parseErr });
-        }
-        post({ type: 'scan-error', requestId, scanKey: target.key, message });
-        isFirstPending = false;
-        continue;
-      }
-
-      if (controller.signal.aborted) return;
-      decodedCount++;
-      const transferables = collectTransferables(volume);
-      (self as unknown as Worker).postMessage(
-        {
-          type: 'volume',
-          requestId,
-          stationId,
-          scanKey: target.key,
-          volume,
-          scans,
-          isInitial,
-        } satisfies WorkerResponse,
-        transferables,
+    const drainNext = async (): Promise<void> => {
+      if (session.pendingQueue.length === 0 || controller.signal.aborted) return;
+      const keepGoing = await processNextQueuedScan(
+        session,
+        scans,
+        initialScan.key,
+        compactMobile,
+        prefetched,
+        stepState,
       );
-      isFirstPending = false;
-
+      if (!keepGoing || session.pendingQueue.length === 0) return;
       // Yield briefly between background decodes so incoming prioritize/cancel messages run promptly
       await new Promise((r) => setTimeout(r, 0));
-    }
+      await drainNext();
+    };
 
+    await drainNext();
     if (!controller.signal.aborted) {
       post({ type: 'loop-complete', requestId, stationId });
     }
@@ -358,6 +388,28 @@ self.addEventListener('message', async (event: MessageEvent<WorkerRequest>) => {
     if (activeSession === session) {
       activeSession = null;
     }
+  }
+}
+
+self.addEventListener('message', (event: MessageEvent<WorkerRequest>) => {
+  const msg = event.data;
+  if (!msg || typeof msg !== 'object') return;
+
+  if (msg.type === 'cancel') {
+    cancelActiveSession();
+    return;
+  }
+  if (msg.type === 'set-paused') {
+    bgPaused = msg.paused;
+    if (!bgPaused) wakePausedWaiters();
+    return;
+  }
+  if (msg.type === 'prioritize-scan') {
+    prioritizeScanInActiveSession(msg.requestId, msg.scanKey);
+    return;
+  }
+  if (msg.type === 'load-station') {
+    void runLoadStationSession(msg);
   }
 });
 

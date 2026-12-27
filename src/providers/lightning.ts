@@ -1,7 +1,11 @@
 import * as maplibregl from 'maplibre-gl';
 import type { ResolvedTheme } from '../types/radar';
 import { fetchWithTimeout } from '../utils/fetchWithTimeout';
+import { registerGlmFlashReader, registerLazyCacheClearer } from './lazyCacheRegistry';
+import { buildBaricGlmTileUrl } from './overlayMeta';
 import { tileToGeoBounds, type GeoBounds } from './registry';
+
+export { buildBaricGlmTileUrl };
 
 const REALEARTH_BASE = 'https://realearth.ssec.wisc.edu/tiles';
 const GOES_EAST_PRODUCT = 'GOESEastGLMFEDRadC';
@@ -378,10 +382,6 @@ async function encodeRgbaToPng(rgba: Uint8ClampedArray): Promise<ArrayBuffer> {
 /**
  * Builds a MapLibre raster tile URL template for Baric's fused GOES-19 + GOES-18 GLM Lightning layer.
  */
-export function buildBaricGlmTileUrl(theme: ResolvedTheme, bucket: number): string {
-  return `baric-glm://${theme}/${bucket}/{z}/{x}/{y}`;
-}
-
 function parseBaricGlmUrl(
   url: string,
 ): { theme: ResolvedTheme; bucket: string; z: number; x: number; y: number } | null {
@@ -498,7 +498,10 @@ async function handleBaricGlmRequest(
 
   const reqGen = cacheGeneration;
   const results = await Promise.all(
-    reqs.map(async (r) => ({ kind: r.kind, ...(await fetchTilePixels(r.url, signal)) })),
+    reqs.map(async (r) => {
+      const fetched = await fetchTilePixels(r.url, signal);
+      return { kind: r.kind, pixels: fetched.pixels, ok: fetched.ok };
+    }),
   );
   if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
 
@@ -551,3 +554,6 @@ export function clearBaricGlmCache(): void {
   glmFlashesByTile.clear();
   notifyGlmFlashListeners();
 }
+
+registerLazyCacheClearer(clearBaricGlmCache);
+registerGlmFlashReader(getCachedGlmFlashes);

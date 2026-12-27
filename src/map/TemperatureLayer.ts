@@ -1,5 +1,5 @@
 import type * as maplibregl from 'maplibre-gl';
-import { DEWPOINT_MAX_C, DEWPOINT_MIN_C, TEMP_MAX_C, TEMP_MIN_C } from '../providers/temperature';
+import { DEWPOINT_MAX_C, DEWPOINT_MIN_C, TEMP_MAX_C, TEMP_MIN_C } from '../providers/overlayMeta';
 import {
   buildProjectionVertexSource,
   buildUnitGridMesh,

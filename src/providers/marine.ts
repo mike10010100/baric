@@ -1,6 +1,9 @@
 import { fetchWithTimeout, safeParseJson } from '../utils/fetchWithTimeout';
-import { formatTempDeg, formatWindSpeedKmh, resolveUnitPreferences } from '../utils/units';
+import { formatTempDeg, formatWindSpeedKmh } from '../utils/units';
+import { formatWaveHeight, WAVE_COLOR_MAX_M, WAVE_GRADIENT_CSS } from './overlayMeta';
 import { BARIC_API_BASE } from './telemetry';
+
+export { formatWaveHeight, WAVE_COLOR_MAX_M, WAVE_GRADIENT_CSS };
 import type {
   BuoyObservation,
   MarineGrid,
@@ -29,17 +32,6 @@ const MAX_CACHE_ENTRIES = 16;
 const POINT_CACHE_TTL_MS = 15 * 60 * 1000;
 const MAX_POINT_CACHE = 48;
 const FORECAST_HOURS = 7; // Current hour + 6h synced to Baric's Future timeline
-
-/** Max wave height mapped to the top of the GPU color ramp (meters; ~23 ft) */
-export const WAVE_COLOR_MAX_M = 7.0;
-
-/**
- * Exact CSS linear-gradient matching `WaveHeightLayer.ts`'s WebGL2 fragment shader ramp:
- * 0m (0ft) deep teal -> 0.75m (2.5ft) cyan -> 1.5m (5ft) emerald -> 2.5m (8ft) lime-gold
- * -> 3.5m (11.5ft) amber -> 5.0m (16.5ft) coral-red -> 7.0m+ (23+ft) magenta-violet.
- */
-export const WAVE_GRADIENT_CSS =
-  'linear-gradient(to right, #125680 0%, #0ea5e9 11%, #10b981 22%, #bee034 36%, #f59e0b 50%, #f43f5e 71%, #c026d3 100%)';
 
 const gridCache = new Map<string, MarineGrid>();
 const inflightGrids = new Map<string, Promise<MarineGrid>>();
@@ -596,18 +588,6 @@ export async function fetchPointMarine(
   } catch {
     return null;
   }
-}
-
-export function formatWaveHeight(meters: number, units: UnitPreferences | UnitsSystem): string {
-  if (!Number.isFinite(meters)) return '—';
-  const prefs = resolveUnitPreferences(units);
-  if (prefs.distance === 'mi') {
-    const ft = meters * 3.28084;
-    if (ft < 10) return `${ft.toFixed(1)} ft`;
-    return `${Math.round(ft)} ft`;
-  }
-  if (meters < 10) return `${meters.toFixed(1)} m`;
-  return `${Math.round(meters)} m`;
 }
 
 /** Standard WMO / Douglas Sea Scale descriptive label for significant wave height */

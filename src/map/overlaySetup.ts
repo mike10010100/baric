@@ -2,16 +2,7 @@ import type * as maplibregl from 'maplibre-gl';
 import type { PolarRadarLayer } from '../nexrad/PolarRadarLayer';
 import type { VolumetricRadarLayer } from '../nexrad/VolumetricRadarLayer';
 import type { IsobarGeoJsonBundle } from '../providers/isobars';
-import { buildBuoysGeoJson, buildSwellArrowsGeoJson } from '../providers/marine';
-import { buildTempLabelsGeoJson } from '../providers/temperature';
-import type {
-  BuoyObservation,
-  MarineGrid,
-  ResolvedTheme,
-  TempOverlayField,
-  TemperatureGrid,
-  UnitPreferences,
-} from '../types/radar';
+import type { ResolvedTheme, UnitPreferences } from '../types/radar';
 import type { AirQualityLayer } from './AirQualityLayer';
 import type { GpuRadarLayer } from './GpuRadarLayer';
 import type { GpuSatelliteLayer } from './GpuSatelliteLayer';
@@ -97,7 +88,7 @@ export interface OverlayCustomLayers {
   aqLayer: AirQualityLayer | null;
   accumLayer: PrecipAccumLayer | null;
   waveLayer: WaveHeightLayer | null;
-  gpuSatLayer: GpuSatelliteLayer;
+  gpuSatLayer: GpuSatelliteLayer | null;
   gpuLayer: GpuRadarLayer;
   polarLayer: PolarRadarLayer | null;
   stormReliefLayer: StormReliefLayer | null;
@@ -1254,55 +1245,48 @@ function registerSwellArrowImages(map: maplibregl.Map): void {
 
 export function applySwellArrowsToMap(
   map: maplibregl.Map,
-  grid: MarineGrid | null,
-  hourFloat: number,
+  geojson: GeoJSON.FeatureCollection | null,
   visible: boolean,
 ): void {
   const src = map.getSource<maplibregl.GeoJSONSource>(SWELL_ARROWS_SOURCE);
-  const vis = visible && grid?.hasWaterData ? 'visible' : 'none';
+  const hasData = Boolean(visible && geojson && geojson.features.length > 0);
   if (src) {
-    void src.setData(
-      visible && grid?.hasWaterData ? buildSwellArrowsGeoJson(grid, hourFloat) : EMPTY_FC,
-    );
+    void src.setData(hasData && geojson ? geojson : EMPTY_FC);
   }
   if (map.getLayer(SWELL_ARROWS_LAYER)) {
-    map.setLayoutProperty(SWELL_ARROWS_LAYER, 'visibility', vis);
+    map.setLayoutProperty(SWELL_ARROWS_LAYER, 'visibility', hasData ? 'visible' : 'none');
   }
 }
 
 export function applyBuoysToMap(
   map: maplibregl.Map,
-  buoys: BuoyObservation[],
-  units: UnitPreferences,
+  geojson: GeoJSON.FeatureCollection | null,
   visible: boolean,
 ): void {
   const src = map.getSource<maplibregl.GeoJSONSource>(BUOYS_SOURCE);
-  const vis = visible && buoys.length > 0 ? 'visible' : 'none';
+  const hasData = Boolean(visible && geojson && geojson.features.length > 0);
   if (src) {
-    void src.setData(visible && buoys.length > 0 ? buildBuoysGeoJson(buoys, units) : EMPTY_FC);
+    void src.setData(hasData && geojson ? geojson : EMPTY_FC);
   }
   if (map.getLayer(BUOYS_DOT)) {
-    map.setLayoutProperty(BUOYS_DOT, 'visibility', vis);
+    map.setLayoutProperty(BUOYS_DOT, 'visibility', hasData ? 'visible' : 'none');
   }
   if (map.getLayer(BUOYS_LABEL)) {
-    map.setLayoutProperty(BUOYS_LABEL, 'visibility', vis);
+    map.setLayoutProperty(BUOYS_LABEL, 'visibility', hasData ? 'visible' : 'none');
   }
 }
 
 export function applyTempLabelsToMap(
   map: maplibregl.Map,
-  grid: TemperatureGrid | null,
-  hourFloat: number,
-  units: UnitPreferences,
+  geojson: GeoJSON.FeatureCollection | null,
   visible: boolean,
-  field: TempOverlayField = 'temp',
 ): void {
   const src = map.getSource<maplibregl.GeoJSONSource>(TEMP_LABELS_SOURCE);
-  const hasGrid = Boolean(visible && grid?.hasData);
+  const hasData = Boolean(visible && geojson && geojson.features.length > 0);
   if (src) {
-    void src.setData(hasGrid ? buildTempLabelsGeoJson(grid, hourFloat, units, field) : EMPTY_FC);
+    void src.setData(hasData && geojson ? geojson : EMPTY_FC);
   }
   if (map.getLayer(TEMP_LABELS_LAYER)) {
-    map.setLayoutProperty(TEMP_LABELS_LAYER, 'visibility', hasGrid ? 'visible' : 'none');
+    map.setLayoutProperty(TEMP_LABELS_LAYER, 'visibility', hasData ? 'visible' : 'none');
   }
 }

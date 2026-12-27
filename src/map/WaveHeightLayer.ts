@@ -1,5 +1,5 @@
 import * as maplibregl from 'maplibre-gl';
-import { WAVE_COLOR_MAX_M } from '../providers/marine';
+import { WAVE_COLOR_MAX_M } from '../providers/overlayMeta';
 import {
   buildProjectionVertexSource,
   buildUnitGridMesh,

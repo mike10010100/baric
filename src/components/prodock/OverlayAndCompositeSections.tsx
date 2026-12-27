@@ -21,7 +21,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { RADAR_PALETTES, buildGradientCss } from '../../data/palettes';
-import { SATELLITE_LAYERS } from '../../providers/satellite';
+import { SATELLITE_LAYERS } from '../../providers/overlayMeta';
 import { handleRadioGroupKeyDown } from '../../utils/a11y';
 import type {
   AirQualityMode,

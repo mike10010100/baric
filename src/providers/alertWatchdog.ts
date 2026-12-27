@@ -1,7 +1,7 @@
 import { fetchWithTimeout, safeParseJson } from '../utils/fetchWithTimeout';
 import { formatTempWithUnit, formatWindSpeedKmh, resolveUnitPreferences } from '../utils/units';
 import { findAlertsAtPoint } from './alerts';
-import { getCachedGlmFlashes } from './lightning';
+import { readCachedGlmFlashes } from './lazyCacheRegistry';
 import { computePrecipEta, type PrecipEtaSummary } from './precipEta';
 import { BARIC_API_BASE, reportClientError } from './telemetry';
 import type {
@@ -969,7 +969,7 @@ export async function evaluateAllWatchedPlaces(opts: {
   } = opts;
   if (places.length === 0) return [];
 
-  const flashes = getCachedGlmFlashes(lightningBucket);
+  const flashes = readCachedGlmFlashes(lightningBucket);
   const nowMs = Date.now();
   const mutedSet = new Set(rules.mutedPlaceIds);
 

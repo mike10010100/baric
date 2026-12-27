@@ -15,7 +15,7 @@ import {
 } from 'lucide-react';
 import type { AirColumnAnalysis24h, DryWindowSummary } from '../../providers/airColumnPhysics';
 import { describeRadarCoverageAt } from '../../providers/registry';
-import { describeDewpointComfort } from '../../providers/temperature';
+import { describeDewpointComfort } from '../../providers/overlayMeta';
 import { compassFromDeg } from '../../providers/weather';
 import { formatPressure } from '../../providers/wind';
 import type {

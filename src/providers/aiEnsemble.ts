@@ -439,6 +439,321 @@ interface ModelDayRaw {
   wind: number[];
 }
 
+interface DayAccumulator {
+  allMax: WeightedSample[];
+  allMin: WeightedSample[];
+  allPrecip: WeightedSample[];
+  allSnow: WeightedSample[];
+  allWind: WeightedSample[];
+  heavyWetSamples: WeightedSample[];
+  snowSamples: WeightedSample[];
+  totalMemberCount: number;
+  pairedWeightTotal: number;
+  rainOnlyWeight: number;
+  snowPairedWeight: number;
+  dryPairedWeight: number;
+  precipWeightTotal: number;
+  wetWeight: number;
+  heavyWetWeight: number;
+  dryWeight: number;
+  snowWeightTotal: number;
+  snowWeight: number;
+  models: Partial<Record<EnsembleModelKey, EnsembleModelDaySummary>>;
+}
+
+function pushWeightedSamples(target: WeightedSample[], vals: number[], weight: number): void {
+  if (vals.length === 0) return;
+  const wPerMember = weight / vals.length;
+  for (let i = 0; i < vals.length; i++) {
+    target.push({ v: vals[i], w: wPerMember });
+  }
+}
+
+function accumulatePrecipStats(acc: DayAccumulator, precip: number[], mWeight: number): void {
+  if (precip.length === 0) return;
+  const wp = mWeight / precip.length;
+  for (let i = 0; i < precip.length; i++) {
+    const v = precip[i];
+    acc.precipWeightTotal += wp;
+    if (v >= 0.5) acc.wetWeight += wp;
+    else acc.dryWeight += wp;
+    if (v >= 2.5) {
+      acc.heavyWetWeight += wp;
+      acc.heavyWetSamples.push({ v, w: wp });
+    }
+  }
+}
+
+function accumulateSnowStats(acc: DayAccumulator, snow: number[], mWeight: number): void {
+  if (snow.length === 0) return;
+  const ws = mWeight / snow.length;
+  for (let i = 0; i < snow.length; i++) {
+    const v = snow[i];
+    acc.snowWeightTotal += ws;
+    if (v >= 0.5) {
+      acc.snowWeight += ws;
+      acc.snowSamples.push({ v, w: ws });
+    }
+  }
+}
+
+function accumulatePairedPrecipSnow(
+  acc: DayAccumulator,
+  precip: number[],
+  snow: number[],
+  mWeight: number,
+): number {
+  const mPairCount = Math.min(precip.length, snow.length);
+  if (mPairCount === 0) return 0;
+  let mSnowCount = 0;
+  const wPair = mWeight / mPairCount;
+  for (let i = 0; i < mPairCount; i++) {
+    acc.pairedWeightTotal += wPair;
+    if (snow[i] >= 0.5) {
+      acc.snowPairedWeight += wPair;
+      mSnowCount++;
+    } else if (precip[i] >= 0.5) {
+      acc.rainOnlyWeight += wPair;
+    } else {
+      acc.dryPairedWeight += wPair;
+    }
+  }
+  return mSnowCount;
+}
+
+function accumulateModelEntry(acc: DayAccumulator, entry: ModelDayRaw, mWeight: number): void {
+  const mCount = Math.max(entry.max.length, entry.precip.length);
+  if (mCount === 0 || mWeight <= 0) return;
+  acc.totalMemberCount += mCount;
+
+  pushWeightedSamples(acc.allMax, entry.max, mWeight);
+  pushWeightedSamples(acc.allMin, entry.min, mWeight);
+  pushWeightedSamples(acc.allPrecip, entry.precip, mWeight);
+  pushWeightedSamples(acc.allSnow, entry.snow, mWeight);
+  pushWeightedSamples(acc.allWind, entry.wind, mWeight);
+
+  accumulatePrecipStats(acc, entry.precip, mWeight);
+  accumulateSnowStats(acc, entry.snow, mWeight);
+  const mPairCount = Math.min(entry.precip.length, entry.snow.length);
+  const mSnowCount = accumulatePairedPrecipSnow(acc, entry.precip, entry.snow, mWeight);
+
+  const mWetCount = entry.precip.filter((v) => v >= 0.5).length;
+  const fallbackSnowPct =
+    entry.snow.length > 0
+      ? Math.round((entry.snow.filter((v) => v >= 0.5).length / entry.snow.length) * 100)
+      : 0;
+
+  acc.models[entry.spec.id] = {
+    id: entry.spec.id,
+    label: entry.spec.label,
+    shortLabel: entry.spec.shortLabel,
+    kind: entry.spec.kind,
+    memberCount: mCount,
+    weightPct: Math.round(mWeight * 100),
+    tempMaxC: summarizeDist(entry.max),
+    tempMinC: summarizeDist(entry.min),
+    precipMm: summarizeDist(entry.precip),
+    snowCm: summarizeDist(entry.snow),
+    windMaxKmh: summarizeDist(entry.wind),
+    wetPct: entry.precip.length > 0 ? Math.round((mWetCount / entry.precip.length) * 100) : 0,
+    snowPct: mPairCount > 0 ? Math.round((mSnowCount / mPairCount) * 100) : fallbackSnowPct,
+  };
+}
+
+interface FlagshipDivergence {
+  maxTempDiffC: number;
+  tempHighModel: EnsembleModelDaySummary | null;
+  tempLowModel: EnsembleModelDaySummary | null;
+  maxPrecipDiffMm: number;
+  maxPrecipRatio: number;
+  precipHighModel: EnsembleModelDaySummary | null;
+  precipLowModel: EnsembleModelDaySummary | null;
+}
+
+function measureFlagshipDivergence(
+  models: Partial<Record<EnsembleModelKey, EnsembleModelDaySummary>>,
+): FlagshipDivergence {
+  const flagships = ENSEMBLE_MODEL_SPECS.filter((s) => s.isFlagship)
+    .map((s) => models[s.id])
+    .filter((m): m is EnsembleModelDaySummary => Boolean(m && m.memberCount > 0));
+
+  if (flagships.length < 2) {
+    return {
+      maxTempDiffC: 0,
+      tempHighModel: null,
+      tempLowModel: null,
+      maxPrecipDiffMm: 0,
+      maxPrecipRatio: 1,
+      precipHighModel: null,
+      precipLowModel: null,
+    };
+  }
+
+  let hiT = flagships[0];
+  let loT = flagships[0];
+  let hiP = flagships[0];
+  let loP = flagships[0];
+  for (let i = 1; i < flagships.length; i++) {
+    const m = flagships[i];
+    if (m.tempMaxC.p50 > hiT.tempMaxC.p50) hiT = m;
+    if (m.tempMaxC.p50 < loT.tempMaxC.p50) loT = m;
+    if (m.precipMm.p50 > hiP.precipMm.p50) hiP = m;
+    if (m.precipMm.p50 < loP.precipMm.p50) loP = m;
+  }
+
+  return {
+    maxTempDiffC: hiT.tempMaxC.p50 - loT.tempMaxC.p50,
+    tempHighModel: hiT,
+    tempLowModel: loT,
+    maxPrecipDiffMm: hiP.precipMm.p50 - loP.precipMm.p50,
+    maxPrecipRatio: hiP.precipMm.p50 / Math.max(1, loP.precipMm.p50),
+    precipHighModel: hiP,
+    precipLowModel: loP,
+  };
+}
+
+function detectDayScenario(params: {
+  memberCount: number;
+  wetPct: number;
+  dryPct: number;
+  snowPct: number;
+  rainPct: number;
+  precipWeightTotal: number;
+  heavyWetWeight: number;
+  heavyWetSamples: WeightedSample[];
+  snowSamples: WeightedSample[];
+  div: FlagshipDivergence;
+}): EnsembleScenarioSignal | null {
+  const { memberCount, wetPct, dryPct, snowPct, rainPct, div } = params;
+
+  if (wetPct >= 35 && snowPct >= 15 && rainPct >= 15) {
+    return {
+      kind: 'rain-snow-split',
+      badge: 'Rain/Snow Split',
+      summary: `${snowPct}% skill-weighted chance of snow vs ${rainPct}% rain across ${memberCount} runs.`,
+      snowPct,
+      rainPct,
+      dryPct,
+      snowClusterMedianCm: weightedMedianOrNull(params.snowSamples) ?? 0,
+    };
+  }
+
+  const wetClusterMedianMm = weightedMedianOrNull(params.heavyWetSamples) ?? 0;
+  if (
+    wetPct >= 25 &&
+    wetPct <= 75 &&
+    dryPct >= 22 &&
+    params.precipWeightTotal > 0 &&
+    params.heavyWetWeight / params.precipWeightTotal >= 0.22 &&
+    wetClusterMedianMm >= 6
+  ) {
+    return {
+      kind: 'track-split',
+      badge: 'Track Split',
+      summary: `${wetPct}% weighted odds bring rain/snow while ${dryPct}% keep it dry.`,
+      wetPct,
+      dryPct,
+      wetClusterMedianMm,
+    };
+  }
+
+  if (
+    div.precipHighModel &&
+    div.precipLowModel &&
+    div.maxPrecipDiffMm >= 12 &&
+    div.maxPrecipRatio >= 1.65
+  ) {
+    return {
+      kind: 'model-divergence',
+      badge: 'Models Split',
+      summary: `${div.precipHighModel.shortLabel} and ${div.precipLowModel.shortLabel} diverge on storm strength.`,
+      divergence: {
+        metric: 'precip',
+        highLabel: div.precipHighModel.shortLabel,
+        highVal: div.precipHighModel.precipMm.p50,
+        lowLabel: div.precipLowModel.shortLabel,
+        lowVal: div.precipLowModel.precipMm.p50,
+      },
+    };
+  }
+
+  if (div.tempHighModel && div.tempLowModel && div.maxTempDiffC >= 3.2) {
+    return {
+      kind: 'model-divergence',
+      badge: 'Models Split',
+      summary: `${div.tempHighModel.shortLabel} and ${div.tempLowModel.shortLabel} diverge on temperature.`,
+      divergence: {
+        metric: 'temp',
+        highLabel: div.tempHighModel.shortLabel,
+        highVal: div.tempHighModel.tempMaxC.p50,
+        lowLabel: div.tempLowModel.shortLabel,
+        lowVal: div.tempLowModel.tempMaxC.p50,
+      },
+    };
+  }
+
+  return null;
+}
+
+function resolveDayConfidence(params: {
+  scenario: EnsembleScenarioSignal | null;
+  tempSpreadC: number;
+  maxTempDiffC: number;
+  precipSpreadMm: number;
+  precipMm: { p10: number; p50: number; p90: number };
+  wetPct: number;
+}): EnsembleConfidenceTier {
+  const highPrecipUncertainty =
+    params.precipSpreadMm >= 18 &&
+    (params.precipMm.p10 < 5 || params.precipMm.p90 / Math.max(1, params.precipMm.p50) >= 2.0);
+  if (
+    params.scenario?.kind === 'rain-snow-split' ||
+    params.scenario?.kind === 'track-split' ||
+    params.tempSpreadC >= 6.0 ||
+    params.maxTempDiffC >= 4.0 ||
+    highPrecipUncertainty
+  ) {
+    return 'low';
+  }
+  if (
+    params.scenario?.kind === 'model-divergence' ||
+    params.tempSpreadC >= 3.2 ||
+    params.maxTempDiffC >= 2.2 ||
+    params.precipSpreadMm >= 7 ||
+    (params.wetPct >= 25 && params.wetPct <= 75)
+  ) {
+    return 'moderate';
+  }
+  return 'high';
+}
+
+function computeDayOutcomePcts(acc: DayAccumulator): {
+  wetPct: number;
+  dryPct: number;
+  snowPct: number;
+  rainPct: number;
+} {
+  const wetPct =
+    acc.precipWeightTotal > 0 ? Math.round((acc.wetWeight / acc.precipWeightTotal) * 100) : 0;
+  const dryPct =
+    acc.pairedWeightTotal > 0
+      ? Math.round((acc.dryPairedWeight / acc.pairedWeightTotal) * 100)
+      : acc.precipWeightTotal > 0
+        ? Math.round((acc.dryWeight / acc.precipWeightTotal) * 100)
+        : 0;
+  const snowPct =
+    acc.pairedWeightTotal > 0
+      ? Math.round((acc.snowPairedWeight / acc.pairedWeightTotal) * 100)
+      : acc.snowWeightTotal > 0
+        ? Math.round((acc.snowWeight / acc.snowWeightTotal) * 100)
+        : 0;
+  const rainPct =
+    acc.pairedWeightTotal > 0
+      ? Math.round((acc.rainOnlyWeight / acc.pairedWeightTotal) * 100)
+      : Math.max(0, wetPct - snowPct);
+  return { wetPct, dryPct, snowPct, rainPct };
+}
+
 function classifyDay(
   dayIdx: number,
   date: string,
@@ -454,268 +769,67 @@ function classifyDay(
     activeEntries.map((e) => e.spec.id),
   );
 
-  const allMax: WeightedSample[] = [];
-  const allMin: WeightedSample[] = [];
-  const allPrecip: WeightedSample[] = [];
-  const allSnow: WeightedSample[] = [];
-  const allWind: WeightedSample[] = [];
-
-  let totalMemberCount = 0;
-  let pairedWeightTotal = 0;
-  let rainOnlyWeight = 0;
-  let snowPairedWeight = 0;
-  let dryPairedWeight = 0;
-
-  let precipWeightTotal = 0;
-  let wetWeight = 0;
-  let heavyWetWeight = 0;
-  let dryWeight = 0;
-  const heavyWetSamples: WeightedSample[] = [];
-  const snowSamples: WeightedSample[] = [];
-  let snowWeightTotal = 0;
-  let snowWeight = 0;
-
-  const models: Partial<Record<EnsembleModelKey, EnsembleModelDaySummary>> = {};
+  const acc: DayAccumulator = {
+    allMax: [],
+    allMin: [],
+    allPrecip: [],
+    allSnow: [],
+    allWind: [],
+    heavyWetSamples: [],
+    snowSamples: [],
+    totalMemberCount: 0,
+    pairedWeightTotal: 0,
+    rainOnlyWeight: 0,
+    snowPairedWeight: 0,
+    dryPairedWeight: 0,
+    precipWeightTotal: 0,
+    wetWeight: 0,
+    heavyWetWeight: 0,
+    dryWeight: 0,
+    snowWeightTotal: 0,
+    snowWeight: 0,
+    models: {},
+  };
 
   for (const entry of activeEntries) {
-    const mCount = Math.max(entry.max.length, entry.precip.length);
-    const mWeight = modelWeights[entry.spec.id] || 0;
-    if (mCount === 0 || mWeight <= 0) continue;
-    totalMemberCount += mCount;
-
-    const pushWeighted = (target: WeightedSample[], vals: number[]) => {
-      if (vals.length === 0) return;
-      const wPerMember = mWeight / vals.length;
-      for (let i = 0; i < vals.length; i++) {
-        target.push({ v: vals[i], w: wPerMember });
-      }
-    };
-
-    pushWeighted(allMax, entry.max);
-    pushWeighted(allMin, entry.min);
-    pushWeighted(allPrecip, entry.precip);
-    pushWeighted(allSnow, entry.snow);
-    pushWeighted(allWind, entry.wind);
-
-    if (entry.precip.length > 0) {
-      const wp = mWeight / entry.precip.length;
-      for (let i = 0; i < entry.precip.length; i++) {
-        const v = entry.precip[i];
-        precipWeightTotal += wp;
-        if (v >= 0.5) wetWeight += wp;
-        else dryWeight += wp;
-        if (v >= 2.5) {
-          heavyWetWeight += wp;
-          heavyWetSamples.push({ v, w: wp });
-        }
-      }
-    }
-
-    if (entry.snow.length > 0) {
-      const ws = mWeight / entry.snow.length;
-      for (let i = 0; i < entry.snow.length; i++) {
-        const v = entry.snow[i];
-        snowWeightTotal += ws;
-        if (v >= 0.5) {
-          snowWeight += ws;
-          snowSamples.push({ v, w: ws });
-        }
-      }
-    }
-
-    // Pair precip & snow strictly within each model so heterogeneous member counts never misalign
-    const mPairCount = Math.min(entry.precip.length, entry.snow.length);
-    let mSnowCount = 0;
-    if (mPairCount > 0) {
-      const wPair = mWeight / mPairCount;
-      for (let i = 0; i < mPairCount; i++) {
-        const p = entry.precip[i];
-        const s = entry.snow[i];
-        pairedWeightTotal += wPair;
-        if (s >= 0.5) {
-          snowPairedWeight += wPair;
-          mSnowCount++;
-        } else if (p >= 0.5) {
-          rainOnlyWeight += wPair;
-        } else {
-          dryPairedWeight += wPair;
-        }
-      }
-    }
-
-    const mWetCount = entry.precip.filter((v) => v >= 0.5).length;
-    models[entry.spec.id] = {
-      id: entry.spec.id,
-      label: entry.spec.label,
-      shortLabel: entry.spec.shortLabel,
-      kind: entry.spec.kind,
-      memberCount: mCount,
-      weightPct: Math.round(mWeight * 100),
-      tempMaxC: summarizeDist(entry.max),
-      tempMinC: summarizeDist(entry.min),
-      precipMm: summarizeDist(entry.precip),
-      snowCm: summarizeDist(entry.snow),
-      windMaxKmh: summarizeDist(entry.wind),
-      wetPct: entry.precip.length > 0 ? Math.round((mWetCount / entry.precip.length) * 100) : 0,
-      snowPct:
-        mPairCount > 0
-          ? Math.round((mSnowCount / mPairCount) * 100)
-          : entry.snow.length > 0
-            ? Math.round((entry.snow.filter((v) => v >= 0.5).length / entry.snow.length) * 100)
-            : 0,
-    };
+    accumulateModelEntry(acc, entry, modelWeights[entry.spec.id] || 0);
   }
 
-  const tempMaxC = summarizeWeightedDist(allMax);
-  const tempMinC = summarizeWeightedDist(allMin);
-  const precipMm = summarizeWeightedDist(allPrecip);
-  const snowCm = summarizeWeightedDist(allSnow);
-  const windMaxKmh = summarizeWeightedDist(allWind);
+  const tempMaxC = summarizeWeightedDist(acc.allMax);
+  const tempMinC = summarizeWeightedDist(acc.allMin);
+  const precipMm = summarizeWeightedDist(acc.allPrecip);
+  const snowCm = summarizeWeightedDist(acc.allSnow);
+  const windMaxKmh = summarizeWeightedDist(acc.allWind);
 
-  const memberCount = totalMemberCount;
-  const wn2Summary = models.wn2;
-  const aifsSummary = models['euro-aifs'];
+  const memberCount = acc.totalMemberCount;
+  const wn2Summary = acc.models.wn2;
+  const aifsSummary = acc.models['euro-aifs'];
   const wn2MemberCount = wn2Summary?.memberCount ?? 0;
   const aifsMemberCount = aifsSummary?.memberCount ?? 0;
+  const { wetPct, dryPct, snowPct, rainPct } = computeDayOutcomePcts(acc);
 
-  const wetPct = precipWeightTotal > 0 ? Math.round((wetWeight / precipWeightTotal) * 100) : 0;
-  const dryPct =
-    pairedWeightTotal > 0
-      ? Math.round((dryPairedWeight / pairedWeightTotal) * 100)
-      : precipWeightTotal > 0
-        ? Math.round((dryWeight / precipWeightTotal) * 100)
-        : 0;
-  const snowPct =
-    pairedWeightTotal > 0
-      ? Math.round((snowPairedWeight / pairedWeightTotal) * 100)
-      : snowWeightTotal > 0
-        ? Math.round((snowWeight / snowWeightTotal) * 100)
-        : 0;
-  const rainPct =
-    pairedWeightTotal > 0
-      ? Math.round((rainOnlyWeight / pairedWeightTotal) * 100)
-      : Math.max(0, wetPct - snowPct);
+  const div = measureFlagshipDivergence(acc.models);
+  let scenario = detectDayScenario({
+    memberCount,
+    wetPct,
+    dryPct,
+    snowPct,
+    rainPct,
+    precipWeightTotal: acc.precipWeightTotal,
+    heavyWetWeight: acc.heavyWetWeight,
+    heavyWetSamples: acc.heavyWetSamples,
+    snowSamples: acc.snowSamples,
+    div,
+  });
 
-  // Measure cross-model divergence across the 4 flagship global ensembles (Euro IFS, Euro AIFS, WN2, GFS)
-  const flagships = ENSEMBLE_MODEL_SPECS.filter((s) => s.isFlagship)
-    .map((s) => models[s.id])
-    .filter((m): m is EnsembleModelDaySummary => Boolean(m && m.memberCount > 0));
-
-  let maxTempDiffC = 0;
-  let tempHighModel: EnsembleModelDaySummary | null = null;
-  let tempLowModel: EnsembleModelDaySummary | null = null;
-  let maxPrecipDiffMm = 0;
-  let maxPrecipRatio = 1;
-  let precipHighModel: EnsembleModelDaySummary | null = null;
-  let precipLowModel: EnsembleModelDaySummary | null = null;
-
-  if (flagships.length >= 2) {
-    let hiT = flagships[0];
-    let loT = flagships[0];
-    let hiP = flagships[0];
-    let loP = flagships[0];
-    for (let i = 1; i < flagships.length; i++) {
-      const m = flagships[i];
-      if (m.tempMaxC.p50 > hiT.tempMaxC.p50) hiT = m;
-      if (m.tempMaxC.p50 < loT.tempMaxC.p50) loT = m;
-      if (m.precipMm.p50 > hiP.precipMm.p50) hiP = m;
-      if (m.precipMm.p50 < loP.precipMm.p50) loP = m;
-    }
-    maxTempDiffC = hiT.tempMaxC.p50 - loT.tempMaxC.p50;
-    tempHighModel = hiT;
-    tempLowModel = loT;
-    maxPrecipDiffMm = hiP.precipMm.p50 - loP.precipMm.p50;
-    maxPrecipRatio = hiP.precipMm.p50 / Math.max(1, loP.precipMm.p50);
-    precipHighModel = hiP;
-    precipLowModel = loP;
-  }
-
-  const tempSpreadC = tempMaxC.p90 - tempMaxC.p10;
-  const precipSpreadMm = precipMm.p90 - precipMm.p10;
-
-  let scenario: EnsembleScenarioSignal | null = null;
-
-  // 1. Rain / Snow boundary split
-  if (wetPct >= 35 && snowPct >= 15 && rainPct >= 15) {
-    const snowClusterMedianCm = weightedMedianOrNull(snowSamples) ?? 0;
-    scenario = {
-      kind: 'rain-snow-split',
-      badge: 'Rain/Snow Split',
-      summary: `${snowPct}% skill-weighted chance of snow vs ${rainPct}% rain across ${memberCount} runs.`,
-      snowPct,
-      rainPct,
-      dryPct,
-      snowClusterMedianCm,
-    };
-  }
-  // 2. Storm track bimodal split
-  else if (
-    wetPct >= 25 &&
-    wetPct <= 75 &&
-    dryPct >= 22 &&
-    precipWeightTotal > 0 &&
-    heavyWetWeight / precipWeightTotal >= 0.22 &&
-    (weightedMedianOrNull(heavyWetSamples) ?? 0) >= 6
-  ) {
-    const wetClusterMedianMm = weightedMedianOrNull(heavyWetSamples) ?? 0;
-    scenario = {
-      kind: 'track-split',
-      badge: 'Track Split',
-      summary: `${wetPct}% weighted odds bring rain/snow while ${dryPct}% keep it dry.`,
-      wetPct,
-      dryPct,
-      wetClusterMedianMm,
-    };
-  }
-  // 3. Cross-model divergence (precip or temperature) among Euro IFS / Euro AIFS / WeatherNext 2 / GFS
-  else if (precipHighModel && precipLowModel && maxPrecipDiffMm >= 12 && maxPrecipRatio >= 1.65) {
-    scenario = {
-      kind: 'model-divergence',
-      badge: 'Models Split',
-      summary: `${precipHighModel.shortLabel} and ${precipLowModel.shortLabel} diverge on storm strength.`,
-      divergence: {
-        metric: 'precip',
-        highLabel: precipHighModel.shortLabel,
-        highVal: precipHighModel.precipMm.p50,
-        lowLabel: precipLowModel.shortLabel,
-        lowVal: precipLowModel.precipMm.p50,
-      },
-    };
-  } else if (tempHighModel && tempLowModel && maxTempDiffC >= 3.2) {
-    scenario = {
-      kind: 'model-divergence',
-      badge: 'Models Split',
-      summary: `${tempHighModel.shortLabel} and ${tempLowModel.shortLabel} diverge on temperature.`,
-      divergence: {
-        metric: 'temp',
-        highLabel: tempHighModel.shortLabel,
-        highVal: tempHighModel.tempMaxC.p50,
-        lowLabel: tempLowModel.shortLabel,
-        lowVal: tempLowModel.tempMaxC.p50,
-      },
-    };
-  }
-
-  const highPrecipUncertainty =
-    precipSpreadMm >= 18 && (precipMm.p10 < 5 || precipMm.p90 / Math.max(1, precipMm.p50) >= 2.0);
-  let confidence: EnsembleConfidenceTier = 'high';
-  if (
-    scenario?.kind === 'rain-snow-split' ||
-    scenario?.kind === 'track-split' ||
-    tempSpreadC >= 6.0 ||
-    maxTempDiffC >= 4.0 ||
-    highPrecipUncertainty
-  ) {
-    confidence = 'low';
-  } else if (
-    scenario?.kind === 'model-divergence' ||
-    tempSpreadC >= 3.2 ||
-    maxTempDiffC >= 2.2 ||
-    precipSpreadMm >= 7 ||
-    (wetPct >= 25 && wetPct <= 75)
-  ) {
-    confidence = 'moderate';
-  }
+  const confidence = resolveDayConfidence({
+    scenario,
+    tempSpreadC: tempMaxC.p90 - tempMaxC.p10,
+    maxTempDiffC: div.maxTempDiffC,
+    precipSpreadMm: precipMm.p90 - precipMm.p10,
+    precipMm,
+    wetPct,
+  });
 
   if (!scenario && confidence === 'high' && dayIdx <= 5) {
     scenario = {
@@ -725,6 +839,7 @@ function classifyDay(
     };
   }
 
+  const models = acc.models;
   return {
     date,
     memberCount,

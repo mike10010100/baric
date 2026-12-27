@@ -1,5 +1,4 @@
 import { findNearestStation } from '../data/stations';
-import { fetchPointMarine } from './marine';
 import { fetchWithTimeout, safeParseJson } from '../utils/fetchWithTimeout';
 import type {
   DailyForecastPoint,
@@ -133,7 +132,7 @@ export async function fetchPointWeather(
       .then((r) => (r.ok ? safeParseJson<Record<string, unknown>>(r) : null))
       .catch(() => null),
     fetchNwsPointSummary(lat, lon, signal),
-    fetchPointMarine(lat, lon, signal),
+    import('./marine').then((m) => m.fetchPointMarine(lat, lon, signal)).catch(() => null),
   ]);
 
   const rawCur =

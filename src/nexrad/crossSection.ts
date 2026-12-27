@@ -144,6 +144,169 @@ function destinationPoint(
   };
 }
 
+interface PeakTracker {
+  value: number | null;
+  score: number;
+  altKm: number | null;
+  distKm: number | null;
+}
+
+function hasValidCrossSectionCoords(
+  station: RadarStation,
+  baseline: CrossSectionBaseline,
+): boolean {
+  return (
+    Number.isFinite(station.lat) &&
+    Number.isFinite(station.lon) &&
+    Number.isFinite(baseline.start.lat) &&
+    Number.isFinite(baseline.start.lon) &&
+    Number.isFinite(baseline.end.lat) &&
+    Number.isFinite(baseline.end.lon)
+  );
+}
+
+function applyMomentFilter(
+  raw: number,
+  moment: SingleSiteProduct,
+  azimuthDeg: number,
+  stormMotion: StormMotionVector,
+): number {
+  if (Number.isNaN(raw)) return raw;
+  if (moment === 'REF' && raw < 3) return Number.NaN;
+  if (moment === 'SRV') return applyStormRelativeVelocity(raw, azimuthDeg, stormMotion);
+  return raw;
+}
+
+function updatePeakTracker(
+  peak: PeakTracker,
+  v: number,
+  moment: SingleSiteProduct,
+  hKm: number,
+  distKm: number,
+): void {
+  if (Number.isNaN(v)) return;
+  const score = moment === 'VEL' || moment === 'SRV' ? Math.abs(v) : v;
+  if (score <= peak.score) return;
+  peak.score = score;
+  peak.value = v;
+  peak.altKm = hKm;
+  peak.distKm = distKm;
+}
+
+function sampleColumnSweeps(
+  sweeps: ReturnType<typeof collectSweepsForCrossSection>,
+  stationElevationM: number,
+  moment: SingleSiteProduct,
+  stormMotion: StormMotionVector,
+  rangeM: number,
+  azimuthDeg: number,
+  x: number,
+  distKm: number,
+  colHeights: Float32Array,
+  colVals: Float32Array,
+  beamCurves: Array<{ elevationDeg: number; heightsKm: Float32Array }>,
+  peak: PeakTracker,
+): void {
+  for (let k = 0; k < sweeps.length; k++) {
+    const sw = sweeps[k];
+    const hKm = computeBeamHeightM(rangeM, sw.elevationDeg, stationElevationM) / 1000;
+    colHeights[k] = hKm;
+    beamCurves[k].heightsKm[x] = hKm;
+
+    const raw = sampleRawGateAtPolar(sw.tilt, sw.slice, rangeM, azimuthDeg);
+    const v = applyMomentFilter(raw, moment, azimuthDeg, stormMotion);
+    colVals[k] = v;
+    updatePeakTracker(peak, v, moment, hKm, distKm);
+  }
+}
+
+function findColumnEchoTopKm(
+  refSweeps: ReturnType<typeof collectSweepsForCrossSection>,
+  stationElevationM: number,
+  rangeM: number,
+  azimuthDeg: number,
+): number | null {
+  for (let k = refSweeps.length - 1; k >= 0; k--) {
+    const rsw = refSweeps[k];
+    const rv = sampleRawGateAtPolar(rsw.tilt, rsw.slice, rangeM, azimuthDeg);
+    if (!Number.isNaN(rv) && rv >= 18) {
+      return computeBeamHeightM(rangeM, rsw.elevationDeg, stationElevationM) / 1000;
+    }
+  }
+  return null;
+}
+
+function blendBracketingBeams(
+  altKm: number,
+  h0: number,
+  h1: number,
+  v0: number,
+  v1: number,
+  halfBeamKm: number,
+): number {
+  const v0Valid = !Number.isNaN(v0);
+  const v1Valid = !Number.isNaN(v1);
+  if (!v0Valid && !v1Valid) return Number.NaN;
+
+  const gapKm = Math.max(0.001, h1 - h0);
+  if (v0Valid && v1Valid) {
+    const w = Math.max(0, Math.min(1, (altKm - h0) / gapKm));
+    return v0 + (v1 - v0) * w;
+  }
+
+  // Preserve sharp storm tops / overhang vaults instead of smearing across empty sky
+  const edgeSnapKm = Math.min(gapKm * 0.48, halfBeamKm * 1.45);
+  if (v0Valid && altKm - h0 <= edgeSnapKm) return v0;
+  if (v1Valid && h1 - altKm <= edgeSnapKm) return v1;
+  return Number.NaN;
+}
+
+function interpolateAltSample(
+  altKm: number,
+  colHeights: Float32Array,
+  colVals: Float32Array,
+  sCount: number,
+  halfBeamKm: number,
+): number {
+  const lastIdx = sCount - 1;
+  if (altKm < colHeights[0]) {
+    return colHeights[0] - altKm <= halfBeamKm ? colVals[0] : Number.NaN;
+  }
+  if (altKm > colHeights[lastIdx]) {
+    return altKm - colHeights[lastIdx] <= halfBeamKm ? colVals[lastIdx] : Number.NaN;
+  }
+
+  let k = 0;
+  while (k + 1 < sCount && colHeights[k + 1] < altKm) k++;
+  const kNext = Math.min(lastIdx, k + 1);
+  return blendBracketingBeams(
+    altKm,
+    colHeights[k],
+    colHeights[kNext],
+    colVals[k],
+    colVals[kNext],
+    halfBeamKm,
+  );
+}
+
+function fillVerticalColumn(
+  values: Float32Array,
+  x: number,
+  safeCols: number,
+  safeRows: number,
+  safeMaxAltKm: number,
+  colHeights: Float32Array,
+  colVals: Float32Array,
+  sCount: number,
+  halfBeamKm: number,
+): void {
+  for (let y = 0; y < safeRows; y++) {
+    const altKm = ((y + 0.5) / safeRows) * safeMaxAltKm;
+    const sample = interpolateAltSample(altKm, colHeights, colVals, sCount, halfBeamKm);
+    if (!Number.isNaN(sample)) values[y * safeCols + x] = sample;
+  }
+}
+
 /**
  * Slices vertically through all decoded elevation tilts in a NEXRAD Level II volume along
  * baseline A -> B using the standard 4/3 Earth-radius beam refraction model.
@@ -161,22 +324,12 @@ export function computeCrossSection(
   const safeCols = Number.isFinite(cols) ? Math.max(1, Math.floor(cols)) : 220;
   const safeRows = Number.isFinite(rows) ? Math.max(1, Math.floor(rows)) : 108;
   const safeMaxAltKm = Number.isFinite(maxAltitudeKm) && maxAltitudeKm > 0 ? maxAltitudeKm : 18;
-  if (
-    !Number.isFinite(station.lat) ||
-    !Number.isFinite(station.lon) ||
-    !Number.isFinite(baseline.start.lat) ||
-    !Number.isFinite(baseline.start.lon) ||
-    !Number.isFinite(baseline.end.lat) ||
-    !Number.isFinite(baseline.end.lon)
-  ) {
-    return null;
-  }
+  if (!hasValidCrossSectionCoords(station, baseline)) return null;
 
   const sweeps = collectSweepsForCrossSection(volume, moment);
   if (sweeps.length === 0) return null;
 
   const refSweeps = moment === 'REF' ? sweeps : collectSweepsForCrossSection(volume, 'REF');
-
   const { rangeM: lengthM, azimuthDeg: bearingDeg } = geoToPolar(
     baseline.start.lat,
     baseline.start.lon,
@@ -199,10 +352,7 @@ export function computeCrossSection(
   const colVals = new Float32Array(sCount);
 
   let echoTopKm: number | null = null;
-  let peakValue: number | null = null;
-  let peakScore = -Infinity;
-  let peakAltKm: number | null = null;
-  let peakDistKm: number | null = null;
+  const peak: PeakTracker = { value: null, score: -Infinity, altKm: null, distKm: null };
 
   for (let x = 0; x < safeCols; x++) {
     const frac = safeCols > 1 ? x / (safeCols - 1) : 0;
@@ -212,99 +362,43 @@ export function computeCrossSection(
     const { rangeM, azimuthDeg } = geoToPolar(station.lat, station.lon, pt.lat, pt.lon);
     const halfBeamKm = Math.max(0.28, (rangeM / 1000) * HALF_BEAM_TAN);
 
-    // Sample all elevation sweeps at this horizontal column
-    for (let k = 0; k < sCount; k++) {
-      const sw = sweeps[k];
-      const hKm = computeBeamHeightM(rangeM, sw.elevationDeg, station.elevationM) / 1000;
-      colHeights[k] = hKm;
-      beamCurves[k].heightsKm[x] = hKm;
-
-      let v = sampleRawGateAtPolar(sw.tilt, sw.slice, rangeM, azimuthDeg);
-      if (!Number.isNaN(v)) {
-        if (moment === 'REF' && v < 3) {
-          v = Number.NaN;
-        } else if (moment === 'SRV') {
-          v = applyStormRelativeVelocity(v, azimuthDeg, stormMotion);
-        }
-      }
-      colVals[k] = v;
-
-      if (!Number.isNaN(v)) {
-        const score = moment === 'VEL' || moment === 'SRV' ? Math.abs(v) : v;
-        if (score > peakScore) {
-          peakScore = score;
-          peakValue = v;
-          peakAltKm = hKm;
-          peakDistKm = frac * lengthKm;
-        }
-      }
-    }
-
+    sampleColumnSweeps(
+      sweeps,
+      station.elevationM,
+      moment,
+      stormMotion,
+      rangeM,
+      azimuthDeg,
+      x,
+      frac * lengthKm,
+      colHeights,
+      colVals,
+      beamCurves,
+      peak,
+    );
     lowestBeamKm[x] = colHeights[0];
 
-    // Independently compute Echo Top (highest altitude with >= 18 dBZ) across REF sweeps
-    for (let k = refSweeps.length - 1; k >= 0; k--) {
-      const rsw = refSweeps[k];
-      const rv = sampleRawGateAtPolar(rsw.tilt, rsw.slice, rangeM, azimuthDeg);
-      if (!Number.isNaN(rv) && rv >= 18) {
-        const hKm = computeBeamHeightM(rangeM, rsw.elevationDeg, station.elevationM) / 1000;
-        if (echoTopKm === null || hKm > echoTopKm) {
-          echoTopKm = hKm;
-        }
-        break;
-      }
+    const colTopKm = findColumnEchoTopKm(refSweeps, station.elevationM, rangeM, azimuthDeg);
+    if (colTopKm !== null && (echoTopKm === null || colTopKm > echoTopKm)) {
+      echoTopKm = colTopKm;
     }
 
-    // Vertically interpolate onto the regular altitude grid [0..safeMaxAltKm]
-    for (let y = 0; y < safeRows; y++) {
-      const altKm = ((y + 0.5) / safeRows) * safeMaxAltKm;
-
-      if (altKm < colHeights[0]) {
-        if (colHeights[0] - altKm <= halfBeamKm && !Number.isNaN(colVals[0])) {
-          values[y * safeCols + x] = colVals[0];
-        }
-        continue;
-      }
-
-      const lastIdx = sCount - 1;
-      if (altKm > colHeights[lastIdx]) {
-        if (altKm - colHeights[lastIdx] <= halfBeamKm && !Number.isNaN(colVals[lastIdx])) {
-          values[y * safeCols + x] = colVals[lastIdx];
-        }
-        continue;
-      }
-
-      // Find bracketing elevation beams h[k] <= altKm <= h[k+1]
-      let k = 0;
-      while (k + 1 < sCount && colHeights[k + 1] < altKm) k++;
-      const kNext = Math.min(lastIdx, k + 1);
-
-      const h0 = colHeights[k];
-      const h1 = colHeights[kNext];
-      const v0 = colVals[k];
-      const v1 = colVals[kNext];
-      const v0Valid = !Number.isNaN(v0);
-      const v1Valid = !Number.isNaN(v1);
-
-      if (!v0Valid && !v1Valid) continue;
-
-      const gapKm = Math.max(0.001, h1 - h0);
-      const w = Math.max(0, Math.min(1, (altKm - h0) / gapKm));
-
-      if (v0Valid && v1Valid) {
-        values[y * safeCols + x] = v0 + (v1 - v0) * w;
-      } else if (v0Valid) {
-        // Preserve sharp storm tops / overhang vaults instead of smearing across empty sky
-        if (altKm - h0 <= Math.min(gapKm * 0.48, halfBeamKm * 1.45)) {
-          values[y * safeCols + x] = v0;
-        }
-      } else if (v1Valid) {
-        if (h1 - altKm <= Math.min(gapKm * 0.48, halfBeamKm * 1.45)) {
-          values[y * safeCols + x] = v1;
-        }
-      }
-    }
+    fillVerticalColumn(
+      values,
+      x,
+      safeCols,
+      safeRows,
+      safeMaxAltKm,
+      colHeights,
+      colVals,
+      sCount,
+      halfBeamKm,
+    );
   }
+
+  const peakValue = peak.value;
+  const peakAltKm = peak.altKm;
+  const peakDistKm = peak.distKm;
 
   return {
     cols: safeCols,

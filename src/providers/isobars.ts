@@ -314,6 +314,125 @@ interface PressureCenterCandidate {
   prominence: number;
 }
 
+function scanExtremumRow(
+  mesh: Float32Array,
+  rowOff: number,
+  c: number,
+  dr: number,
+  localRadius: number,
+  val: number,
+  flags: { isMax: boolean; isMin: boolean },
+): void {
+  for (let dc = -localRadius; dc <= localRadius; dc++) {
+    if (dr === 0 && dc === 0) continue;
+    const nv = mesh[rowOff + c + dc];
+    if (nv > val) flags.isMax = false;
+    if (nv < val) flags.isMin = false;
+    // Break ties deterministically so flat plateaus don't spawn clusters
+    if (nv === val && (dr < 0 || (dr === 0 && dc < 0))) {
+      flags.isMax = false;
+      flags.isMin = false;
+    }
+  }
+}
+
+function classifyLocalExtremum(
+  mesh: Float32Array,
+  cols: number,
+  r: number,
+  c: number,
+  localRadius: number,
+): 'max' | 'min' | null {
+  const val = mesh[r * cols + c];
+  const flags = { isMax: true, isMin: true };
+
+  for (let dr = -localRadius; dr <= localRadius && (flags.isMax || flags.isMin); dr++) {
+    scanExtremumRow(mesh, (r + dr) * cols, c, dr, localRadius, val, flags);
+  }
+
+  if (flags.isMax) return 'max';
+  if (flags.isMin) return 'min';
+  return null;
+}
+
+function measureBorderRingExtrema(
+  mesh: Float32Array,
+  cols: number,
+  rows: number,
+  r: number,
+  c: number,
+  radius: number,
+  centerVal: number,
+): { ringMin: number; ringMax: number } {
+  let ringMin = centerVal;
+  let ringMax = centerVal;
+  const r0 = Math.max(0, r - radius);
+  const r1 = Math.min(rows - 1, r + radius);
+  const c0 = Math.max(0, c - radius);
+  const c1 = Math.min(cols - 1, c + radius);
+
+  for (let rr = r0; rr <= r1; rr++) {
+    const isVertEdge = rr === r0 || rr === r1;
+    const rowOff = rr * cols;
+    for (let cc = c0; cc <= c1; cc++) {
+      if (!isVertEdge && cc !== c0 && cc !== c1) continue;
+      const rv = mesh[rowOff + cc];
+      if (rv < ringMin) ringMin = rv;
+      if (rv > ringMax) ringMax = rv;
+    }
+  }
+  return { ringMin, ringMax };
+}
+
+function filterSeparatedCenters(
+  candidates: PressureCenterCandidate[],
+  kind: 'H' | 'L',
+  minSepLon: number,
+  minSepLat: number,
+): PressureCenterCandidate[] {
+  const list = candidates
+    .filter((c) => c.kind === kind)
+    .toSorted((a, b) => (kind === 'H' ? b.hpa - a.hpa : a.hpa - b.hpa));
+  const kept: PressureCenterCandidate[] = [];
+  for (const item of list) {
+    const tooClose = kept.some(
+      (k) => Math.abs(k.lon - item.lon) < minSepLon && Math.abs(k.lat - item.lat) < minSepLat,
+    );
+    if (!tooClose) kept.push(item);
+    if (kept.length >= 4) break;
+  }
+  return kept;
+}
+
+function evaluateCenterCandidate(
+  mesh: Float32Array,
+  cols: number,
+  rows: number,
+  r: number,
+  c: number,
+  west: number,
+  south: number,
+  lonStep: number,
+  latStep: number,
+): PressureCenterCandidate | null {
+  const extremum = classifyLocalExtremum(mesh, cols, r, c, 2);
+  if (!extremum) return null;
+
+  const val = mesh[r * cols + c];
+  const { ringMin, ringMax } = measureBorderRingExtrema(mesh, cols, rows, r, c, 5, val);
+  const isStrongHigh = extremum === 'max' && val >= 1014.5 && val - ringMin >= 1.6;
+  const isStrongLow = extremum === 'min' && val <= 1011.5 && ringMax - val >= 1.6;
+  if (!isStrongHigh && !isStrongLow) return null;
+
+  return {
+    kind: isStrongHigh ? 'H' : 'L',
+    lon: west + c * lonStep,
+    lat: south + r * latStep,
+    hpa: val,
+    prominence: isStrongHigh ? val - ringMin : ringMax - val,
+  };
+}
+
 function detectPressureCenters(
   mesh: Float32Array,
   cols: number,
@@ -327,93 +446,30 @@ function detectPressureCenters(
 ): PressureCenterCandidate[] {
   const candidates: PressureCenterCandidate[] = [];
   const margin = 3;
-  const localRadius = 2;
-  const promRadius = 5;
 
   for (let r = margin; r < rows - margin; r++) {
     for (let c = margin; c < cols - margin; c++) {
-      const val = mesh[r * cols + c];
-      let isMax = true;
-      let isMin = true;
-
-      for (let dr = -localRadius; dr <= localRadius && (isMax || isMin); dr++) {
-        const rr = (r + dr) * cols;
-        for (let dc = -localRadius; dc <= localRadius; dc++) {
-          if (dr === 0 && dc === 0) continue;
-          const nv = mesh[rr + c + dc];
-          if (nv > val) isMax = false;
-          if (nv < val) isMin = false;
-          // Break ties deterministically so flat plateaus don't spawn clusters
-          if (nv === val && (dr < 0 || (dr === 0 && dc < 0))) {
-            isMax = false;
-            isMin = false;
-          }
-        }
-      }
-
-      if (!isMax && !isMin) continue;
-
-      let ringMin = val;
-      let ringMax = val;
-      const r0 = Math.max(0, r - promRadius);
-      const r1 = Math.min(rows - 1, r + promRadius);
-      const c0 = Math.max(0, c - promRadius);
-      const c1 = Math.min(cols - 1, c + promRadius);
-      for (let rr = r0; rr <= r1; rr++) {
-        for (let cc = c0; cc <= c1; cc++) {
-          if (rr !== r0 && rr !== r1 && cc !== c0 && cc !== c1) continue;
-          const rv = mesh[rr * cols + cc];
-          if (rv < ringMin) ringMin = rv;
-          if (rv > ringMax) ringMax = rv;
-        }
-      }
-
-      if (isMax && val >= 1014.5) {
-        const prom = val - ringMin;
-        if (prom >= 1.6) {
-          candidates.push({
-            kind: 'H',
-            lon: west + c * lonStep,
-            lat: south + r * latStep,
-            hpa: val,
-            prominence: prom,
-          });
-        }
-      } else if (isMin && val <= 1011.5) {
-        const prom = ringMax - val;
-        if (prom >= 1.6) {
-          candidates.push({
-            kind: 'L',
-            lon: west + c * lonStep,
-            lat: south + r * latStep,
-            hpa: val,
-            prominence: prom,
-          });
-        }
-      }
+      const candidate = evaluateCenterCandidate(
+        mesh,
+        cols,
+        rows,
+        r,
+        c,
+        west,
+        south,
+        lonStep,
+        latStep,
+      );
+      if (candidate) candidates.push(candidate);
     }
   }
 
-  // Sort strongest highs & lows first, then enforce clean spatial separation
   const minSepLon = Math.max(2.2, spanLon * 0.18);
   const minSepLat = Math.max(1.8, spanLat * 0.18);
-
-  const filterByKind = (kind: 'H' | 'L'): PressureCenterCandidate[] => {
-    const list = candidates
-      .filter((c) => c.kind === kind)
-      .toSorted((a, b) => (kind === 'H' ? b.hpa - a.hpa : a.hpa - b.hpa));
-    const kept: PressureCenterCandidate[] = [];
-    for (const item of list) {
-      const tooClose = kept.some(
-        (k) => Math.abs(k.lon - item.lon) < minSepLon && Math.abs(k.lat - item.lat) < minSepLat,
-      );
-      if (!tooClose) kept.push(item);
-      if (kept.length >= 4) break;
-    }
-    return kept;
-  };
-
-  return [...filterByKind('L'), ...filterByKind('H')];
+  return [
+    ...filterSeparatedCenters(candidates, 'L', minSepLon, minSepLat),
+    ...filterSeparatedCenters(candidates, 'H', minSepLon, minSepLat),
+  ];
 }
 
 export function createEmptyIsobarBundle(): IsobarGeoJsonBundle {

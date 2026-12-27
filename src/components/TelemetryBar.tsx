@@ -1,6 +1,5 @@
-import { formatWaveHeight } from '../providers/marine';
+import { describeDewpointComfort, formatWaveHeight } from '../providers/overlayMeta';
 import { describeRadarCoverageAt } from '../providers/registry';
-import { describeDewpointComfort } from '../providers/temperature';
 import { WIND_ALTITUDES, formatPressure, formatWindCompass } from '../providers/wind';
 import { formatTempDeg, formatTempWithUnit, formatWindSpeedKmh } from '../utils/units';
 import type { CompositeMode, CursorTelemetry, PrecipType, UnitPreferences } from '../types/radar';
