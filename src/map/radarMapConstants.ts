@@ -23,6 +23,7 @@ import type {
   StormMotionVector,
   StormTracksBundle,
   TdwrProduct,
+  TempOverlayField,
   TimelineFrame,
   TripCorridorEvaluation,
   TripEndpoint,
@@ -79,6 +80,7 @@ export interface RadarMapProps {
   tropicalBundle?: TropicalCyclonesBundle | null;
   wavesEnabled: boolean;
   tempEnabled: boolean;
+  tempField?: TempOverlayField;
   units: UnitPreferences;
   liquidFlow: boolean;
   minDbz: number;

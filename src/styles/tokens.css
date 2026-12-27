@@ -507,6 +507,18 @@ body,
   flex-shrink: 0;
 }
 
+.active-overlay-pill.is-dewpoint {
+  gap: 8px;
+  padding: 5px 6px 5px 10px;
+  border-color: rgba(20, 184, 166, 0.5);
+  color: var(--text);
+}
+
+.active-overlay-pill.is-dewpoint > svg {
+  color: #14b8a6;
+  flex-shrink: 0;
+}
+
 .temp-legend-scale {
   min-width: 152px;
 }

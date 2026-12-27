@@ -1,5 +1,5 @@
 import type * as maplibregl from 'maplibre-gl';
-import { TEMP_MAX_C, TEMP_MIN_C } from '../providers/temperature';
+import { DEWPOINT_MAX_C, DEWPOINT_MIN_C, TEMP_MAX_C, TEMP_MIN_C } from '../providers/temperature';
 import {
   buildProjectionVertexSource,
   buildUnitGridMesh,
@@ -10,11 +10,12 @@ import {
   withSavedSetupGlState,
   type ProjectionUniformLocations,
 } from './projectionUniforms';
-import type { ResolvedTheme, TemperatureGrid } from '../types/radar';
+import type { ResolvedTheme, TempOverlayField, TemperatureGrid } from '../types/radar';
 
 const GRID_MESH_DIVS = 28;
 const EARTH_MAX_LAT = 85.05112878;
 const TEMP_SPAN_C = TEMP_MAX_C - TEMP_MIN_C;
+const DEWPOINT_SPAN_C = DEWPOINT_MAX_C - DEWPOINT_MIN_C;
 
 function latToMercatorY(latDeg: number): number {
   const clamped = Math.max(-EARTH_MAX_LAT, Math.min(EARTH_MAX_LAT, latDeg));
@@ -60,10 +61,36 @@ uniform vec4 u_gridBounds;
 uniform vec2 u_gridDims;
 uniform float u_isDark;
 uniform float u_opacity;
+uniform float u_isDewpoint;
 
 const float PI = 3.141592653589793;
 const float T_MIN = ${TEMP_MIN_C.toFixed(1)};
 const float T_SPAN = ${TEMP_SPAN_C.toFixed(1)};
+const float DP_MIN = ${DEWPOINT_MIN_C.toFixed(1)};
+const float DP_SPAN = ${DEWPOINT_SPAN_C.toFixed(1)};
+
+vec3 dewpointColorRamp(float dpC) {
+  float t = clamp((dpC - DP_MIN) / DP_SPAN, 0.0, 1.0);
+  // Matches DEWPOINT_GRADIENT_CSS:
+  // -10C slate -> 0C sand -> 8C crisp sky -> 14C comfortable teal
+  // -> 18C noticeable green -> 21C muggy gold -> 25C oppressive orange -> 30C+ sweltering magenta
+  vec3 c0 = vec3(0.392, 0.455, 0.545); // #64748b (-10C)
+  vec3 c1 = vec3(0.659, 0.635, 0.620); // #a8a29e (  0C)
+  vec3 c2 = vec3(0.220, 0.741, 0.973); // #38bdf8 (  8C)
+  vec3 c3 = vec3(0.078, 0.722, 0.651); // #14b8a6 ( 14C)
+  vec3 c4 = vec3(0.133, 0.773, 0.369); // #22c55e ( 18C)
+  vec3 c5 = vec3(0.918, 0.702, 0.031); // #eab308 ( 21C)
+  vec3 c6 = vec3(0.976, 0.451, 0.086); // #f97316 ( 25C)
+  vec3 c7 = vec3(0.851, 0.275, 0.937); // #d946ef ( 30C+)
+
+  if (t < 0.25) return mix(c0, c1, t / 0.25);
+  if (t < 0.45) return mix(c1, c2, (t - 0.25) / 0.20);
+  if (t < 0.60) return mix(c2, c3, (t - 0.45) / 0.15);
+  if (t < 0.70) return mix(c3, c4, (t - 0.60) / 0.10);
+  if (t < 0.78) return mix(c4, c5, (t - 0.70) / 0.08);
+  if (t < 0.88) return mix(c5, c6, (t - 0.78) / 0.10);
+  return mix(c6, c7, (t - 0.88) / 0.12);
+}
 
 vec3 tempColorRamp(float tempC) {
   float t = clamp((tempC - T_MIN) / T_SPAN, 0.0, 1.0);
@@ -115,26 +142,28 @@ void main() {
     discard;
   }
 
-  // Reconstruct 16-bit precision temperature packed across R (high) + G (low) channels
+  // Reconstruct 16-bit precision value packed across R (high) + G (low) channels
   float normT = clamp(
     (raw.r * 255.0 * 256.0 + raw.g * 255.0) / (65535.0 * max(raw.a, 0.001)),
     0.0,
     1.0
   );
-  float tempC = T_MIN + normT * T_SPAN;
-  vec3 col = tempColorRamp(tempC);
+  float valC = u_isDewpoint > 0.5 ? (DP_MIN + normT * DP_SPAN) : (T_MIN + normT * T_SPAN);
+  vec3 col = u_isDewpoint > 0.5 ? dewpointColorRamp(valC) : tempColorRamp(valC);
 
-  // Subtle translucent thermal wash so roads, terrain, radar, and city labels stay crystal clear
+  // Subtle translucent wash so roads, terrain, radar, and city labels stay crystal clear
   float baseAlpha = u_isDark > 0.5 ? 0.44 : 0.36;
 
-  // Crisp subtle 0°C / 32°F freezing isotherm contour highlight
-  float freezeDist = abs(tempC);
-  float freezeLine = 1.0 - smoothstep(0.12, 0.42, freezeDist);
-  col = mix(col, vec3(0.88, 0.98, 1.0), freezeLine * 0.45);
-  baseAlpha = max(baseAlpha, freezeLine * 0.62);
+  // Highlight 0C / 32F freezing isotherm in Temp mode, or 18.3C / 65F muggy line in Dew Point mode
+  float keyRef = u_isDewpoint > 0.5 ? 18.33 : 0.0;
+  float keyDist = abs(valC - keyRef);
+  float keyLine = 1.0 - smoothstep(0.12, 0.42, keyDist);
+  vec3 keyTint = u_isDewpoint > 0.5 ? vec3(0.95, 0.99, 0.85) : vec3(0.88, 0.98, 1.0);
+  col = mix(col, keyTint, keyLine * 0.42);
+  baseAlpha = max(baseAlpha, keyLine * 0.58);
 
-  // Whisper-thin 5°C thermal contour lines so local coast-to-inland gradients read immediately
-  float isoPhase = fract((tempC + 40.0) / 5.0);
+  // Whisper-thin 5°C contour lines so local gradients and drylines read immediately
+  float isoPhase = fract((valC + 40.0) / 5.0);
   float isoLine = smoothstep(0.955, 0.99, isoPhase) + smoothstep(0.045, 0.01, isoPhase);
   col = mix(col, u_isDark > 0.5 ? vec3(1.0) : vec3(0.08, 0.12, 0.18), isoLine * 0.09);
 
@@ -165,6 +194,7 @@ interface TempProgramBundle {
   uGridDims: WebGLUniformLocation | null;
   uIsDark: WebGLUniformLocation | null;
   uOpacity: WebGLUniformLocation | null;
+  uIsDewpoint: WebGLUniformLocation | null;
 }
 
 function buildTempProgramBundle(
@@ -199,6 +229,7 @@ function buildTempProgramBundle(
     uGridDims: gl.getUniformLocation(program, 'u_gridDims'),
     uIsDark: gl.getUniformLocation(program, 'u_isDark'),
     uOpacity: gl.getUniformLocation(program, 'u_opacity'),
+    uIsDewpoint: gl.getUniformLocation(program, 'u_isDewpoint'),
   };
 }
 
@@ -231,6 +262,7 @@ function bindVertexAttr(
 
 export interface TemperatureLayerConfig {
   enabled: boolean;
+  field?: TempOverlayField;
   theme: ResolvedTheme;
   grid: TemperatureGrid | null;
   hourFloat: number;
@@ -262,6 +294,7 @@ export class TemperatureLayer implements maplibregl.CustomLayerInterface {
 
   private config: TemperatureLayerConfig = {
     enabled: false,
+    field: 'temp',
     theme: 'dark',
     grid: null,
     hourFloat: 0,
@@ -272,6 +305,7 @@ export class TemperatureLayer implements maplibregl.CustomLayerInterface {
     const prev = this.config;
     const changed =
       prev.enabled !== next.enabled ||
+      (prev.field ?? 'temp') !== (next.field ?? 'temp') ||
       prev.theme !== next.theme ||
       prev.grid !== next.grid ||
       Math.abs(prev.hourFloat - next.hourFloat) > 0.02 ||
@@ -367,10 +401,17 @@ export class TemperatureLayer implements maplibregl.CustomLayerInterface {
     const grid = this.config.grid;
     if (!grid || !grid.hasData || !this.tempTex) return false;
 
+    const field: TempOverlayField = this.config.field ?? 'temp';
+    const srcArr = field === 'dewpoint' ? grid.dewpointC : grid.tempC;
+    if (!srcArr) return false;
+
+    const minC = field === 'dewpoint' ? DEWPOINT_MIN_C : TEMP_MIN_C;
+    const spanC = field === 'dewpoint' ? DEWPOINT_SPAN_C : TEMP_SPAN_C;
+
     const hourQ = Math.round(
       Math.max(0, Math.min(Math.max(0, grid.hours - 1), this.config.hourFloat)) * 4,
     );
-    const sig = `${grid.fetchedAtMs}|${grid.west},${grid.south},${grid.east},${grid.north}|${grid.cols}x${grid.rows}|${hourQ}`;
+    const sig = `${field}|${grid.fetchedAtMs}|${grid.west},${grid.south},${grid.east},${grid.north}|${grid.cols}x${grid.rows}|${hourQ}`;
     if (sig === this.uploadedSig) return true;
 
     const hourFloat = hourQ / 4;
@@ -381,14 +422,14 @@ export class TemperatureLayer implements maplibregl.CustomLayerInterface {
     const rgba = new Uint8Array(count * 4);
 
     for (let i = 0; i < count; i++) {
-      const a = grid.tempC[h0 * count + i];
-      const b = grid.tempC[h1 * count + i];
+      const a = srcArr[h0 * count + i];
+      const b = srcArr[h1 * count + i];
       const aOk = Number.isFinite(a);
       const bOk = Number.isFinite(b);
       if (!aOk && !bOk) continue;
 
-      const tC = aOk && bOk ? a + (b - a) * hf : aOk ? a : b;
-      const norm = Math.max(0, Math.min(1, (tC - TEMP_MIN_C) / TEMP_SPAN_C));
+      const valC = aOk && bOk ? a + (b - a) * hf : aOk ? a : b;
+      const norm = Math.max(0, Math.min(1, (valC - minC) / spanC));
       const u16 = Math.round(norm * 65535);
       const o = i * 4;
       rgba[o] = (u16 >> 8) & 0xff;
@@ -435,6 +476,9 @@ export class TemperatureLayer implements maplibregl.CustomLayerInterface {
     }
     if (bundle.uOpacity) {
       gl.uniform1f(bundle.uOpacity, this.config.opacity ?? 1.0);
+    }
+    if (bundle.uIsDewpoint) {
+      gl.uniform1f(bundle.uIsDewpoint, this.config.field === 'dewpoint' ? 1.0 : 0.0);
     }
   }
 

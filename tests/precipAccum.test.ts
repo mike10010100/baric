@@ -63,10 +63,10 @@ describe('precipAccum provider', () => {
     expect(grid.hasRainData).toBe(true);
     expect(grid.hasSnowData).toBe(true);
     expect(
-      precipAccumGridCoversViewport(grid, { west: -108, south: 37, east: -102, north: 43 }),
+      precipAccumGridCoversViewport(grid, { west: -108, south: 37, east: -102, north: 43 }, nowMs),
     ).toBe(true);
     expect(
-      precipAccumGridCoversViewport(grid, { west: -95, south: 37, east: -85, north: 43 }),
+      precipAccumGridCoversViewport(grid, { west: -95, south: 37, east: -85, north: 43 }, nowMs),
     ).toBe(false);
 
     const mid = samplePrecipAccumAt(grid, 40, -105);

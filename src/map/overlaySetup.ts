@@ -8,6 +8,7 @@ import type {
   BuoyObservation,
   MarineGrid,
   ResolvedTheme,
+  TempOverlayField,
   TemperatureGrid,
   UnitPreferences,
 } from '../types/radar';
@@ -1247,11 +1248,12 @@ export function applyTempLabelsToMap(
   hourFloat: number,
   units: UnitPreferences,
   visible: boolean,
+  field: TempOverlayField = 'temp',
 ): void {
   const src = map.getSource<maplibregl.GeoJSONSource>(TEMP_LABELS_SOURCE);
   const hasGrid = Boolean(visible && grid?.hasData);
   if (src) {
-    void src.setData(hasGrid ? buildTempLabelsGeoJson(grid, hourFloat, units) : EMPTY_FC);
+    void src.setData(hasGrid ? buildTempLabelsGeoJson(grid, hourFloat, units, field) : EMPTY_FC);
   }
   if (map.getLayer(TEMP_LABELS_LAYER)) {
     map.setLayoutProperty(TEMP_LABELS_LAYER, 'visibility', hasGrid ? 'visible' : 'none');

@@ -12,6 +12,7 @@ import {
   Activity,
   CloudRain,
   Compass,
+  Droplets,
   Plane,
   Snowflake,
   Sun,
@@ -35,7 +36,7 @@ import { useTripAndClip } from './hooks/useTripAndClip';
 import { resolveInitialCamera, useUrlHashSync } from './hooks/useUrlHashSync';
 import { RadarMap, type CameraCommand } from './map/RadarMap';
 import { WAVE_GRADIENT_CSS } from './providers/marine';
-import { TEMP_GRADIENT_CSS } from './providers/temperature';
+import { DEWPOINT_GRADIENT_CSS, TEMP_GRADIENT_CSS } from './providers/temperature';
 import { fetchJmaTargetTimes, fetchRainViewerFrames } from './providers/registry';
 import {
   SATELLITE_MODE_ORDER,
@@ -59,6 +60,7 @@ import type {
   SingleSiteProduct,
   StormTracksBundle,
   TdwrProduct,
+  TempOverlayField,
   TropicalCyclone,
   TropicalCyclonesBundle,
   UnitPreferences,
@@ -555,8 +557,87 @@ function hasAnyOverlayPillActive(flags: {
   );
 }
 
+const TEMP_PILL_OPTIONS: Array<[TempOverlayField, string]> = [
+  ['temp', 'Temp'],
+  ['dewpoint', 'Dew Pt'],
+];
+
+function resolveTempPillTicks(field: TempOverlayField, units: UnitPreferences): string[] {
+  const isF = units.temp === 'F';
+  if (field === 'dewpoint') {
+    return isF ? ['14°', '32°', '50°', '68°', '86+°F'] : ['-10°', '0°', '10°', '20°', '30+°C'];
+  }
+  return isF ? ['-30°', '5°', '32°', '75°', '110+°F'] : ['-35°', '-15°', '0°', '25°', '45+°C'];
+}
+
+function TempLegendPill({
+  field,
+  units,
+  onSelectField,
+  onHide,
+}: {
+  field: TempOverlayField;
+  units: UnitPreferences;
+  onSelectField: (next: TempOverlayField) => void;
+  onHide: () => void;
+}) {
+  const isDew = field === 'dewpoint';
+  const ticks = resolveTempPillTicks(field, units);
+  return (
+    <div
+      className={`active-overlay-pill glass-pill ${isDew ? 'is-dewpoint' : 'is-temp'}`}
+      aria-label={isDew ? 'Surface dew point comfort scale' : 'Surface temperature color scale'}
+    >
+      {isDew ? (
+        <Droplets size={12} aria-hidden="true" />
+      ) : (
+        <Thermometer size={12} aria-hidden="true" />
+      )}
+      <span className="wave-legend-title">{isDew ? 'Dew Pt' : 'Temp'}</span>
+      <div className="wave-legend-scale temp-legend-scale">
+        <span
+          className="wave-legend-bar"
+          style={{ background: isDew ? DEWPOINT_GRADIENT_CSS : TEMP_GRADIENT_CSS }}
+          aria-hidden="true"
+        />
+        <span className="wave-legend-ticks">
+          {ticks.map((t) => (
+            <span key={t}>{t}</span>
+          ))}
+        </span>
+      </div>
+      {TEMP_PILL_OPTIONS.map(([id, lbl]) => (
+        <button
+          key={id}
+          type="button"
+          className={`overlay-pill-mode-btn${field === id ? ' is-current' : ''}`}
+          onClick={() => onSelectField(id)}
+          aria-pressed={field === id}
+          title={
+            id === 'dewpoint'
+              ? 'Switch map overlay to 2 m Surface Dew Point (humidity comfort)'
+              : 'Switch map overlay to 2 m Surface Air Temperature'
+          }
+        >
+          {lbl}
+        </button>
+      ))}
+      <button
+        type="button"
+        className="overlay-pill-close"
+        onClick={onHide}
+        aria-label={isDew ? 'Hide Surface Dew Point overlay' : 'Hide Surface Temperature overlay'}
+        title="Hide Surface Temp / Dew Pt (E)"
+      >
+        <X size={11} aria-hidden="true" />
+      </button>
+    </div>
+  );
+}
+
 function ActiveOverlayPills({
   tempEnabled,
+  tempField,
   wavesEnabled,
   frontsEnabled,
   metarsEnabled,
@@ -567,6 +648,7 @@ function ActiveOverlayPills({
   units,
   overlays,
   stormTracksBundle,
+  onSelectTempField,
   onHideTemp,
   onHideWaves,
   onHideFronts,
@@ -581,6 +663,7 @@ function ActiveOverlayPills({
   onHideLightning,
 }: {
   tempEnabled: boolean;
+  tempField: TempOverlayField;
   wavesEnabled: boolean;
   frontsEnabled: boolean;
   metarsEnabled: boolean;
@@ -591,6 +674,7 @@ function ActiveOverlayPills({
   units: UnitPreferences;
   overlays: OverlayState;
   stormTracksBundle: StormTracksBundle | null;
+  onSelectTempField: (field: TempOverlayField) => void;
   onHideTemp: () => void;
   onHideWaves: () => void;
   onHideFronts: () => void;
@@ -623,48 +707,12 @@ function ActiveOverlayPills({
       aria-label="Active map overlays and legends"
     >
       {tempEnabled && (
-        <div
-          className="active-overlay-pill glass-pill is-temp"
-          aria-label="Surface temperature color scale"
-        >
-          <Thermometer size={12} aria-hidden="true" />
-          <span className="wave-legend-title">Temp</span>
-          <div className="wave-legend-scale temp-legend-scale">
-            <span
-              className="wave-legend-bar"
-              style={{ background: TEMP_GRADIENT_CSS }}
-              aria-hidden="true"
-            />
-            <span className="wave-legend-ticks">
-              {units.temp === 'F' ? (
-                <>
-                  <span>-30°</span>
-                  <span>5°</span>
-                  <span>32°</span>
-                  <span>75°</span>
-                  <span>110+°F</span>
-                </>
-              ) : (
-                <>
-                  <span>-35°</span>
-                  <span>-15°</span>
-                  <span>0°</span>
-                  <span>25°</span>
-                  <span>45+°C</span>
-                </>
-              )}
-            </span>
-          </div>
-          <button
-            type="button"
-            className="overlay-pill-close"
-            onClick={onHideTemp}
-            aria-label="Hide Surface Temperature overlay"
-            title="Hide Surface Temp (E)"
-          >
-            <X size={11} aria-hidden="true" />
-          </button>
-        </div>
+        <TempLegendPill
+          field={tempField}
+          units={units}
+          onSelectField={onSelectTempField}
+          onHide={onHideTemp}
+        />
       )}
       {wavesEnabled && (
         <div
@@ -836,6 +884,9 @@ export default function App() {
     null,
   );
   const [tempEnabled, setTempEnabled] = useState<boolean>(() => initialUrl.tempEnabled ?? false);
+  const [tempField, setTempField] = useState<TempOverlayField>(
+    () => initialUrl.tempField ?? 'temp',
+  );
   const [wavesEnabled, setWavesEnabled] = useState<boolean>(() => initialUrl.wavesEnabled ?? false);
   const [liquidFlow, setLiquidFlow] = useState<boolean>(() => initialUrl.liquidFlow ?? true);
   const [minDbz, setMinDbz] = useState<number>(() => initialUrl.minDbz ?? 0);
@@ -1080,6 +1131,7 @@ export default function App() {
     satelliteMode: overlays.satellite,
     windEnabled,
     tempEnabled,
+    tempField,
     wavesEnabled,
     resolvedTheme: themePrefs.resolvedTheme,
     onCloseLocationInspector: () => {
@@ -1166,6 +1218,7 @@ export default function App() {
       precipAccumMode,
       tropicalEnabled,
       tempEnabled,
+      tempField,
       wavesEnabled,
       futureEnabled,
       overlays,
@@ -1205,6 +1258,7 @@ export default function App() {
       precipAccumMode,
       tropicalEnabled,
       tempEnabled,
+      tempField,
       wavesEnabled,
       futureEnabled,
       overlays,
@@ -1755,6 +1809,7 @@ export default function App() {
             tropicalEnabled={tropicalEnabled}
             tropicalBundle={tropicalBundle}
             tempEnabled={tempEnabled}
+            tempField={tempField}
             wavesEnabled={wavesEnabled}
             units={themePrefs.units}
             liquidFlow={liquidFlow}
@@ -1878,6 +1933,7 @@ export default function App() {
 
         <ActiveOverlayPills
           tempEnabled={tempEnabled}
+          tempField={tempField}
           wavesEnabled={wavesEnabled}
           frontsEnabled={frontsEnabled}
           metarsEnabled={metarsEnabled}
@@ -1888,6 +1944,7 @@ export default function App() {
           units={themePrefs.units}
           overlays={overlays}
           stormTracksBundle={stormTracksBundle}
+          onSelectTempField={setTempField}
           onHideTemp={() => setTempEnabled(false)}
           onHideWaves={() => setWavesEnabled(false)}
           onHideFronts={() => setFrontsEnabled(false)}

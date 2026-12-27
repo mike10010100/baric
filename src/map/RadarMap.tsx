@@ -36,6 +36,7 @@ import type {
   RadarQualityState,
   ResolvedTheme,
   StormTracksBundle,
+  TempOverlayField,
   TemperatureGrid,
   TimelineFrame,
   UnitPreferences,
@@ -216,6 +217,7 @@ interface TempRefreshInput {
   frames: TimelineFrame[];
   activeFrameIndex: number;
   tempEnabled: boolean;
+  tempField?: TempOverlayField;
   basemap: BasemapStyle;
   theme: ResolvedTheme;
   units: UnitPreferences;
@@ -689,23 +691,25 @@ function createTempRefreshController(deps: {
   const applyTempVisuals = (
     grid: TemperatureGrid | null,
     enabled: boolean,
+    field: TempOverlayField,
     theme: ResolvedTheme,
     hourFloat: number,
     units: UnitPreferences,
   ) => {
-    deps.tempLayerRef.current?.setConfig({ enabled, theme, grid, hourFloat });
-    applyTempLabelsToMap(deps.map, grid, hourFloat, units, enabled);
+    deps.tempLayerRef.current?.setConfig({ enabled, field, theme, grid, hourFloat });
+    applyTempLabelsToMap(deps.map, grid, hourFloat, units, enabled, field);
   };
 
   return (cur: TempRefreshInput) => {
     const activeFrame = cur.frames[cur.activeFrameIndex];
     const forecastHour = Math.max(0, (activeFrame?.forecastMinutes ?? 0) / 60);
     const mapTheme: ResolvedTheme = cur.basemap === 'vector' ? cur.theme : 'dark';
+    const field: TempOverlayField = cur.tempField ?? 'temp';
 
     if (!cur.tempEnabled) {
       deps.tempAbortRef.current?.abort();
       deps.tempAbortRef.current = null;
-      applyTempVisuals(deps.tempGridRef.current, false, mapTheme, forecastHour, cur.units);
+      applyTempVisuals(deps.tempGridRef.current, false, field, mapTheme, forecastHour, cur.units);
       return;
     }
 
@@ -722,12 +726,12 @@ function createTempRefreshController(deps: {
     };
 
     if (tempGridCoversViewport(deps.tempGridRef.current, vp)) {
-      applyTempVisuals(deps.tempGridRef.current, true, mapTheme, forecastHour, cur.units);
+      applyTempVisuals(deps.tempGridRef.current, true, field, mapTheme, forecastHour, cur.units);
       return;
     }
 
     if (deps.tempGridRef.current?.hasData) {
-      applyTempVisuals(deps.tempGridRef.current, true, mapTheme, forecastHour, cur.units);
+      applyTempVisuals(deps.tempGridRef.current, true, field, mapTheme, forecastHour, cur.units);
     }
 
     deps.tempAbortRef.current?.abort();
@@ -742,7 +746,14 @@ function createTempRefreshController(deps: {
         const af = latest.frames[latest.activeFrameIndex];
         const hr = Math.max(0, (af?.forecastMinutes ?? 0) / 60);
         const latestTheme: ResolvedTheme = latest.basemap === 'vector' ? latest.theme : 'dark';
-        applyTempVisuals(grid, latest.tempEnabled, latestTheme, hr, latest.units);
+        applyTempVisuals(
+          grid,
+          latest.tempEnabled,
+          latest.tempField ?? 'temp',
+          latestTheme,
+          hr,
+          latest.units,
+        );
         deps.map.triggerRepaint();
       })
       .catch(() => {
@@ -1490,6 +1501,7 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
     tropicalBundle = null,
     wavesEnabled,
     tempEnabled,
+    tempField = 'temp',
     units,
     liquidFlow,
     minDbz,
@@ -2562,18 +2574,19 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
     });
   }, [wavesEnabled, theme, basemap, activeFrameIndex, frames, units]);
 
-  // 3b4. Synchronize Surface 2 m Temperature Gradient GPU layer & microclimate labels
+  // 3b4. Synchronize Surface 2 m Temperature / Dew Point GPU layer & microclimate labels
   useEffect(() => {
     if (!styleReadyRef.current) return;
     refreshTempRef.current({
       tempEnabled,
+      tempField,
       theme,
       basemap,
       activeFrameIndex,
       frames,
       units,
     });
-  }, [tempEnabled, theme, basemap, activeFrameIndex, frames, units]);
+  }, [tempEnabled, tempField, theme, basemap, activeFrameIndex, frames, units]);
 
   // 3b5. Synchronize NOAA WPC Surface Analysis Weather Fronts & High/Low centers
   useEffect(() => {

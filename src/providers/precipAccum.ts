@@ -102,8 +102,9 @@ function normalizeAccumViewport(vp: PrecipAccumViewport) {
 export function precipAccumGridCoversViewport(
   grid: PrecipAccumGrid | null,
   vp: PrecipAccumViewport,
+  nowMs = Date.now(),
 ): boolean {
-  if (!grid || Date.now() - grid.fetchedAtMs > GRID_CACHE_TTL_MS) return false;
+  if (!grid || nowMs - grid.fetchedAtMs > GRID_CACHE_TTL_MS) return false;
   const gridSpan = grid.east - grid.west;
   const vpSpan = Math.max(0.5, vp.east - vp.west);
   if (gridSpan > vpSpan * 3.4 && vpSpan < 80) return false;

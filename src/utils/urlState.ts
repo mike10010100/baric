@@ -8,6 +8,7 @@ import type {
   SingleSiteProduct,
   SatelliteMode,
   TdwrProduct,
+  TempOverlayField,
   WindAltitude,
 } from '../types/radar';
 
@@ -39,6 +40,7 @@ export interface ParsedUrlState {
   tropicalEnabled?: boolean;
   wavesEnabled?: boolean;
   tempEnabled?: boolean;
+  tempField?: TempOverlayField;
   futureEnabled?: boolean;
   nwsAlerts?: boolean;
   satellite?: SatelliteMode;
@@ -86,6 +88,7 @@ export interface ShareableAppState {
   tropicalEnabled?: boolean;
   wavesEnabled: boolean;
   tempEnabled: boolean;
+  tempField?: TempOverlayField;
   futureEnabled: boolean;
   overlays: OverlayState;
   compositeMode: CompositeMode;
@@ -289,6 +292,23 @@ function parseWindParam(params: URLSearchParams, out: ParsedUrlState): void {
   out.hasAnyParam = true;
 }
 
+function parseTempParam(params: URLSearchParams, out: ParsedUrlState): void {
+  const raw = params.get('temp')?.trim().toLowerCase();
+  if (!raw) return;
+  if (raw === 'dew' || raw === 'dewpoint' || raw === 'dp') {
+    out.tempEnabled = true;
+    out.tempField = 'dewpoint';
+    out.hasAnyParam = true;
+  } else if (raw === '1' || raw === 'true' || raw === 'temp') {
+    out.tempEnabled = true;
+    out.tempField = 'temp';
+    out.hasAnyParam = true;
+  } else if (raw === '0' || raw === 'false' || raw === 'off') {
+    out.tempEnabled = false;
+    out.hasAnyParam = true;
+  }
+}
+
 function parseOverlayParams(params: URLSearchParams, out: ParsedUrlState): void {
   // Accept both `&nerd=1` and legacy `&pro=1` so existing shared links keep working
   const nerdVal = parseBoolParam(params.get('nerd')) ?? parseBoolParam(params.get('pro'));
@@ -340,9 +360,7 @@ function parseOverlayParams(params: URLSearchParams, out: ParsedUrlState): void 
   applyBoolField(params, 'waves', out, (v) => {
     out.wavesEnabled = v;
   });
-  applyBoolField(params, 'temp', out, (v) => {
-    out.tempEnabled = v;
-  });
+  parseTempParam(params, out);
   applyBoolField(params, 'f', out, (v) => {
     out.futureEnabled = v;
   });
@@ -559,7 +577,7 @@ function appendOverlayParams(parts: string[], state: ShareableAppState): void {
     [state.precipAccumMode === 'snow', 'accum=snow'],
     [Boolean(state.tropicalEnabled), 'tropical=1'],
     [state.wavesEnabled, 'waves=1'],
-    [state.tempEnabled, 'temp=1'],
+    [state.tempEnabled, state.tempField === 'dewpoint' ? 'temp=dew' : 'temp=1'],
     [state.futureEnabled, 'f=1'],
     [!state.overlays.nwsAlerts, 'alerts=0'],
     [state.overlays.satellite !== 'off', `sat=${state.overlays.satellite}`],
