@@ -57,7 +57,7 @@ Named after the baric pressure systems and isobars that drive wind and storms, B
 - **Browser-Native NEXRAD Level II Engine:** Streams raw binary Archive2 volumes directly from NOAA's public AWS S3 bucket (`unidata-nexrad-level2`), decompresses BZip2 and parses **Message Type 31** radials in a dedicated Web Worker (`level2Worker.ts`), progressively buffering 6–8 scans for 60 FPS animated polar loops.
 - **Moments, Tilt & Beam Telemetry:** Renders `REF`, `VEL`, `SRV`, `RHO` (CC), `ZDR`, `SW`, and `PHI` across elevation tilts with 4/3 Earth-radius cursor beam-height telemetry, plus single-site FAA TDWR (`bref1` / `bvel`) via NOAA OpenGeo WMS.
 - **Dual-Pane Split View & Terrain-Aware RHI:** Synchronized side-by-side panes for comparing two moments (e.g. `REF` | `VEL` or `SRV` | `CC`), plus interactive **Range-Height Indicator (RHI)** vertical cross-sections with one-click Auto-Slice Core and live Mapterhorn DEM mountain-ridge / beam-blockage profiles.
-- **Severe Weather Overlays:** Live IEM **NEXRAD Storm Tracks** (`+15m/+30m/+45m` motion cones, hail size, VIL, Mesocyclone, TVS/ETVS), **GOES-19/18 GLM Lightning** density, **SPC Day 1 Convective Outlooks**, and 24-hour **Local Storm Reports**.
+- **Severe Weather Overlays:** Live IEM **NEXRAD Storm Tracks** (`+15m/+30m/+45m` motion cones, hail size, VIL, Mesocyclone, TVS/ETVS), fused **NOAA GOES-19/18 GLM + EUMETSAT MTG-I1 Lightning Imager** (`L`) across the Americas, Europe, Africa, and the Middle East, **SPC Day 1 Convective Outlooks**, and 24-hour **Local Storm Reports**.
 
 ### Granular Per-Metric Units & Accessibility
 - **Independent Unit Controls (`src/utils/units.ts`):** Mix and match **Temperature** (`°F` / `°C`), **Wind** (`mph` / `kt` / `km/h` / `m/s`), **Pressure** (`hPa` / `inHg`), and **Distance / Waves** (`mi · ft` / `km · m`)—plus one-tap **Imperial** and **Metric** presets—persisted in `localStorage` and applied live across the drawer, isobars, telemetry bar, buoys, soundings, and trip planner.
@@ -214,7 +214,7 @@ baric/
 | `R` | Cycle 24h Rainfall → 72h Rainfall → Ground Snow Depth → Off |
 | `H` | Toggle Active Tropical Cyclones & NHC 5-Day Cones |
 | `T` | Toggle NEXRAD Storm Tracks |
-| `L` | Toggle GOES GLM Lightning density |
+| `L` | Toggle Live Satellite Lightning (NOAA GOES-19/18 GLM + EUMETSAT MTG-LI) |
 | `M` | Toggle Distance & Storm ETA ruler |
 | `A` | Toggle My Alerts Watchdog panel |
 | `V` | Toggle Volumetric 3D NEXRAD raymarcher *(when a WSR-88D dome is selected)* |
@@ -310,6 +310,7 @@ All meteorological and cartographic feeds below are verified directly against `s
 | **AviationWeather.gov (NOAA AWC)** | Global airport surface METARs, wind barbs, ceilings, visibility & flight categories | `aviationweather.gov` |
 | **GDACS (UN / European Commission)** | Global active tropical cyclone tracks & advisories outside NHC basins | `www.gdacs.org` |
 | **UW-Madison SSEC RealEarth** | Multi-constellation satellite tiles & scan catalog (NOAA GOES-19/18 ABI, JMA Himawari-9, EUMETSAT Meteosat-11, Global IR/WV/Vis), GOES-19/18 GLM Flash Extent Density, NOAA CPC CMORPH2 8 km global precip fallback | `realearth.ssec.wisc.edu` |
+| **EUMETSAT (EUMETView)** | Meteosat Third Generation Lightning Imager (`mtg_fd:li_afa` 5-min Accumulated Flash Area across Europe, Africa, Middle East & Atlantic) | `view.eumetsat.int` |
 | **Deutscher Wetterdienst (DWD)** | Germany / Central Europe WN-Produkt WMS radar (`dwd:WN-Produkt`) | `maps.dwd.de` |
 | **KNMI (Royal Netherlands Met. Institute)** | Netherlands / Benelux ADAGUC WMS radar (`RAD_NL25_PCP_CM`) | `geoservices.knmi.nl` |
 | **Finnish Meteorological Institute (FMI)** | Finland / Northern Europe WMS radar (`Radar:suomi_rr_eureffin`) | `openwms.fmi.fi` |

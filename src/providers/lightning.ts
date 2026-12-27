@@ -6,9 +6,19 @@ import { tileToGeoBounds, type GeoBounds } from './registry';
 const REALEARTH_BASE = 'https://realearth.ssec.wisc.edu/tiles';
 const GOES_EAST_PRODUCT = 'GOESEastGLMFEDRadC';
 const GOES_WEST_PRODUCT = 'GOESWestGLMFEDRadC';
+const EUMETSAT_MTG_LI_WMS = 'https://view.eumetsat.int/geoserver/wms';
+const WEB_MERCATOR_HALF_M = 20037508.342789244;
 
 const GOES_EAST_BOUNDS: GeoBounds = { west: -126, south: 6, east: -28, north: 58 };
 const GOES_WEST_BOUNDS: GeoBounds = { west: -178, south: 6, east: -100, north: 65 };
+const MTG_LI_BOUNDS: GeoBounds = { west: -70, south: -70, east: 70, north: 70 };
+
+export type LightningSourceKind = 'glm' | 'mtg-li';
+
+export interface LightningTileRequest {
+  kind: LightningSourceKind;
+  url: string;
+}
 
 const TILE_PX = 256;
 const MAX_CACHE_ENTRIES = 96;
@@ -172,6 +182,71 @@ function decodeRealEarthJetIntensity(r: number, g: number, b: number, a: number)
   return 0.92;
 }
 
+/**
+ * Decodes EUMETSAT MTG-I1 Lightning Imager (`mtg_fd:li_afa`, 5-min Accumulated Flash Area)
+ * ColorBrewer YlOrRd ramp (pale yellow -> orange -> red -> dark crimson) into `[0..1]`.
+ */
+export function decodeEumetsatMtgLiIntensity(r: number, g: number, b: number, a: number): number {
+  if (a < 24) return 0;
+  const alphaWeight = Math.min(1, a / 220);
+  if (g < 24 && r < 225) {
+    const deep = Math.min(1, Math.max(0, (225 - r) / 110));
+    return (0.86 + deep * 0.14) * alphaWeight;
+  }
+  const greenDrop = Math.min(1, Math.max(0, (252 - g) / 235));
+  const blueDrop = Math.min(1, Math.max(0, (195 - b) / 195));
+  const base = 0.12 + (greenDrop * 0.78 + blueDrop * 0.22) * 0.74;
+  return Math.min(1, base) * alphaWeight;
+}
+
+/**
+ * Returns the latest published 5-min EUMETSAT MTG-LI UTC ISO timestamp (~15 min lag)
+ * to avoid 502s on un-ingested slots and bypass stale parameterless CDN caches.
+ */
+export function resolveMtgLiTimeIso(nowMs: number = Date.now()): string {
+  const stepMs = 5 * 60 * 1000;
+  const targetMs = Math.floor((nowMs - 15 * 60 * 1000) / stepMs) * stepMs;
+  return new Date(targetMs).toISOString().replace(/\.\d{3}Z$/, 'Z');
+}
+
+export function buildEumetsatMtgLiTileUrl(
+  z: number,
+  x: number,
+  y: number,
+  timeIso: string,
+): string {
+  const span = (WEB_MERCATOR_HALF_M * 2) / 2 ** z;
+  const west = -WEB_MERCATOR_HALF_M + x * span;
+  const east = west + span;
+  const north = WEB_MERCATOR_HALF_M - y * span;
+  const south = north - span;
+  const bbox = `${west.toFixed(2)},${south.toFixed(2)},${east.toFixed(2)},${north.toFixed(2)}`;
+  return `${EUMETSAT_MTG_LI_WMS}?service=WMS&version=1.3.0&request=GetMap&layers=mtg_fd:li_afa&styles=mtg_li_afa&crs=EPSG:3857&bbox=${bbox}&width=${TILE_PX}&height=${TILE_PX}&format=image/png&transparent=true&time=${encodeURIComponent(timeIso)}`;
+}
+
+export function resolveLightningTileRequests(
+  z: number,
+  x: number,
+  y: number,
+  nowMs: number = Date.now(),
+): LightningTileRequest[] {
+  const bounds = tileToGeoBounds(z, x, y);
+  const reqs: LightningTileRequest[] = [];
+  if (intersects(bounds, GOES_EAST_BOUNDS)) {
+    reqs.push({ kind: 'glm', url: `${REALEARTH_BASE}/${GOES_EAST_PRODUCT}/${z}/${x}/${y}.png` });
+  }
+  if (intersects(bounds, GOES_WEST_BOUNDS)) {
+    reqs.push({ kind: 'glm', url: `${REALEARTH_BASE}/${GOES_WEST_PRODUCT}/${z}/${x}/${y}.png` });
+  }
+  if (intersects(bounds, MTG_LI_BOUNDS)) {
+    reqs.push({
+      kind: 'mtg-li',
+      url: buildEumetsatMtgLiTileUrl(z, x, y, resolveMtgLiTimeIso(nowMs)),
+    });
+  }
+  return reqs;
+}
+
 function lerp(a: number, b: number, t: number): number {
   return a + (b - a) * t;
 }
@@ -320,16 +395,19 @@ function parseBaricGlmUrl(
   return { theme: match[1] as ResolvedTheme, bucket: match[2], z, x, y };
 }
 
-function buildGlmDensityField(valid: Uint8ClampedArray[]): {
+function buildGlmDensityField(
+  valid: Array<{ kind: LightningSourceKind; pixels: Uint8ClampedArray }>,
+): {
   field: Float32Array;
   anyFlash: boolean;
 } {
   const field = new Float32Array(TILE_PX * TILE_PX);
   let anyFlash = false;
-  for (const data of valid) {
+  for (const { kind, pixels } of valid) {
+    const decode = kind === 'mtg-li' ? decodeEumetsatMtgLiIntensity : decodeRealEarthJetIntensity;
     for (let p = 0; p < TILE_PX * TILE_PX; p++) {
       const o = p * 4;
-      const t = decodeRealEarthJetIntensity(data[o], data[o + 1], data[o + 2], data[o + 3]);
+      const t = decode(pixels[o], pixels[o + 1], pixels[o + 2], pixels[o + 3]);
       if (t > field[p]) {
         field[p] = t;
         anyFlash = true;
@@ -414,22 +492,21 @@ async function handleBaricGlmRequest(
     return { data: hit.slice(0) };
   }
 
-  const bounds = tileToGeoBounds(z, x, y);
-  const wantEast = intersects(bounds, GOES_EAST_BOUNDS);
-  const wantWest = intersects(bounds, GOES_WEST_BOUNDS);
-  if (!wantEast && !wantWest) return { data: EMPTY_PNG_BYTES.slice(0) };
+  const reqs = resolveLightningTileRequests(z, x, y);
+  if (reqs.length === 0) return { data: EMPTY_PNG_BYTES.slice(0) };
   if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
 
   const reqGen = cacheGeneration;
-  const urls: string[] = [];
-  if (wantEast) urls.push(`${REALEARTH_BASE}/${GOES_EAST_PRODUCT}/${z}/${x}/${y}.png`);
-  if (wantWest) urls.push(`${REALEARTH_BASE}/${GOES_WEST_PRODUCT}/${z}/${x}/${y}.png`);
-
-  const results = await Promise.all(urls.map((u) => fetchTilePixels(u, signal)));
+  const results = await Promise.all(
+    reqs.map(async (r) => ({ kind: r.kind, ...(await fetchTilePixels(r.url, signal)) })),
+  );
   if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
 
   const allOk = results.every((r) => r.ok);
-  const valid = results.map((r) => r.pixels).filter((d): d is Uint8ClampedArray => d !== null);
+  const valid = results.filter(
+    (r): r is { kind: LightningSourceKind; pixels: Uint8ClampedArray; ok: boolean } =>
+      r.pixels !== null,
+  );
   if (valid.length === 0) {
     if (allOk && reqGen === cacheGeneration) cacheSetTile(cacheKey, EMPTY_PNG_BYTES.slice(0));
     return { data: EMPTY_PNG_BYTES.slice(0) };
@@ -454,9 +531,10 @@ async function handleBaricGlmRequest(
 
 /**
  * Registers the `baric-glm://` custom MapLibre protocol once.
- * Fuses GOES-East (GOES-19) and GOES-West (GOES-18) GLM Flash Extent Density tiles from
- * UW-Madison SSEC RealEarth (`Access-Control-Allow-Origin: *`) and recolors them into
- * luminous electric gold-white flashes with theme-adaptive contrast.
+ * Fuses GOES-East (GOES-19), GOES-West (GOES-18) GLM Flash Extent Density tiles from
+ * UW-Madison SSEC RealEarth and EUMETSAT MTG-I1 Lightning Imager (`mtg_fd:li_afa`) tiles
+ * across Europe, Africa, the Middle East & Atlantic (`Access-Control-Allow-Origin: *`)
+ * into luminous electric gold-white flashes with theme-adaptive contrast.
  */
 export function registerBaricGlmProtocol(): void {
   if (protocolRegistered) return;
