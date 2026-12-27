@@ -29,10 +29,13 @@ import type {
 const RULES_KEY = 'baric:alert-rules';
 const LOG_KEY = 'baric:alert-log';
 const COOLDOWNS_KEY = 'baric:alert-cooldowns';
+const DISMISSED_KEY = 'baric:alert-dismissed';
 const SW_WATCHDOG_CACHE = 'baric-watchdog-v1';
 const SW_WATCHDOG_CONFIG_URL = '/__baric_watchdog_config.json';
 
 const FORECAST_TTL_MS = 5 * 60 * 1000; // Polite 5-min refresh per watched place
+const OFFICIAL_ALERT_TTL_MS = 6 * 60 * 60 * 1000;
+const DYNAMIC_ALERT_TTL_MS = 45 * 60 * 1000;
 const MAX_WATCHED_WEATHER_PLACES = 4;
 const MAX_LOG_ENTRIES = 20;
 
@@ -380,13 +383,12 @@ export function persistWatchdogLog(entries: WatchdogLogEntry[]): void {
   }
 }
 
-function loadCooldowns(): Record<string, number> {
+function loadExpiryMap(storageKey: string, now = Date.now()): Record<string, number> {
   try {
-    const raw = localStorage.getItem(COOLDOWNS_KEY);
+    const raw = localStorage.getItem(storageKey);
     if (!raw) return {};
     const parsed = JSON.parse(raw);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
-    const now = Date.now();
     const maxExp = now + MAX_COOLDOWN_HORIZON_MS;
     const pruned: Record<string, number> = {};
     let count = 0;
@@ -403,17 +405,103 @@ function loadCooldowns(): Record<string, number> {
   }
 }
 
-function saveCooldowns(map: Record<string, number>): void {
+function saveExpiryMap(storageKey: string, map: Record<string, number>): void {
   try {
     const entries = Object.entries(map);
     const bounded =
       entries.length > MAX_COOLDOWN_ENTRIES
         ? Object.fromEntries(entries.slice(-MAX_COOLDOWN_ENTRIES))
         : map;
-    localStorage.setItem(COOLDOWNS_KEY, JSON.stringify(bounded));
+    localStorage.setItem(storageKey, JSON.stringify(bounded));
   } catch {
     // Ignore storage failures
   }
+}
+
+function loadCooldowns(): Record<string, number> {
+  return loadExpiryMap(COOLDOWNS_KEY);
+}
+
+function saveCooldowns(map: Record<string, number>): void {
+  saveExpiryMap(COOLDOWNS_KEY, map);
+}
+
+export function loadDismissedWatchdogAlerts(now = Date.now()): Record<string, number> {
+  return loadExpiryMap(DISMISSED_KEY, now);
+}
+
+export function persistDismissedWatchdogAlerts(map: Record<string, number>): void {
+  saveExpiryMap(DISMISSED_KEY, map);
+}
+
+export function dismissWatchdogAlerts(
+  current: Record<string, number>,
+  items: ReadonlyArray<{ dedupeKey: string; isOfficial?: boolean }>,
+  now = Date.now(),
+): Record<string, number> {
+  const next: Record<string, number> = {};
+  for (const [k, exp] of Object.entries(current)) {
+    if (typeof exp === 'number' && Number.isFinite(exp) && exp > now) {
+      next[k] = exp;
+    }
+  }
+  for (const item of items) {
+    if (!item.dedupeKey) continue;
+    const isOfficial = item.isOfficial ?? item.dedupeKey.startsWith('official:');
+    const ttlMs = isOfficial ? OFFICIAL_ALERT_TTL_MS : DYNAMIC_ALERT_TTL_MS;
+    next[item.dedupeKey] = Math.max(next[item.dedupeKey] ?? 0, now + ttlMs);
+  }
+  const entries = Object.entries(next);
+  return entries.length > MAX_COOLDOWN_ENTRIES
+    ? Object.fromEntries(entries.slice(-MAX_COOLDOWN_ENTRIES))
+    : next;
+}
+
+function matchesActiveAlertRule(alert: WatchdogAlertItem, rules: AlertWatchdogRules): boolean {
+  if (alert.dedupeKey.startsWith('official:')) {
+    return rules.severeWarnings && matchesWarningTier(alert.category, rules.warningTier);
+  }
+  if (alert.dedupeKey.startsWith('precip:')) return rules.rainOnset;
+  if (alert.dedupeKey.startsWith('lightning:')) return rules.lightningProximity;
+  if (alert.dedupeKey.startsWith('wind:')) return rules.highWindThresholdKmh !== null;
+  if (alert.dedupeKey.startsWith('freeze:')) return rules.freezeAlert;
+  return true;
+}
+
+/**
+ * Synchronously derives the active watched-place statuses for the TopBar bell badge,
+ * floating Dark Sky banner, and Alert Center header without waiting for the next async
+ * network evaluation pass. Immediately reflects dismissals, cleared history, muted or
+ * removed places, and paused/disabled trigger rules while keeping live place cards intact.
+ */
+export function filterEffectiveWatchedStatuses(
+  statuses: WatchedPlaceStatus[],
+  watchedPlaces: WatchedPlaceInput[],
+  rules: AlertWatchdogRules,
+  dismissedMap: Record<string, number>,
+  now = Date.now(),
+): WatchedPlaceStatus[] {
+  if (watchedPlaces.length === 0) return [];
+  const activeIds = new Set(watchedPlaces.map((p) => p.id));
+  const mutedIds = new Set(rules.mutedPlaceIds);
+
+  return statuses
+    .filter((st) => activeIds.has(st.id))
+    .map((st) => {
+      const isMuted = mutedIds.has(st.id);
+      const activeAlerts =
+        !rules.enabled || isMuted
+          ? []
+          : st.activeAlerts.filter((a) => {
+              const exp = dismissedMap[a.dedupeKey];
+              if (typeof exp === 'number' && exp > now) return false;
+              return matchesActiveAlertRule(a, rules);
+            });
+      if (isMuted === st.isMuted && activeAlerts.length === st.activeAlerts.length) {
+        return st;
+      }
+      return { ...st, isMuted, activeAlerts };
+    });
 }
 
 export type NotificationSupportState = 'unsupported' | 'default' | 'granted' | 'denied';
@@ -1311,7 +1399,7 @@ export async function dispatchNewWatchdogAlerts(
       if (exp > now) continue;
 
       // Cooldown: 6 hours for identical official warning IDs, 45 min for dynamic precip/wind/lightning
-      const ttlMs = item.officialAlert ? 6 * 60 * 60 * 1000 : 45 * 60 * 1000;
+      const ttlMs = item.officialAlert ? OFFICIAL_ALERT_TTL_MS : DYNAMIC_ALERT_TTL_MS;
       cooldowns[item.dedupeKey] = now + ttlMs;
       cooldownChanged = true;
 

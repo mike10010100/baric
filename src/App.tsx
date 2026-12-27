@@ -216,7 +216,6 @@ function computeAppLayoutFlags(params: {
   activeAlert: unknown;
   alertCenterOpen: boolean;
   headlineDedupeKey: string | undefined;
-  dismissedBannerKey: string | null;
   measureMode: boolean;
   tripOpen: boolean;
   clipOpen: boolean;
@@ -226,10 +225,7 @@ function computeAppLayoutFlags(params: {
   const hasMobileSheet = Boolean(
     params.pointWeather || params.weatherLoading || params.weatherError || params.selectedStormCell,
   );
-  const showWatchdogBanner =
-    Boolean(params.headlineDedupeKey) &&
-    !params.alertCenterOpen &&
-    params.dismissedBannerKey !== params.headlineDedupeKey;
+  const showWatchdogBanner = Boolean(params.headlineDedupeKey) && !params.alertCenterOpen;
   const installBannerSuppressed = Boolean(
     hasMobileSheet ||
     params.activeAlert ||
@@ -1215,8 +1211,6 @@ export default function App() {
     watchedStatuses,
     watchdogChecking,
     alertLog,
-    dismissedBannerKey,
-    setDismissedBannerKey,
     pointAlerts,
     pointPrecipEta,
     isCurrentPinSaved,
@@ -1236,6 +1230,7 @@ export default function App() {
     handleAddWatchedPlace,
     handleUpdateAlertRules,
     handleToggleMutePlace,
+    handleDismissWatchdogAlert,
     handleClearAlertLog,
     handleCloseAlertCenter,
     handleRefreshWatchdogNow,
@@ -1723,8 +1718,8 @@ export default function App() {
   }, [handleFlyToWatchedPlace, headlineWatchdog, setActiveAlert]);
 
   const handleDismissHeadlineWatchdog = useCallback(() => {
-    if (headlineWatchdog) setDismissedBannerKey(headlineWatchdog.alert.dedupeKey);
-  }, [headlineWatchdog, setDismissedBannerKey]);
+    if (headlineWatchdog) handleDismissWatchdogAlert(headlineWatchdog.alert);
+  }, [handleDismissWatchdogAlert, headlineWatchdog]);
 
   useKeyboardShortcuts({
     hasActiveAlert: Boolean(activeAlert),
@@ -1823,7 +1818,6 @@ export default function App() {
       activeAlert,
       alertCenterOpen,
       headlineDedupeKey: headlineWatchdog?.alert.dedupeKey,
-      dismissedBannerKey,
       measureMode: tripClip.measureMode,
       tripOpen: tripClip.tripOpen,
       clipOpen: tripClip.clipOpen,

@@ -1166,4 +1166,49 @@ test.describe('Trip Corridor, Nerd Dock & Measure journeys', () => {
 
     await errors.assertZeroErrors();
   });
+
+  test('Journey 7: Clearing My Weather Alerts immediately clears the TopBar notification badge and persists across reload', async ({
+    page,
+  }) => {
+    const errors = await installRuntimeErrorGuard(page);
+    await installJourneyMocks(page);
+
+    await page.goto('/#map=7.20/39.328/-120.183&pin=39.328,-120.183', {
+      waitUntil: 'domcontentloaded',
+    });
+    await waitForMapReady(page);
+
+    // Open My Weather Alerts and watch the pinned Winter Storm Warning spot (Truckee, CA)
+    const bellIdle = page.getByRole('button', { name: 'Open My Weather Alerts and rules' });
+    await bellIdle.click();
+    const alertCenter = page.getByRole('dialog', { name: 'My Weather Alerts' });
+    await expect(alertCenter).toBeVisible();
+    await alertCenter.getByRole('button', { name: /Watch Truckee, CA/i }).click();
+
+    // Watchdog evaluates within ~1.2s and lights up the main-pane bell badge with 1 active alert
+    const bellActive = page.getByRole('button', {
+      name: 'Open My Weather Alerts, 1 active',
+    });
+    await expect(bellActive).toBeVisible();
+    await expect(bellActive.locator('.my-alerts-dot')).toHaveText('1');
+    await expect(alertCenter.getByText('Recent History (1)')).toBeVisible();
+
+    // Click Clear in Recent History -> main-pane bell badge clears IMMEDIATELY without reload
+    await alertCenter.getByRole('button', { name: 'Clear', exact: true }).click();
+    await expect(alertCenter.getByText('Recent History (1)')).toBeHidden();
+    await alertCenter.getByRole('button', { name: 'Close My Weather Alerts' }).click();
+    await expect(alertCenter).toBeHidden();
+
+    await expect(bellIdle).toBeVisible();
+    await expect(bellIdle.locator('.my-alerts-dot')).toHaveCount(0);
+
+    // Reloading confirms dismissal persisted (watchdog re-runs without re-lighting the cleared alert)
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await waitForMapReady(page);
+    await page.waitForTimeout(2_000);
+    await expect(bellIdle).toBeVisible();
+    await expect(bellIdle.locator('.my-alerts-dot')).toHaveCount(0);
+
+    await errors.assertZeroErrors();
+  });
 });
