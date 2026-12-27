@@ -123,9 +123,9 @@ export async function fetchPointWeather(
   }
   const omUrl =
     `https://api.open-meteo.com/v1/forecast?latitude=${lat.toFixed(4)}&longitude=${lon.toFixed(4)}` +
-    `&current=temperature_2m,relative_humidity_2m,apparent_temperature,is_day,precipitation,pressure_msl,weather_code,wind_speed_10m,wind_direction_10m,wind_gusts_10m` +
+    `&current=temperature_2m,relative_humidity_2m,dew_point_2m,apparent_temperature,is_day,precipitation,pressure_msl,weather_code,wind_speed_10m,wind_direction_10m,wind_gusts_10m` +
     `&minutely_15=precipitation,rain,snowfall,weather_code&forecast_minutely_15=24` +
-    `&hourly=temperature_2m,relative_humidity_2m,precipitation_probability,precipitation,snowfall,weather_code,pressure_msl,wind_speed_10m,wind_direction_10m,temperature_925hPa,relative_humidity_925hPa,wind_speed_925hPa,wind_direction_925hPa,temperature_850hPa,relative_humidity_850hPa,wind_speed_850hPa,wind_direction_850hPa,temperature_700hPa,relative_humidity_700hPa,wind_speed_700hPa,wind_direction_700hPa,temperature_500hPa,relative_humidity_500hPa,wind_speed_500hPa,wind_direction_500hPa,freezing_level_height,cape&forecast_hours=26` +
+    `&hourly=temperature_2m,relative_humidity_2m,dew_point_2m,precipitation_probability,precipitation,snowfall,weather_code,pressure_msl,wind_speed_10m,wind_direction_10m,temperature_925hPa,relative_humidity_925hPa,wind_speed_925hPa,wind_direction_925hPa,temperature_850hPa,relative_humidity_850hPa,wind_speed_850hPa,wind_direction_850hPa,temperature_700hPa,relative_humidity_700hPa,wind_speed_700hPa,wind_direction_700hPa,temperature_500hPa,relative_humidity_500hPa,wind_speed_500hPa,wind_direction_500hPa,freezing_level_height,cape&forecast_hours=26` +
     `&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_sum,snowfall_sum,precipitation_probability_max,wind_speed_10m_max&forecast_days=10&timezone=auto`;
 
   const [omRes, nwsPoint, marinePoint] = await Promise.all([
@@ -160,6 +160,9 @@ export async function fetchPointWeather(
     : [];
   const hourlyTemp: unknown[] = Array.isArray(rawHourly.temperature_2m)
     ? rawHourly.temperature_2m
+    : [];
+  const hourlyDewpoint: unknown[] = Array.isArray(rawHourly.dew_point_2m)
+    ? rawHourly.dew_point_2m
     : [];
   const hourlyProb: unknown[] = Array.isArray(rawHourly.precipitation_probability)
     ? rawHourly.precipitation_probability
@@ -228,23 +231,29 @@ export async function fetchPointWeather(
     pressureTrend = delta3h <= -0.8 ? 'falling' : delta3h >= 0.8 ? 'rising' : 'steady';
   }
 
-  const hourly = hourlyTimes.slice(0, 24).map((time, idx) => ({
-    time,
-    tempC: finiteOr(hourlyTemp[idx], curTempC),
-    precipProb: finiteOr(hourlyProb[idx], 0),
-    precipMm: finiteOr(hourlyPrecip[idx], 0),
-    snowfallCm: finiteOr(hourlySnow[idx], 0),
-    weatherCode: finiteOr(hourlyCode[idx], 0),
-  }));
-
   const arr = (key: string): unknown[] =>
     Array.isArray(rawHourly[key]) ? (rawHourly[key] as unknown[]) : [];
-  const { buildHourlyAirColumns } = await import('./airColumnPhysics');
+  const { buildHourlyAirColumns, dewpointFromTempRh } = await import('./airColumnPhysics');
+  const curDewpointC = finiteOr(rawCur.dew_point_2m, dewpointFromTempRh(curTempC, curHumidityPct));
+  const hourlyRh = arr('relative_humidity_2m');
+  const hourly = hourlyTimes.slice(0, 24).map((time, idx) => {
+    const tC = finiteOr(hourlyTemp[idx], curTempC);
+    const rh = finiteOr(hourlyRh[idx], curHumidityPct);
+    return {
+      time,
+      tempC: tC,
+      dewpointC: finiteOr(hourlyDewpoint[idx], dewpointFromTempRh(tC, rh)),
+      precipProb: finiteOr(hourlyProb[idx], 0),
+      precipMm: finiteOr(hourlyPrecip[idx], 0),
+      snowfallCm: finiteOr(hourlySnow[idx], 0),
+      weatherCode: finiteOr(hourlyCode[idx], 0),
+    };
+  });
   const airColumn = buildHourlyAirColumns(
     {
       times: hourlyTimes,
       temp2m: hourlyTemp,
-      rh2m: arr('relative_humidity_2m'),
+      rh2m: hourlyRh,
       windSpd10m: arr('wind_speed_10m'),
       windDir10m: arr('wind_direction_10m'),
       pressureMsl: hourlyPress,
@@ -318,6 +327,7 @@ export async function fetchPointWeather(
     admin: nwsPoint?.state,
     temperatureC: curTempC,
     apparentTempC: finiteOr(rawCur.apparent_temperature, curTempC),
+    dewpointC: curDewpointC,
     humidityPct: finiteOr(rawCur.relative_humidity_2m, 0),
     windSpeedKmh: curWindSpd,
     windDirectionDeg: curWindDir,

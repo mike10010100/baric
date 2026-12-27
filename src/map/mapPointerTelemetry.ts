@@ -521,9 +521,14 @@ function buildCompositeTelemetry(
     cur.wavesEnabled && ctx.marineGrid
       ? sampleMarineAt(ctx.marineGrid, lat, lon, forecastHour)
       : null;
+  const tempField = cur.tempField ?? 'temp';
   const tempSampleC =
-    cur.tempEnabled && ctx.tempGrid
-      ? sampleTemperatureAt(ctx.tempGrid, lat, lon, forecastHour)
+    cur.tempEnabled && ctx.tempGrid && tempField === 'temp'
+      ? sampleTemperatureAt(ctx.tempGrid, lat, lon, forecastHour, 'temp')
+      : null;
+  const dewpointSampleC =
+    cur.tempEnabled && ctx.tempGrid && tempField === 'dewpoint'
+      ? sampleTemperatureAt(ctx.tempGrid, lat, lon, forecastHour, 'dewpoint')
       : null;
   const aqSample = sampleHoveredAirQuality(cur, ctx.aqGrid, lat, lon, forecastHour);
   const accumSample = sampleHoveredAccum(cur, ctx.accumGrid, lat, lon);
@@ -566,6 +571,7 @@ function buildCompositeTelemetry(
     buoyWaterTempC: hoveredBuoy?.waterTempC ?? null,
     swellHeightM: marineSample?.swellHeightM ?? null,
     tempC: tempSampleC,
+    dewpointC: dewpointSampleC,
   };
 }
 

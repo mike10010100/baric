@@ -100,6 +100,20 @@ describe('URL hash state parsing and serialization', () => {
     expect(parsed.map?.center).toEqual([-87.63, 41.88]);
   });
 
+  it('roundtrips Dew Point map overlay via &temp=dew', () => {
+    const state = makeDefaultState({ tempEnabled: true, tempField: 'dewpoint' });
+    const hash = serializeUrlHash(state);
+    expect(hash).toContain('temp=dew');
+
+    const parsed = parseUrlHash(hash);
+    expect(parsed.tempEnabled).toBe(true);
+    expect(parsed.tempField).toBe('dewpoint');
+
+    const aliasParsed = parseUrlHash('#map=6.00/29.95/-90.07&temp=dewpoint');
+    expect(aliasParsed.tempEnabled).toBe(true);
+    expect(aliasParsed.tempField).toBe('dewpoint');
+  });
+
   it('clamps out-of-range coordinates, zoom, pitch, and ignores malformed params', () => {
     const parsed = parseUrlHash('#map=99/120/-999&p=180&dbz=999&base=notreal&wind=stacked');
     expect(parsed.map?.zoom).toBe(14);

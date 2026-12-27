@@ -983,13 +983,13 @@ function LayersSettingsTab(props: {
           </button>
         </div>
         <div className="setting-label-row">
-          <span className="setting-label">Surface Temperature</span>
+          <span className="setting-label">Surface Temp &amp; Dew Point</span>
           <button
             type="button"
             className={`chip-toggle is-temp ${tempEnabled ? 'is-on' : ''}`}
             onClick={onToggleTemp}
             aria-pressed={tempEnabled}
-            title="Live 2 m Surface Temperature Gradient & coast-to-inland microclimate labels (E)"
+            title="Live 2 m Surface Temperature & Dew Point comfort gradient with 1-tap Temp / Dew Pt switching on the map pill (E)"
           >
             <Thermometer
               size={12}

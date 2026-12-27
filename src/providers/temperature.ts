@@ -1,6 +1,11 @@
 import { fetchWithTimeout, safeParseJson } from '../utils/fetchWithTimeout';
 import { formatTempDeg } from '../utils/units';
-import type { TemperatureGrid, UnitPreferences, UnitsSystem } from '../types/radar';
+import type {
+  TempOverlayField,
+  TemperatureGrid,
+  UnitPreferences,
+  UnitsSystem,
+} from '../types/radar';
 
 export interface TemperatureViewport {
   west: number;
@@ -18,6 +23,10 @@ const FORECAST_HOURS = 7; // Live + 6h synced to Baric's Future timeline
 export const TEMP_MIN_C = -35;
 export const TEMP_MAX_C = 45;
 
+/** Dew point colormap range mapped to [0, 1] in `TemperatureLayer.ts` (-10°C .. +30°C / 14°F .. 86°F) */
+export const DEWPOINT_MIN_C = -10;
+export const DEWPOINT_MAX_C = 30;
+
 /**
  * Exact CSS linear-gradient matching `TemperatureLayer.ts`'s WebGL2 thermal shader ramp:
  * -35°C deep violet -> -20°C indigo -> -10°C blue -> 0°C freezing cyan -> 10°C emerald
@@ -25,6 +34,31 @@ export const TEMP_MAX_C = 45;
  */
 export const TEMP_GRADIENT_CSS =
   'linear-gradient(to right, #4c1d95 0%, #4338ca 19%, #2563eb 31%, #06b6d4 44%, #10b981 56%, #84cc16 66%, #facc15 74%, #f97316 81%, #ef4444 90%, #d946ef 100%)';
+
+/**
+ * Exact CSS linear-gradient matching `TemperatureLayer.ts`'s WebGL2 dew point comfort ramp:
+ * -10°C dry slate -> 0°C dry sand -> 8°C crisp sky -> 14°C comfortable teal
+ * -> 18°C noticeable green -> 21°C muggy gold -> 25°C oppressive orange -> 30°C+ sweltering magenta.
+ */
+export const DEWPOINT_GRADIENT_CSS =
+  'linear-gradient(to right, #64748b 0%, #a8a29e 25%, #38bdf8 45%, #14b8a6 60%, #22c55e 70%, #eab308 78%, #f97316 88%, #d946ef 100%)';
+
+export interface DewpointComfort {
+  label: string;
+  color: string;
+}
+
+/**
+ * Maps 2 m surface dew point (°C) to plain-English human comfort tiers widely used by meteorologists.
+ */
+export function describeDewpointComfort(dewpointC: number): DewpointComfort {
+  if (dewpointC < 10) return { label: 'Dry', color: '#38bdf8' };
+  if (dewpointC < 15.6) return { label: 'Comfortable', color: '#14b8a6' };
+  if (dewpointC < 18.3) return { label: 'Noticeable', color: '#22c55e' };
+  if (dewpointC < 21.1) return { label: 'Muggy', color: '#eab308' };
+  if (dewpointC < 23.9) return { label: 'Oppressive', color: '#f97316' };
+  return { label: 'Sweltering', color: '#ef4444' };
+}
 
 const gridCache = new Map<string, TemperatureGrid>();
 const inflightGrids = new Map<string, Promise<TemperatureGrid>>();
@@ -135,6 +169,7 @@ export function tempGridCoversViewport(
 interface RawTempPointItem {
   hourly?: {
     temperature_2m?: Array<number | null>;
+    dew_point_2m?: Array<number | null>;
   };
 }
 
@@ -155,11 +190,27 @@ function emptyTempGrid(
     rows,
     hours: FORECAST_HOURS,
     tempC: new Float32Array(FORECAST_HOURS * rows * cols).fill(Number.NaN),
+    dewpointC: new Float32Array(FORECAST_HOURS * rows * cols).fill(Number.NaN),
     minTempC: 0,
     maxTempC: 0,
     hasData: false,
     fetchedAtMs: Date.now(),
   };
+}
+
+function fillPointDewpointHours(
+  arr: Array<number | null> | undefined,
+  dewpointC: Float32Array,
+  pointCount: number,
+  idx: number,
+): void {
+  if (!arr) return;
+  for (let hr = 0; hr < FORECAST_HOURS; hr++) {
+    const val = arr[hr];
+    if (typeof val === 'number' && Number.isFinite(val)) {
+      dewpointC[hr * pointCount + idx] = val;
+    }
+  }
 }
 
 function fillPointTempHours(
@@ -191,6 +242,7 @@ function parseTemperatureItems(
 ): TemperatureGrid {
   const pointCount = rows * cols;
   const tempC = new Float32Array(FORECAST_HOURS * pointCount).fill(Number.NaN);
+  const dewpointC = new Float32Array(FORECAST_HOURS * pointCount).fill(Number.NaN);
   const extrema = {
     min: Number.POSITIVE_INFINITY,
     max: Number.NEGATIVE_INFINITY,
@@ -200,6 +252,7 @@ function parseTemperatureItems(
   const limit = Math.min(pointCount, items.length);
   for (let idx = 0; idx < limit; idx++) {
     fillPointTempHours(items[idx]?.hourly?.temperature_2m, tempC, pointCount, idx, extrema);
+    fillPointDewpointHours(items[idx]?.hourly?.dew_point_2m, dewpointC, pointCount, idx);
   }
 
   return {
@@ -211,6 +264,7 @@ function parseTemperatureItems(
     rows,
     hours: FORECAST_HOURS,
     tempC,
+    dewpointC,
     minTempC: extrema.hasData ? extrema.min : 0,
     maxTempC: extrema.hasData ? extrema.max : 0,
     hasData: extrema.hasData,
@@ -239,7 +293,7 @@ function buildTempQueryUrl(
   }
   return (
     `${FORECAST_API_BASE}?latitude=${lats.join(',')}&longitude=${lons.join(',')}` +
-    `&hourly=temperature_2m&forecast_hours=${FORECAST_HOURS}`
+    `&hourly=temperature_2m,dew_point_2m&forecast_hours=${FORECAST_HOURS}`
   );
 }
 
@@ -310,16 +364,24 @@ export async function fetchTemperatureGrid(
   }
 }
 
-function sampleHourTemp(
+function resolveGridFieldArray(
   grid: TemperatureGrid,
+  field: TempOverlayField,
+): Float32Array | null {
+  if (field === 'dewpoint') return grid.dewpointC ?? null;
+  return grid.tempC;
+}
+
+function sampleHourField(
+  arr: Float32Array,
   pointCount: number,
   h0: number,
   h1: number,
   hf: number,
   idx: number,
 ): number {
-  const a = grid.tempC[h0 * pointCount + idx];
-  const b = grid.tempC[h1 * pointCount + idx];
+  const a = arr[h0 * pointCount + idx];
+  const b = arr[h1 * pointCount + idx];
   const aOk = Number.isFinite(a);
   const bOk = Number.isFinite(b);
   if (aOk && bOk) return a + (b - a) * hf;
@@ -329,15 +391,18 @@ function sampleHourTemp(
 }
 
 /**
- * Bilinearly samples surface 2 m temperature (°C) from a cached `TemperatureGrid` at `(lat, lon, hourFloat)`.
+ * Bilinearly samples surface 2 m temperature or dew point (°C) from a cached `TemperatureGrid`.
  */
 export function sampleTemperatureAt(
   grid: TemperatureGrid | null,
   lat: number,
   lon: number,
   hourFloat = 0,
+  field: TempOverlayField = 'temp',
 ): number | null {
   if (!grid || !grid.hasData) return null;
+  const arr = resolveGridFieldArray(grid, field);
+  if (!arr) return null;
   if (lat < grid.south || lat > grid.north) return null;
 
   let adjLon = lon;
@@ -372,7 +437,7 @@ export function sampleTemperatureAt(
   let tSum = 0;
   for (const [idx, w] of corners) {
     if (w <= 0) continue;
-    const t = sampleHourTemp(grid, pointCount, h0, h1, hf, idx);
+    const t = sampleHourField(arr, pointCount, h0, h1, hf, idx);
     if (!Number.isFinite(t)) continue;
     wSum += w;
     tSum += t * w;
@@ -384,6 +449,7 @@ export function sampleTemperatureAt(
 function appendTempRowFeatures(
   features: GeoJSON.Feature[],
   grid: TemperatureGrid,
+  arr: Float32Array,
   row: number,
   cStart: number,
   cEnd: number,
@@ -391,6 +457,7 @@ function appendTempRowFeatures(
   h1: number,
   hf: number,
   units: UnitPreferences | UnitsSystem,
+  field: TempOverlayField,
 ): void {
   const pointCount = grid.rows * grid.cols;
   const latStep = grid.rows > 1 ? (grid.north - grid.south) / (grid.rows - 1) : 0;
@@ -398,33 +465,34 @@ function appendTempRowFeatures(
   const lat = grid.south + row * latStep;
 
   for (let c = cStart; c < cEnd; c++) {
-    const tC = sampleHourTemp(grid, pointCount, h0, h1, hf, row * grid.cols + c);
-    if (!Number.isFinite(tC)) continue;
+    const valC = sampleHourField(arr, pointCount, h0, h1, hf, row * grid.cols + c);
+    if (!Number.isFinite(valC)) continue;
     features.push({
       type: 'Feature',
       geometry: { type: 'Point', coordinates: [wrapLon180(grid.west + c * lonStep), lat] },
       properties: {
-        label: formatTempDeg(tC, units),
-        tempC: Math.round(tC * 10) / 10,
-        freezing: tC <= 0 ? 1 : 0,
+        label: formatTempDeg(valC, units),
+        tempC: Math.round(valC * 10) / 10,
+        freezing: field === 'temp' && valC <= 0 ? 1 : 0,
       },
     });
   }
 }
 
 /**
- * Builds crisp MapLibre Point GeoJSON temperature labels (`68°`, `84°`) across the active grid.
- * MapLibre collision avoidance (`text-allow-overlap: false`, generous padding) keeps labels
- * uncluttered while clearly revealing coast-to-inland microclimate gradients at a glance.
+ * Builds crisp MapLibre Point GeoJSON temperature or dew point labels (`68°`, `84°`) across the active grid.
  */
 export function buildTempLabelsGeoJson(
   grid: TemperatureGrid | null,
   hourFloat: number,
   units: UnitPreferences | UnitsSystem,
+  field: TempOverlayField = 'temp',
 ): GeoJSON.FeatureCollection {
   if (!grid || !grid.hasData) {
     return { type: 'FeatureCollection', features: [] };
   }
+  const arr = resolveGridFieldArray(grid, field);
+  if (!arr) return { type: 'FeatureCollection', features: [] };
 
   const clampedHour = clamp(hourFloat, 0, Math.max(0, grid.hours - 1));
   const h0 = Math.floor(clampedHour);
@@ -438,7 +506,7 @@ export function buildTempLabelsGeoJson(
   const cEnd = grid.cols > 4 ? grid.cols - 1 : grid.cols;
 
   for (let r = rStart; r < rEnd; r++) {
-    appendTempRowFeatures(features, grid, r, cStart, cEnd, h0, h1, hf, units);
+    appendTempRowFeatures(features, grid, arr, r, cStart, cEnd, h0, h1, hf, units, field);
   }
 
   return { type: 'FeatureCollection', features };

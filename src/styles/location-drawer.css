@@ -1769,3 +1769,14 @@
   line-height: 1.38;
   color: var(--text-muted);
 }
+
+.metric-dew-comfort {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.metric-card:not(.is-wide) .metric-trend {
+  display: inline-block;
+  margin-top: 2px;
+}

@@ -24,8 +24,8 @@ Named after the baric pressure systems and isobars that drive wind and storms, B
 - **Global Oceans + All 5 Great Lakes (`O`):** Toggling **Waves** lazily renders a land-masked WebGL2 **Significant Wave Height** heatmap (`WaveHeightLayer.ts`, `0–7 m+` / `0–23 ft+`), directional **Swell Propagation Arrows** synced to the `+6h` timeline, and **~700+ live NOAA NDBC Ocean & Great Lakes Buoys / C-MAN stations** (via 5-minute edge-cached `baric-api /v1/buoys`) with clickable markers and hover telemetry.
 - **Sea State & Water Temperature Card:** Clicking any ocean, coastal, or Great Lakes point—or directly clicking a live NOAA buoy—displays Significant Wave Height, Swell, Wind Chop, 24h Peak, **Water Temp / Sea Surface Temperature (SST)**, and measured live buoy wind, gusts, waves, and pressure inside `LocationDrawer`.
 
-### Surface 2 m Temperature Gradient & Microclimate Overlay
-- **High-Resolution Local Temperature Heatmap (`E`):** Toggling **Temp** lazily renders a 16-bit-packed WebGL2 2 m air temperature gradient (`TemperatureLayer.ts`, `-35°C` to `45°C+` / `-31°F` to `113°F+`) with whisper-thin `5°C` thermal contours, a crisp `32°F / 0°C` freezing isotherm line, collision-aware temperature labels, hover cursor telemetry, and automatic viewport zoom refinement—exposing sharp coast-to-inland microclimates (such as Los Angeles marine-layer vs. valley heat gradients) and syncing with the `+6h` Future timeline.
+### Surface 2 m Temperature & Dew Point Overlay
+- **High-Resolution Local Temperature & Dew Point Heatmap (`E`):** Toggling **Temp** lazily renders a 16-bit-packed WebGL2 2 m air temperature gradient (`TemperatureLayer.ts`, `-35°C` to `45°C+` / `-31°F` to `113°F+`) with whisper-thin `5°C` thermal contours, a crisp `32°F / 0°C` freezing isotherm line, collision-aware temperature labels, hover cursor telemetry, and automatic viewport zoom refinement—exposing sharp coast-to-inland microclimates (such as Los Angeles marine-layer vs. valley heat gradients) and syncing with the `+6h` Future timeline. Tap **Dew Pt** on the on-map legend pill (or link `&temp=dew`) to switch instantly into a 2 m **Dew Point** comfort gradient (`14°F–86°F+` / `-10°C–30°C+`, with a `65°F / 18.3°C` muggy contour) using the same batched grid with zero extra requests—paired with live Dew Point, comfort tiers (`Dry` through `Sweltering`), and hourly dew point readouts inside the Location Drawer.
 
 ### Weather Fronts, Surface METARs, Air Quality (EPA AirNow + Smoke + UV), QPE/Snow & Tropical Cyclones
 - **NOAA WPC Weather Fronts & Global Surface METARs (`G` / `K`):** Renders crisp canvas-synthesized cold, warm, occluded, stationary, trough, and dryline front symbols + `H`/`L` pressure centers from NOAA WPC, paired with global airport surface observations (`VFR`/`MVFR`/`IFR`/`LIFR` flight categories, wind barbs, ceilings, visibility, and raw METAR decode cards) from AviationWeather.gov.
@@ -205,7 +205,7 @@ baric/
 | `F` | Toggle Future Radar (`+6h` Optical Flow → NOAA HRRR) |
 | `W` | Toggle animated Wind Streamlines |
 | `C` | Toggle Cloud & Satellite overlay |
-| `E` | Toggle Surface 2 m Temperature Gradient & microclimate labels |
+| `E` | Toggle Surface 2 m Temperature / Dew Point Gradient & microclimate labels |
 | `I` | Toggle Baric Isobars & `H`/`L` pressure centers |
 | `O` | Toggle Marine Wave Height, Swell Arrows & NOAA NDBC Buoys |
 | `G` | Toggle NOAA WPC Surface Weather Fronts |
@@ -244,7 +244,7 @@ https://baric.app/#map=6.70/35.333/-97.278&3d=1&p=52&nerd=1&dome=KTLX&m=SRV&spli
 | `pal` | `atmospheric` \| `nws` \| `radarscope` \| `colorblind` | Unified radar color palette |
 | `winter`, `flow`, `bloom`, `f` | `1\|0` | Winter precip types, 60 FPS Liquid Flow, Severe-Core Bloom, Future Radar (`+6h`) |
 | `dbz` | `0..50` (steps of `5`) | Nerd minimum-dBZ Core Filter threshold |
-| `wind`, `temp`, `iso`, `waves` | `0\|1\|10m\|850hPa\|250hPa\|stacked`, `1\|0`, `1\|0`, `1\|0` | Wind streamline layer/altitude (`stacked` enables `3d=1`), Surface 2 m Temp gradient, Baric Isobars, Marine Waves + Buoys |
+| `wind`, `temp`, `iso`, `waves` | `0\|1\|10m\|850hPa\|250hPa\|stacked`, `1\|dew\|0`, `1\|0`, `1\|0` | Wind streamline layer/altitude (`stacked` enables `3d=1`), Surface 2 m Temp (`temp=1`) or Dew Point (`temp=dew`) gradient, Baric Isobars, Marine Waves + Buoys |
 | `fronts`, `metars`, `aqi`, `accum`, `tropical` | `1\|0`, `1\|0`, `1\|uv`, `24h\|72h\|snow`, `1\|0` | NOAA WPC Weather Fronts, Global METARs, Air Quality (AirNow + Smoke) / UV Index, 24h/72h QPE & Snow Depth, Active Tropical Cyclones & NHC Cones |
 | `sat` | `off` \| `clouds` \| `ir` \| `geocolor` \| `vis` \| `wv` \| `night-fog` \| `convection` \| `fire` \| `airmass` | Satellite band / Pro RGB composite |
 | `alerts`, `tracks`, `ltg`, `spc`, `lsr`, `domes`, `rings` | `1\|0` | Warning polygons, storm tracks, GLM lightning, SPC Day 1*, LSRs*, radar domes, range rings (*auto-enables `pro=1`) |

@@ -120,6 +120,8 @@ export interface MarineGrid {
   fetchedAtMs: number;
 }
 
+export type TempOverlayField = 'temp' | 'dewpoint';
+
 export interface TemperatureGrid {
   /** Continuous longitude bounds (east may exceed 180 across the Antimeridian) */
   west: number;
@@ -131,6 +133,8 @@ export interface TemperatureGrid {
   hours: number;
   /** Flattened [hour * rows * cols + row * cols + col], 2 m surface temperature in °C */
   tempC: Float32Array;
+  /** Flattened [hour * rows * cols + row * cols + col], 2 m surface dew point in °C */
+  dewpointC?: Float32Array;
   minTempC: number;
   maxTempC: number;
   hasData: boolean;
@@ -389,6 +393,8 @@ export interface CursorTelemetry {
   buoyWaterTempC?: number | null;
   /** Surface 2 m air temperature (°C) when Surface Temperature overlay is active */
   tempC?: number | null;
+  /** Surface 2 m dew point (°C) when Dew Point overlay is active */
+  dewpointC?: number | null;
 }
 
 export interface WeatherAlertFeature {
@@ -525,6 +531,7 @@ export interface TripCorridorEvaluation {
 export interface HourlyForecastPoint {
   time: string;
   tempC: number;
+  dewpointC?: number;
   precipProb: number;
   precipMm: number;
   snowfallCm?: number;
@@ -688,6 +695,7 @@ export interface PointWeather {
   country?: string;
   temperatureC: number;
   apparentTempC: number;
+  dewpointC?: number;
   humidityPct: number;
   windSpeedKmh: number;
   windDirectionDeg: number;

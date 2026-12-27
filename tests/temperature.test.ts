@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildTempLabelsGeoJson,
+  describeDewpointComfort,
   sampleTemperatureAt,
   tempGridCoversViewport,
 } from '../src/providers/temperature';
@@ -20,6 +21,7 @@ function makeTempGrid(): TemperatureGrid {
     rows: 2,
     hours: 2,
     tempC: new Float32Array([16, 26, 14, 24, 18, 28, 16, 26]),
+    dewpointC: new Float32Array([12, 20, 10, 18, 14, 22, 12, 20]),
     minTempC: 14,
     maxTempC: 28,
     hasData: true,
@@ -73,5 +75,26 @@ describe('surface temperature gradient grid and sampling', () => {
     expect(fcF.features).toHaveLength(4);
     expect(fcF.features[0].properties?.label).toBe('61°');
     expect(fcC.features[0].properties?.label).toBe('16°');
+  });
+
+  it('samples and formats 2 m dew point gradients and human comfort tiers', () => {
+    const grid = makeTempGrid();
+    // Exact center at hour 0: average of [12, 20, 10, 18] = 15°C
+    expect(sampleTemperatureAt(grid, 34.0, -118.0, 0, 'dewpoint')).toBeCloseTo(15.0, 4);
+    // Exact center at hour 0.5: 16°C
+    expect(sampleTemperatureAt(grid, 34.0, -118.0, 0.5, 'dewpoint')).toBeCloseTo(16.0, 4);
+
+    const dpF = buildTempLabelsGeoJson(grid, 0, IMPERIAL_UNIT_PREFS, 'dewpoint');
+    const dpC = buildTempLabelsGeoJson(grid, 0, METRIC_UNIT_PREFS, 'dewpoint');
+    expect(dpF.features).toHaveLength(4);
+    expect(dpF.features[0].properties?.label).toBe('54°');
+    expect(dpC.features[0].properties?.label).toBe('12°');
+
+    expect(describeDewpointComfort(5).label).toBe('Dry');
+    expect(describeDewpointComfort(13).label).toBe('Comfortable');
+    expect(describeDewpointComfort(17).label).toBe('Noticeable');
+    expect(describeDewpointComfort(20).label).toBe('Muggy');
+    expect(describeDewpointComfort(22.5).label).toBe('Oppressive');
+    expect(describeDewpointComfort(26).label).toBe('Sweltering');
   });
 });

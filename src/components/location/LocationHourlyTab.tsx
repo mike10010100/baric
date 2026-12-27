@@ -8,12 +8,14 @@ import {
   Radio,
   Snowflake,
   Sun,
+  Thermometer,
   ThermometerSnowflake,
   Umbrella,
   Wind,
 } from 'lucide-react';
 import type { AirColumnAnalysis24h, DryWindowSummary } from '../../providers/airColumnPhysics';
 import { describeRadarCoverageAt } from '../../providers/registry';
+import { describeDewpointComfort } from '../../providers/temperature';
 import { compassFromDeg } from '../../providers/weather';
 import { formatPressure } from '../../providers/wind';
 import type {
@@ -78,12 +80,13 @@ function HourlyBarColumn(props: {
   const isSnow = isSnowWmo(h.weatherCode, h.snowfallCm);
   const isIce = isIceWmo(h.weatherCode);
   const liquidHint = h.precipMm > 0 ? ` (${fmtLiquid(h.precipMm, units)})` : '';
+  const dpHint = h.dewpointC != null ? `, dew pt ${fmtTemp(h.dewpointC, units)}` : '';
   const fillClass = isIce ? 'is-ice' : isSnow ? 'is-snow' : '';
 
   return (
     <div
       className={`hour-col ${isPeak ? 'is-peak' : ''} ${isMidnight ? 'is-day-break' : ''}`}
-      title={`${label}: ${fmtTemp(h.tempC, units)}, ${prob}% precip${liquidHint}`}
+      title={`${label}: ${fmtTemp(h.tempC, units)}${dpHint}, ${prob}% precip${liquidHint}`}
     >
       <span className="hour-temp">{fmtTemp(h.tempC, units)}</span>
       <div className="hour-bar-track">
@@ -115,6 +118,8 @@ function MetricsGrid(props: { weather: PointWeather; units: UnitPreferences }) {
         ? `${(weather.precipMm / 25.4).toFixed(2)} in/h now`
         : `${weather.precipMm.toFixed(1)} mm/h now`
       : 'Dry right now';
+  const dpComfort = weather.dewpointC != null ? describeDewpointComfort(weather.dewpointC) : null;
+  const pressureIsWide = weather.dewpointC == null;
 
   return (
     <div className="metrics-grid">
@@ -128,19 +133,43 @@ function MetricsGrid(props: { weather: PointWeather; units: UnitPreferences }) {
           <span className="metric-sub">Gusts {fmtWind(weather.windGustKmh, units)}</span>
         )}
       </div>
+      {weather.dewpointC != null && dpComfort && (
+        <div className="metric-card">
+          <Thermometer size={14} className="metric-icon" aria-hidden="true" />
+          <span className="metric-label">Dew Point</span>
+          <span className="metric-val">{fmtTemp(weather.dewpointC, units)}</span>
+          <span className="metric-sub metric-dew-comfort">
+            <span className="aq-dot" style={{ background: dpComfort.color }} aria-hidden="true" />
+            {dpComfort.label}
+          </span>
+        </div>
+      )}
       <div className="metric-card">
         <Droplets size={14} className="metric-icon" aria-hidden="true" />
         <span className="metric-label">Humidity</span>
         <span className="metric-val">{weather.humidityPct}%</span>
         <span className="metric-sub">{precipRateNow}</span>
       </div>
-      {weather.pressureHpa != null && (
-        <div className="metric-card is-wide">
-          <div className="metric-wide-left">
+      {weather.pressureHpa != null &&
+        (pressureIsWide ? (
+          <div className="metric-card is-wide">
+            <div className="metric-wide-left">
+              <Gauge size={14} className="metric-icon" aria-hidden="true" />
+              <span className="metric-label">Pressure</span>
+            </div>
+            <div className="metric-wide-right">
+              <span className="metric-val">{formatPressure(weather.pressureHpa, units)}</span>
+              {weather.pressureTrend && (
+                <span className={`metric-trend is-${weather.pressureTrend}`}>
+                  {getPressureTrendLabel(weather.pressureTrend)}
+                </span>
+              )}
+            </div>
+          </div>
+        ) : (
+          <div className="metric-card">
             <Gauge size={14} className="metric-icon" aria-hidden="true" />
             <span className="metric-label">Pressure</span>
-          </div>
-          <div className="metric-wide-right">
             <span className="metric-val">{formatPressure(weather.pressureHpa, units)}</span>
             {weather.pressureTrend && (
               <span className={`metric-trend is-${weather.pressureTrend}`}>
@@ -148,8 +177,7 @@ function MetricsGrid(props: { weather: PointWeather; units: UnitPreferences }) {
               </span>
             )}
           </div>
-        </div>
-      )}
+        ))}
     </div>
   );
 }

@@ -1,5 +1,6 @@
 import { formatWaveHeight } from '../providers/marine';
 import { describeRadarCoverageAt } from '../providers/registry';
+import { describeDewpointComfort } from '../providers/temperature';
 import { WIND_ALTITUDES, formatPressure, formatWindCompass } from '../providers/wind';
 import { formatTempDeg, formatTempWithUnit, formatWindSpeedKmh } from '../utils/units';
 import type { CompositeMode, CursorTelemetry, PrecipType, UnitPreferences } from '../types/radar';
@@ -73,10 +74,11 @@ export function TelemetryBar({
   const hasWaves = telemetry.waveHeightM != null;
   const hasBuoy = Boolean(telemetry.buoyId);
   const hasTemp = telemetry.tempC != null;
+  const hasDewpoint = telemetry.dewpointC != null;
   const aqReadout = formatAqTelemetry(telemetry);
   const accumReadout = formatAccumTelemetry(telemetry, units);
 
-  // In default mode, show telemetry when hovering active precipitation OR when Wind / Isobars / Temp / Waves / Buoy / AQI / Accum is active
+  // In default mode, show telemetry when hovering active precipitation OR when Wind / Isobars / Temp / Dew Pt / Waves / Buoy / AQI / Accum is active
   if (
     !proMode &&
     telemetry.compositeDbz == null &&
@@ -85,6 +87,7 @@ export function TelemetryBar({
     !hasWaves &&
     !hasBuoy &&
     !hasTemp &&
+    !hasDewpoint &&
     !aqReadout &&
     !accumReadout
   ) {
@@ -127,6 +130,9 @@ export function TelemetryBar({
 
   const pressureReadout = hasPressure ? formatPressure(telemetry.pressureHpa!, units) : null;
   const tempReadout = hasTemp ? `Temp ${formatTempWithUnit(telemetry.tempC!, units)}` : null;
+  const dewpointReadout = hasDewpoint
+    ? `Dew Pt ${formatTempWithUnit(telemetry.dewpointC!, units)} · ${describeDewpointComfort(telemetry.dewpointC!).label}`
+    : null;
 
   const buoyReadout = hasBuoy
     ? (() => {
@@ -189,6 +195,7 @@ export function TelemetryBar({
         <span>Beam {beamStr} AGL</span>
         {windReadout && <span className="tel-wind">{windReadout}</span>}
         {tempReadout && <span className="tel-temp">{tempReadout}</span>}
+        {dewpointReadout && <span className="tel-buoy">{dewpointReadout}</span>}
         {aqReadout && <span className="tel-aq">{aqReadout}</span>}
         {accumReadout && <span className="tel-waves">{accumReadout}</span>}
         {buoyReadout && <span className="tel-buoy">{buoyReadout}</span>}
@@ -257,6 +264,14 @@ export function TelemetryBar({
           title="2 m Surface Air Temperature (Open-Meteo high-resolution local model)"
         >
           {tempReadout}
+        </span>
+      )}
+      {dewpointReadout && (
+        <span
+          className="tel-buoy"
+          title="2 m Surface Dew Point & human comfort tier (Open-Meteo high-resolution local model)"
+        >
+          {dewpointReadout}
         </span>
       )}
       {aqReadout && (
