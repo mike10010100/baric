@@ -1065,5 +1065,20 @@ describe('tripCorridor — route fetching, sampling, fallback, hazard classifica
     );
     expect(partialEval.recommendation).not.toBeNull();
     expect(partialEval.recommendation?.summary).toContain('to avoid the worst weather');
+
+    // Extended 7-day horizon (departing +60h out) flags isExtendedHorizon and scans up to +24h offsets
+    const longSlice = makeHourlySlice(startMs, 168, (h) =>
+      h >= 58 && h < 76
+        ? { precipMm: 5.5, snowfallCm: 4.0, precipProb: 90, weatherCode: 75, tempC: -4 }
+        : { precipMm: 0, snowfallCm: 0, precipProb: 10, weatherCode: 1, tempC: -2 },
+    );
+    const extendedEval = evaluateTripCorridor(
+      makeRawCorridor([longSlice, longSlice], { durationSec: 3600 }),
+      startMs + 60 * 3600_000,
+      [],
+      'imperial',
+    );
+    expect(extendedEval.isExtendedHorizon).toBe(true);
+    expect(extendedEval.recommendation?.bestOffsetHours).toBe(18);
   });
 });

@@ -724,6 +724,9 @@ function AirQualitySettingRow(props: {
 
 const ACCUM_MODE_LABELS: Record<PrecipAccumMode, string> = {
   off: 'Off',
+  snowFcst: '72h Snow Fcst',
+  iceFcst: '72h Ice Fcst',
+  qpfFcst: '72h QPF',
   qpe24: '24h Rain',
   qpe72: '72h Rain',
   snow: 'Snow Depth',
@@ -734,16 +737,19 @@ function PrecipAccumSettingRow(props: {
   onCyclePrecipAccum: () => void;
 }) {
   const { precipAccumMode, onCyclePrecipAccum } = props;
-  const Icon = precipAccumMode === 'snow' ? Snowflake : CloudRain;
+  const Icon =
+    precipAccumMode === 'snow' || precipAccumMode === 'snowFcst' || precipAccumMode === 'iceFcst'
+      ? Snowflake
+      : CloudRain;
   return (
     <div className="setting-label-row">
-      <span className="setting-label">Rain Totals &amp; Snow</span>
+      <span className="setting-label">Snow, Ice &amp; Rain Maps</span>
       <button
         type="button"
         className={`chip-toggle is-waves ${precipAccumMode !== 'off' ? 'is-on' : ''}`}
         onClick={onCyclePrecipAccum}
         aria-pressed={precipAccumMode !== 'off'}
-        title="Cycle 24h Rainfall (QPE), 72h Rainfall (QPE), Ground Snow Depth (NOHRSC + Global), or Off (R)"
+        title="Cycle 72h Snow Forecast (NDFD), 72h Ice Forecast (NDFD), 72h Precip Forecast (WPC QPF), Past 24h/72h Rain, Ground Snow Depth, or Off (R)"
       >
         <Icon size={12} aria-hidden="true" style={{ marginRight: 4, verticalAlign: -1 }} />
         {ACCUM_MODE_LABELS[precipAccumMode]}

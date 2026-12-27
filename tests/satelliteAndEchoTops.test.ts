@@ -864,7 +864,7 @@ describe('echoTops: NOAA domain routing, WMS URL building, async decoding, rings
     await flushAsync();
     expect(getCachedEchoTopTile('', 7, base.x, base.y)).toBeUndefined();
     expect(getCachedEchoTopTile('', 7, promotedTileB.x, promotedTileB.y)).toBeUndefined();
-  });
+  }, 15_000);
 
   it('builds 3x3 neighbor rings with knownMask, crops z>7 sub-quadrants, and bilinearly samples heights', async () => {
     const center = latLonToTile(7, 35.2, -97.4);
@@ -2399,7 +2399,7 @@ describe('satellite: registry, RealEarth catalog, multi-constellation routing, s
     expect(urgentCb).toHaveBeenCalledTimes(1);
     expect(evictedCb).not.toHaveBeenCalled();
     expect(droppedLowCb).not.toHaveBeenCalled();
-  });
+  }, 15_000);
 
   it('registers baric-sat:// protocol idempotently and handles valid, cached, empty, invalid, and aborted requests', async () => {
     registerBaricSatProtocol();

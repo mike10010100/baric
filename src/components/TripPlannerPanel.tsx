@@ -5,26 +5,32 @@ import {
   ChevronDown,
   ChevronUp,
   Clock,
+  CloudRain,
   Crosshair,
   Loader2,
   LocateFixed,
   Maximize2,
   Navigation,
   Route,
+  Snowflake,
   Sparkles,
   X,
 } from 'lucide-react';
 import { formatTripDistance, formatTripDuration, TIER_LABEL } from '../providers/tripCorridor';
 import { searchLocations } from '../providers/weather';
 import { formatTempDeg, formatWindSpeedKmh } from '../utils/units';
-import type {
-  RadarStation,
-  SearchResult,
-  TripCorridorEvaluation,
-  TripEndpoint,
-  TripWaypointForecast,
-  UnitPreferences,
-  WeatherAlertFeature,
+import {
+  isForecastAccumMode,
+  type ForecastAccumMode,
+  type ForecastAccumStep,
+  type PrecipAccumMode,
+  type RadarStation,
+  type SearchResult,
+  type TripCorridorEvaluation,
+  type TripEndpoint,
+  type TripWaypointForecast,
+  type UnitPreferences,
+  type WeatherAlertFeature,
 } from '../types/radar';
 
 export type TripPickSlot = 'origin' | 'destination' | null;
@@ -52,15 +58,28 @@ interface TripPlannerPanelProps {
   onFitRoute: () => void;
   onOpenAlert: (alert: WeatherAlertFeature) => void;
   onClose: () => void;
+  precipAccumMode?: PrecipAccumMode;
+  forecastAccumStep?: ForecastAccumStep;
+  onSelectForecastMap?: (mode: ForecastAccumMode | 'off') => void;
+  onChangeForecastStep?: (step: ForecastAccumStep) => void;
 }
 
 const DEPART_PRESETS = [
   { label: 'Now', hours: 0 },
-  { label: '+1h', hours: 1 },
   { label: '+2h', hours: 2 },
-  { label: '+4h', hours: 4 },
   { label: '+6h', hours: 6 },
   { label: '+12h', hours: 12 },
+  { label: '+24h', hours: 24 },
+  { label: '+48h', hours: 48 },
+  { label: '+72h', hours: 72 },
+];
+
+const MAX_DEPART_OFFSET_HOURS = 144;
+
+const TRIP_FORECAST_MAP_OPTIONS: Array<{ id: ForecastAccumMode; label: string }> = [
+  { id: 'snowFcst', label: 'Snow' },
+  { id: 'iceFcst', label: 'Ice' },
+  { id: 'qpfFcst', label: 'Precip' },
 ];
 
 function fmtTemp(c: number, units: UnitPreferences): string {
@@ -86,7 +105,11 @@ function fmtDepartBadge(offsetHours: number, departMs: number): string {
   const timeStr = fmtClock(departMs);
   if (sameDay) return `${timeStr} (+${offsetHours}h)`;
   const dayStr = dt.toLocaleDateString(undefined, { weekday: 'short' });
-  return `${dayStr} ${timeStr}`;
+  const leadStr =
+    offsetHours >= 48
+      ? `+${(offsetHours / 24).toFixed(offsetHours % 24 === 0 ? 0 : 1)}d`
+      : `+${offsetHours}h`;
+  return `${dayStr} ${timeStr} (${leadStr})`;
 }
 
 export function TripPlannerPanel(props: TripPlannerPanelProps) {
@@ -113,6 +136,10 @@ export function TripPlannerPanel(props: TripPlannerPanelProps) {
     onFitRoute,
     onOpenAlert,
     onClose,
+    precipAccumMode = 'off',
+    forecastAccumStep = 'total',
+    onSelectForecastMap,
+    onChangeForecastStep,
   } = props;
 
   const [expanded, setExpanded] = useState(false);
@@ -433,20 +460,86 @@ export function TripPlannerPanel(props: TripPlannerPanelProps) {
           <input
             type="range"
             min={0}
-            max={36}
-            step={0.5}
-            value={departOffsetHours}
+            max={MAX_DEPART_OFFSET_HOURS}
+            step={1}
+            value={Math.min(MAX_DEPART_OFFSET_HOURS, departOffsetHours)}
             aria-label="Departure time offset in hours"
             className="trip-depart-slider"
             onChange={(e) => onChangeDepartOffsetHours(Number(e.target.value))}
           />
+          {departOffsetHours > 48 && (
+            <div className="trip-horizon-note">
+              Days 3–6 synoptic rough plan · verify closer to departure
+            </div>
+          )}
         </div>
+
+        {/* Integrated 72h / 6h Forecast Snow, Ice & QPF Map Overlay Strip */}
+        {onSelectForecastMap && (
+          <div
+            className="trip-fcst-map-card"
+            role="group"
+            aria-label="72-hour forecast map overlays"
+          >
+            <div className="trip-fcst-map-head">
+              <span className="trip-depart-lbl">
+                {precipAccumMode === 'qpfFcst' ? (
+                  <CloudRain size={12} className="accent" aria-hidden="true" />
+                ) : (
+                  <Snowflake size={12} className="accent" aria-hidden="true" />
+                )}
+                <span>72h Map Overlay</span>
+              </span>
+              {isForecastAccumMode(precipAccumMode) && onChangeForecastStep && (
+                <div className="trip-fcst-step-toggle">
+                  <button
+                    type="button"
+                    className={`trip-preset-btn ${forecastAccumStep === 'total' ? 'is-active' : ''}`}
+                    aria-pressed={forecastAccumStep === 'total'}
+                    onClick={() => onChangeForecastStep('total')}
+                  >
+                    72h Total
+                  </button>
+                  <button
+                    type="button"
+                    className={`trip-preset-btn ${typeof forecastAccumStep === 'number' ? 'is-active' : ''}`}
+                    aria-pressed={typeof forecastAccumStep === 'number'}
+                    onClick={() =>
+                      onChangeForecastStep(
+                        Math.min(66, Math.floor(Math.max(0, departOffsetHours) / 6) * 6),
+                      )
+                    }
+                    title="Show the 6-hour forecast window matching your departure time"
+                  >
+                    6h @ Depart
+                  </button>
+                </div>
+              )}
+            </div>
+            <div className="trip-preset-row">
+              {TRIP_FORECAST_MAP_OPTIONS.map((opt) => {
+                const isOn = precipAccumMode === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    className={`trip-preset-btn ${isOn ? 'is-active' : ''}`}
+                    aria-pressed={isOn}
+                    onClick={() => onSelectForecastMap(isOn ? 'off' : opt.id)}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
         {/* Loading / Error / Empty States */}
         {loading && (
           <div className="drawer-loading">
             <Loader2 size={16} className="spin" aria-hidden="true" />
-            <span>Routing corridor &amp; fetching 48h time-shifted weather…</span>
+            <span>Routing corridor &amp; fetching 7-day time-shifted weather…</span>
           </div>
         )}
 
@@ -497,7 +590,10 @@ export function TripPlannerPanel(props: TripPlannerPanelProps) {
                   className="trip-opt-btn"
                   onClick={() =>
                     onChangeDepartOffsetHours(
-                      Math.min(36, departOffsetHours + evaluation.recommendation!.bestOffsetHours),
+                      Math.min(
+                        MAX_DEPART_OFFSET_HOURS,
+                        departOffsetHours + evaluation.recommendation!.bestOffsetHours,
+                      ),
                     )
                   }
                 >
@@ -570,8 +666,8 @@ export function TripPlannerPanel(props: TripPlannerPanelProps) {
                     <button
                       type="button"
                       className="trip-wp-inspect-btn"
-                      aria-label={`Inspect full weather and sounding at ${wp.label}`}
-                      title="Open full local weather & sounding"
+                      aria-label={`Inspect full 10-day weather and sounding at ${wp.label}`}
+                      title="Open full 10-day forecast & sounding"
                       onClick={() => onInspectWaypointWeather(wp)}
                     >
                       →
@@ -585,7 +681,9 @@ export function TripPlannerPanel(props: TripPlannerPanelProps) {
               {evaluation.isEstimatedFallback
                 ? 'Estimated great-circle corridor · '
                 : 'Driving route via OSRM · '}
-              Time-shifted 48h Open-Meteo hourly + 925/850 hPa warm-nose ice physics.
+              {evaluation.isExtendedHorizon
+                ? '7-day Open-Meteo synoptic corridor · verify timing closer to departure.'
+                : 'Time-shifted 7-day Open-Meteo hourly + 925/850 hPa warm-nose ice physics.'}
             </p>
           </>
         )}

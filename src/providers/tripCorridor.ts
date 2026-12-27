@@ -1,5 +1,6 @@
 import { fetchWithTimeout, safeParseJson } from '../utils/fetchWithTimeout';
 import { findAlertsAtPoint } from './alerts';
+import { isOpenMeteoCoolingDown, recordOpenMeteoThrottle } from './openMeteoCooldown';
 import { describeWmoCode } from './weather';
 import { resolveUnitPreferences } from '../utils/units';
 import type {
@@ -240,7 +241,7 @@ function sampleWaypointsAlongGeometry(
 
 /**
  * Fetches real highway driving geometry (OSRM public router with great-circle fallback)
- * AND 48 hours of hourly forecasts for all route waypoints in ONE single Open-Meteo batch call.
+ * AND 7 days (168h) of hourly forecasts for all route waypoints in ONE single Open-Meteo batch call.
  */
 export async function fetchTripCorridor(
   origin: TripEndpoint,
@@ -345,16 +346,22 @@ export async function fetchTripCorridor(
     destination.label,
   );
 
-  // 3. Single batched Open-Meteo call for ALL waypoints simultaneously (48h UTC hourly forecast)
+  // 3. Single batched Open-Meteo call for ALL waypoints simultaneously (7-day / 168h UTC hourly forecast)
+  if (isOpenMeteoCoolingDown('forecast')) {
+    throw new Error('Weather API is briefly rate-limited. Please retry in a moment.');
+  }
   const lats = rawWaypoints.map((w) => w.lat.toFixed(4)).join(',');
   const lons = rawWaypoints.map((w) => w.lon.toFixed(4)).join(',');
   const omUrl =
     `https://api.open-meteo.com/v1/forecast?latitude=${lats}&longitude=${lons}` +
     `&hourly=temperature_2m,precipitation_probability,precipitation,snowfall,weather_code,wind_speed_10m,wind_gusts_10m,visibility,temperature_925hPa,temperature_850hPa` +
-    `&forecast_hours=48&timezone=UTC`;
+    `&forecast_days=7&timezone=UTC`;
 
   const omRes = await fetchWithTimeout(omUrl, { signal }, 11_000);
   if (!omRes.ok) {
+    if (omRes.status === 429) {
+      recordOpenMeteoThrottle('forecast', 429, omRes.headers.get('Retry-After'));
+    }
     throw new Error('Unable to load weather forecast along this route right now.');
   }
   const omJson = await safeParseJson(omRes);
@@ -717,14 +724,15 @@ export function evaluateTripCorridor(
     headline = `${wp.conditionLabel} ${where} around ${when}`;
   }
 
-  // Smart Departure Time Optimizer (scan candidate departures within +12h, capped to 44h horizon)
+  // Smart Departure Time Optimizer (scan candidate departures within +12h, or +24h when planning >24h out)
   const currentScore = scoreCorridorAtDepartMs(raw, departMs);
   let recommendation: TripDepartureRecommendation | null = null;
   if (currentScore >= 22) {
     const maxHorizonMs =
-      (raw.waypoints[0]?.hourly.timesMs.at(-1) ?? nowMs + 48 * 3600_000) -
+      (raw.waypoints[0]?.hourly.timesMs.at(-1) ?? nowMs + 168 * 3600_000) -
       raw.totalDurationSec * 1000;
-    const candidateOffsets = [1, 2, 3, 4, 6, 8, 10, 12];
+    const isLongLead = departMs - nowMs >= 24 * 3600_000;
+    const candidateOffsets = isLongLead ? [2, 4, 6, 8, 12, 18, 24] : [1, 2, 3, 4, 6, 8, 10, 12];
     let bestOffset = 0;
     let bestDepartMs = departMs;
     let bestScore = currentScore;
@@ -757,6 +765,8 @@ export function evaluateTripCorridor(
     }
   }
 
+  const isExtendedHorizon = departMs - nowMs > 48 * 3600_000 || arrivalMs - nowMs > 48 * 3600_000;
+
   return {
     departMs,
     arrivalMs,
@@ -769,5 +779,6 @@ export function evaluateTripCorridor(
     segments,
     intersectingAlerts,
     recommendation,
+    isExtendedHorizon,
   };
 }

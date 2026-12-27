@@ -1,6 +1,11 @@
 import type * as maplibregl from 'maplibre-gl';
 import { QPE24_MAX_MM, QPE72_MAX_MM, SNOW_DEPTH_MAX_M } from '../providers/precipAccum';
-import type { PrecipAccumGrid, PrecipAccumMode, ResolvedTheme } from '../types/radar';
+import type {
+  ForecastAccumStep,
+  PrecipAccumGrid,
+  PrecipAccumMode,
+  ResolvedTheme,
+} from '../types/radar';
 import {
   buildProjectionVertexSource,
   buildUnitGridMesh,
@@ -58,7 +63,7 @@ uniform sampler2D u_accumTex;
 uniform vec4 u_gridBounds;
 uniform vec2 u_gridDims;
 uniform float u_isDark;
-uniform float u_isSnow;
+uniform float u_rampKind;
 
 const float PI = 3.141592653589793;
 
@@ -90,6 +95,18 @@ vec3 snowRamp(float t) {
   return mix(c4, c5, (t - 0.68) / 0.32);
 }
 
+vec3 iceRamp(float t) {
+  vec3 c0 = vec3(0.647, 0.953, 0.988); // #a5f3fc trace glaze
+  vec3 c1 = vec3(0.220, 0.741, 0.973); // #38bdf8 0.10-0.25"
+  vec3 c2 = vec3(0.910, 0.475, 0.976); // #e879f9 0.25-0.50" damaging glaze
+  vec3 c3 = vec3(0.851, 0.275, 0.937); // #d946ef 0.50-0.75"
+  vec3 c4 = vec3(0.616, 0.090, 0.302); // #9d174d >= 1.0" crippling ice
+  if (t < 0.15) return mix(c0, c1, t / 0.15);
+  if (t < 0.38) return mix(c1, c2, (t - 0.15) / 0.23);
+  if (t < 0.70) return mix(c2, c3, (t - 0.38) / 0.32);
+  return mix(c3, c4, (t - 0.70) / 0.30);
+}
+
 void main() {
   float lon = v_merc.x * 360.0 - 180.0;
   float gridMid = 0.5 * (u_gridBounds.x + u_gridBounds.z);
@@ -114,12 +131,14 @@ void main() {
     1.0
   );
 
-  float fade = u_isSnow > 0.5
+  float fade = u_rampKind > 0.5
     ? smoothstep(0.004, 0.025, norm)
     : smoothstep(0.003, 0.022, norm);
   if (fade <= 0.01) discard;
 
-  vec3 col = u_isSnow > 0.5 ? snowRamp(norm) : rainRamp(norm);
+  vec3 col = u_rampKind > 1.5
+    ? iceRamp(norm)
+    : (u_rampKind > 0.5 ? snowRamp(norm) : rainRamp(norm));
   float maxAlpha = mix(0.46, 0.56, u_isDark);
   float alpha = fade * mix(maxAlpha * 0.62, maxAlpha, sqrt(norm));
   fragColor = vec4(col * alpha, alpha);
@@ -137,7 +156,7 @@ interface AccumProgramBundle {
   uGridBounds: WebGLUniformLocation | null;
   uGridDims: WebGLUniformLocation | null;
   uIsDark: WebGLUniformLocation | null;
-  uIsSnow: WebGLUniformLocation | null;
+  uRampKind: WebGLUniformLocation | null;
 }
 
 function buildAccumProgramBundle(
@@ -171,7 +190,7 @@ function buildAccumProgramBundle(
     uGridBounds: gl.getUniformLocation(program, 'u_gridBounds'),
     uGridDims: gl.getUniformLocation(program, 'u_gridDims'),
     uIsDark: gl.getUniformLocation(program, 'u_isDark'),
-    uIsSnow: gl.getUniformLocation(program, 'u_isSnow'),
+    uRampKind: gl.getUniformLocation(program, 'u_rampKind'),
   };
 }
 
@@ -200,6 +219,7 @@ function bindVertexAttr(gl: WebGL2RenderingContext, bundle: AccumProgramBundle, 
 
 export interface PrecipAccumLayerConfig {
   mode: PrecipAccumMode;
+  step?: ForecastAccumStep;
   theme: ResolvedTheme;
   grid: PrecipAccumGrid | null;
 }
@@ -228,7 +248,11 @@ export class PrecipAccumLayer implements maplibregl.CustomLayerInterface {
 
   setConfig(next: PrecipAccumLayerConfig): void {
     const prev = this.config;
-    const changed = prev.mode !== next.mode || prev.theme !== next.theme || prev.grid !== next.grid;
+    const changed =
+      prev.mode !== next.mode ||
+      prev.step !== next.step ||
+      prev.theme !== next.theme ||
+      prev.grid !== next.grid;
     this.config = next;
     if (changed) {
       this.terrainTileRevision++;
@@ -315,18 +339,38 @@ export class PrecipAccumLayer implements maplibregl.CustomLayerInterface {
     return bundle;
   }
 
+  private resolveFieldAndMax(
+    grid: PrecipAccumGrid,
+    mode: Exclude<PrecipAccumMode, 'off'>,
+    step: ForecastAccumStep,
+  ): { field: Float32Array; maxVal: number } {
+    const is6h = typeof step === 'number';
+    switch (mode) {
+      case 'snow':
+        return { field: grid.snowDepthM, maxVal: SNOW_DEPTH_MAX_M };
+      case 'snowFcst':
+        return { field: grid.snowDepthM, maxVal: is6h ? 0.3048 : 0.9144 };
+      case 'iceFcst':
+        return { field: grid.rain72Mm, maxVal: is6h ? 12.7 : 25.4 };
+      case 'qpfFcst':
+        return { field: grid.rain24Mm, maxVal: is6h ? 50.8 : 152.4 };
+      case 'qpe24':
+        return { field: grid.rain24Mm, maxVal: QPE24_MAX_MM };
+      default:
+        return { field: grid.rain72Mm, maxVal: QPE72_MAX_MM };
+    }
+  }
+
   private ensureAccumTexture(gl: WebGL2RenderingContext): boolean {
     const grid = this.config.grid;
     const mode = this.config.mode;
+    const step = this.config.step ?? 'total';
     if (!grid || !this.accumTex || mode === 'off') return false;
 
-    const sig = `${grid.fetchedAtMs}|${mode}`;
+    const sig = `${grid.fetchedAtMs}|${mode}|${step}`;
     if (sig === this.uploadedSig) return true;
 
-    const field =
-      mode === 'snow' ? grid.snowDepthM : mode === 'qpe24' ? grid.rain24Mm : grid.rain72Mm;
-    const maxVal =
-      mode === 'snow' ? SNOW_DEPTH_MAX_M : mode === 'qpe24' ? QPE24_MAX_MM : QPE72_MAX_MM;
+    const { field, maxVal } = this.resolveFieldAndMax(grid, mode, step);
     const count = grid.rows * grid.cols;
     const rgba = new Uint8Array(count * 4);
 
@@ -372,7 +416,13 @@ export class PrecipAccumLayer implements maplibregl.CustomLayerInterface {
     }
     if (bundle.uGridDims) gl.uniform2f(bundle.uGridDims, grid.cols, grid.rows);
     if (bundle.uIsDark) gl.uniform1f(bundle.uIsDark, this.config.theme === 'dark' ? 1.0 : 0.0);
-    if (bundle.uIsSnow) gl.uniform1f(bundle.uIsSnow, this.config.mode === 'snow' ? 1.0 : 0.0);
+    const rampKind =
+      this.config.mode === 'iceFcst'
+        ? 2.0
+        : this.config.mode === 'snow' || this.config.mode === 'snowFcst'
+          ? 1.0
+          : 0.0;
+    if (bundle.uRampKind) gl.uniform1f(bundle.uRampKind, rampKind);
   }
 
   render(gl: WebGL2RenderingContext, args: maplibregl.CustomRenderMethodInput): void {

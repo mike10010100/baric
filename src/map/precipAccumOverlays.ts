@@ -21,8 +21,14 @@ import {
 
 const EMPTY_FC: GeoJSON.FeatureCollection = { type: 'FeatureCollection', features: [] };
 
+type ObservedAccumMode = 'qpe24' | 'qpe72' | 'snow';
+
+function isObservedAccumMode(mode: PrecipAccumMode): mode is ObservedAccumMode {
+  return mode === 'qpe24' || mode === 'qpe72' || mode === 'snow';
+}
+
 const US_RASTER_SPECS: Record<
-  Exclude<PrecipAccumMode, 'off'>,
+  ObservedAccumMode,
   { sourceId: string; layerId: string; url: string; opacity: number; kind: 'raster' | 'image' }
 > = {
   qpe24: {
@@ -55,7 +61,7 @@ function findFirstSymbolId(map: maplibregl.Map, fallback?: string): string | und
 
 function ensureUsRasterLayer(
   map: maplibregl.Map,
-  mode: Exclude<PrecipAccumMode, 'off'>,
+  mode: ObservedAccumMode,
   beforeId: string | undefined,
 ): void {
   const spec = US_RASTER_SPECS[mode];
@@ -129,7 +135,7 @@ export function applyPrecipAccumOverlaysToMap(
   const beforeAlerts = map.getLayer(ALERTS_FILL) ? ALERTS_FILL : undefined;
   const beforeSymbol = findFirstSymbolId(map, beforeAlerts);
 
-  if (mode !== 'off') {
+  if (isObservedAccumMode(mode)) {
     ensureUsRasterLayer(map, mode, beforeSymbol);
     ensureAccumLabelsLayer(map, theme, beforeSymbol);
   }
@@ -141,10 +147,14 @@ export function applyPrecipAccumOverlaysToMap(
     }
   }
 
-  const hasLabels = Boolean(mode !== 'off' && labelsGeoJson && labelsGeoJson.features.length > 0);
-  const src = map.getSource<maplibregl.GeoJSONSource>(ACCUM_LABELS_SOURCE);
-  if (src) void src.setData(hasLabels && labelsGeoJson ? labelsGeoJson : EMPTY_FC);
-  if (map.getLayer(ACCUM_LABELS_LAYER)) {
-    map.setLayoutProperty(ACCUM_LABELS_LAYER, 'visibility', hasLabels ? 'visible' : 'none');
+  if (mode === 'off' || isObservedAccumMode(mode)) {
+    const hasLabels = Boolean(
+      isObservedAccumMode(mode) && labelsGeoJson && labelsGeoJson.features.length > 0,
+    );
+    const src = map.getSource<maplibregl.GeoJSONSource>(ACCUM_LABELS_SOURCE);
+    if (src) void src.setData(hasLabels && labelsGeoJson ? labelsGeoJson : EMPTY_FC);
+    if (map.getLayer(ACCUM_LABELS_LAYER)) {
+      map.setLayoutProperty(ACCUM_LABELS_LAYER, 'visibility', hasLabels ? 'visible' : 'none');
+    }
   }
 }

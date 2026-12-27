@@ -10,6 +10,8 @@ import {
 } from 'react';
 import {
   Activity,
+  ChevronLeft,
+  ChevronRight,
   CloudRain,
   Compass,
   Droplets,
@@ -45,15 +47,17 @@ import {
 } from './providers/overlayMeta';
 import { fetchJmaTargetTimes, fetchRainViewerFrames } from './providers/registry';
 import { setSharedStormTracks } from './providers/steeringFlow';
-import type {
-  AirQualityMode,
-  CompositeMode,
-  CursorTelemetry,
-  Level2Volume,
-  MetarObservation,
-  OverlayState,
-  PaletteId,
-  PrecipAccumMode,
+import {
+  isForecastAccumMode,
+  type AirQualityMode,
+  type CompositeMode,
+  type CursorTelemetry,
+  type ForecastAccumStep,
+  type Level2Volume,
+  type MetarObservation,
+  type OverlayState,
+  type PaletteId,
+  type PrecipAccumMode,
   RadarStation,
   RegionPreset,
   SatelliteMode,
@@ -406,62 +410,186 @@ const QPE_LEGEND_GRADIENT =
   'linear-gradient(to right, #10b981 0%, #06b6d4 18%, #2563eb 40%, #7c3aed 65%, #db2777 85%, #f97316 100%)';
 const SNOW_LEGEND_GRADIENT =
   'linear-gradient(to right, #bae6fd 0%, #38bdf8 16%, #3b82f6 35%, #6366f1 58%, #a855f7 80%, #ec4899 100%)';
+const ICE_LEGEND_GRADIENT =
+  'linear-gradient(to right, #a5f3fc 0%, #38bdf8 22%, #e879f9 48%, #d946ef 74%, #9d174d 100%)';
 
-const ACCUM_PILL_OPTIONS: Array<[Exclude<PrecipAccumMode, 'off'>, string]> = [
+const OBSERVED_ACCUM_OPTIONS: Array<[Exclude<PrecipAccumMode, 'off'>, string]> = [
   ['qpe24', '24h'],
   ['qpe72', '72h'],
-  ['snow', 'Snow'],
+  ['snow', 'Depth'],
 ];
+
+const FORECAST_ACCUM_OPTIONS: Array<[Exclude<PrecipAccumMode, 'off'>, string]> = [
+  ['snowFcst', 'Snow'],
+  ['iceFcst', 'Ice'],
+  ['qpfFcst', 'QPF'],
+];
+
+const ACCUM_TICKS_IMP: Record<
+  Exclude<PrecipAccumMode, 'off'>,
+  { total: string[]; step6h?: string[] }
+> = {
+  snowFcst: {
+    total: ['1"', '3"', '6"', '12"', '24"+'],
+    step6h: ['1"', '3"', '6"', '12"+'],
+  },
+  iceFcst: {
+    total: ['0.1"', '0.25"', '0.5"', '1"+'],
+    step6h: ['0.05"', '0.1"', '0.25"', '0.5"+'],
+  },
+  qpfFcst: {
+    total: ['0.25"', '1"', '2"', '4"', '6"+'],
+    step6h: ['0.1"', '0.5"', '1"', '2"+'],
+  },
+  snow: { total: ['1"', '6"', '18"', '36"', '72"+'] },
+  qpe72: { total: ['0.1"', '1"', '3"', '6"', '10"+'] },
+  qpe24: { total: ['0.1"', '0.5"', '1.5"', '3"', '6"+'] },
+};
+
+const ACCUM_TICKS_METRIC: Record<
+  Exclude<PrecipAccumMode, 'off'>,
+  { total: string[]; step6h?: string[] }
+> = {
+  snowFcst: {
+    total: ['2', '8', '15', '30', '60+ cm'],
+    step6h: ['2', '8', '15', '30+ cm'],
+  },
+  iceFcst: {
+    total: ['2', '6', '13', '25+ mm'],
+    step6h: ['1', '3', '6', '13+ mm'],
+  },
+  qpfFcst: {
+    total: ['6', '25', '50', '100', '150+ mm'],
+    step6h: ['2', '12', '25', '50+ mm'],
+  },
+  snow: { total: ['2', '15', '45', '90', '180+ cm'] },
+  qpe72: { total: ['2', '25', '75', '150', '250+ mm'] },
+  qpe24: { total: ['2', '15', '40', '75', '150+ mm'] },
+};
 
 function resolveAccumTicks(
   mode: Exclude<PrecipAccumMode, 'off'>,
+  step: ForecastAccumStep,
   units: UnitPreferences,
 ): string[] {
-  const imp = units.distance === 'mi';
+  const table = units.distance === 'mi' ? ACCUM_TICKS_IMP : ACCUM_TICKS_METRIC;
+  const entry = table[mode];
+  return typeof step === 'number' && entry.step6h ? entry.step6h : entry.total;
+}
+
+function resolveAccumMeta(
+  mode: Exclude<PrecipAccumMode, 'off'>,
+  step: ForecastAccumStep,
+): { title: string; gradient: string; isSnowOrIce: boolean } {
+  const winTag = step === 'total' ? '72h' : `+${step}–${step + 6}h`;
+  if (mode === 'snowFcst') {
+    return { title: `Snow Fcst · ${winTag}`, gradient: SNOW_LEGEND_GRADIENT, isSnowOrIce: true };
+  }
+  if (mode === 'iceFcst') {
+    return { title: `Ice Fcst · ${winTag}`, gradient: ICE_LEGEND_GRADIENT, isSnowOrIce: true };
+  }
+  if (mode === 'qpfFcst') {
+    return { title: `QPF Fcst · ${winTag}`, gradient: QPE_LEGEND_GRADIENT, isSnowOrIce: false };
+  }
   if (mode === 'snow') {
-    return imp ? ['1"', '6"', '18"', '36"', '72"+'] : ['2', '15', '45', '90', '180+ cm'];
+    return { title: 'Snow Depth', gradient: SNOW_LEGEND_GRADIENT, isSnowOrIce: true };
   }
-  if (mode === 'qpe72') {
-    return imp ? ['0.1"', '1"', '3"', '6"', '10"+'] : ['2', '25', '75', '150', '250+ mm'];
-  }
-  return imp ? ['0.1"', '0.5"', '1.5"', '3"', '6"+'] : ['2', '15', '40', '75', '150+ mm'];
+  return {
+    title: mode === 'qpe72' ? '72h Rain' : '24h Rain',
+    gradient: QPE_LEGEND_GRADIENT,
+    isSnowOrIce: false,
+  };
+}
+
+function ForecastStepButtons({
+  step,
+  onChangeStep,
+}: {
+  step: ForecastAccumStep;
+  onChangeStep: (next: ForecastAccumStep) => void;
+}) {
+  const isTotal = step === 'total';
+  const curStep = typeof step === 'number' ? step : 0;
+  return (
+    <>
+      <button
+        type="button"
+        className={`overlay-pill-mode-btn${isTotal ? ' is-current' : ''}`}
+        onClick={() => onChangeStep('total')}
+        aria-pressed={isTotal}
+        title="72-hour storm total forecast"
+      >
+        72h
+      </button>
+      <button
+        type="button"
+        className="overlay-pill-mode-btn"
+        onClick={() => onChangeStep(isTotal ? 66 : Math.max(0, curStep - 6))}
+        disabled={!isTotal && curStep <= 0}
+        aria-label="Previous 6-hour forecast window"
+        title="Previous 6-hour forecast step"
+      >
+        <ChevronLeft size={11} aria-hidden="true" />
+      </button>
+      <button
+        type="button"
+        className={`overlay-pill-mode-btn${!isTotal ? ' is-current' : ''}`}
+        onClick={() => onChangeStep(isTotal ? 0 : curStep)}
+        aria-pressed={!isTotal}
+        title="Step through 6-hour forecast slices (0–72h)"
+      >
+        {isTotal ? '6h' : `+${curStep}–${curStep + 6}h`}
+      </button>
+      <button
+        type="button"
+        className="overlay-pill-mode-btn"
+        onClick={() => onChangeStep(isTotal ? 0 : Math.min(66, curStep + 6))}
+        disabled={!isTotal && curStep >= 66}
+        aria-label="Next 6-hour forecast window"
+        title="Next 6-hour forecast step"
+      >
+        <ChevronRight size={11} aria-hidden="true" />
+      </button>
+    </>
+  );
 }
 
 function PrecipAccumLegendPill({
   mode,
+  step,
   units,
   onSelectMode,
+  onChangeStep,
   onHide,
 }: {
   mode: Exclude<PrecipAccumMode, 'off'>;
+  step: ForecastAccumStep;
   units: UnitPreferences;
   onSelectMode: (m: Exclude<PrecipAccumMode, 'off'>) => void;
+  onChangeStep: (s: ForecastAccumStep) => void;
   onHide: () => void;
 }) {
-  const isSnow = mode === 'snow';
-  const title = isSnow ? 'Snow Depth' : mode === 'qpe72' ? '72h Rain' : '24h Rain';
-  const ticks = resolveAccumTicks(mode, units);
+  const isFcst = isForecastAccumMode(mode);
+  const { title, gradient, isSnowOrIce } = resolveAccumMeta(mode, step);
+  const ticks = resolveAccumTicks(mode, step, units);
+  const options = isFcst ? FORECAST_ACCUM_OPTIONS : OBSERVED_ACCUM_OPTIONS;
   return (
     <div className="active-overlay-pill glass-pill is-waves" aria-label={`${title} color scale`}>
-      {isSnow ? (
+      {isSnowOrIce ? (
         <Snowflake size={12} aria-hidden="true" />
       ) : (
         <CloudRain size={12} aria-hidden="true" />
       )}
       <span className="wave-legend-title">{title}</span>
       <div className="wave-legend-scale">
-        <span
-          className="wave-legend-bar"
-          style={{ background: isSnow ? SNOW_LEGEND_GRADIENT : QPE_LEGEND_GRADIENT }}
-          aria-hidden="true"
-        />
+        <span className="wave-legend-bar" style={{ background: gradient }} aria-hidden="true" />
         <span className="wave-legend-ticks">
           {ticks.map((t) => (
             <span key={t}>{t}</span>
           ))}
         </span>
       </div>
-      {ACCUM_PILL_OPTIONS.map(([id, lbl]) => (
+      {options.map(([id, lbl]) => (
         <button
           key={id}
           type="button"
@@ -472,12 +600,25 @@ function PrecipAccumLegendPill({
           {lbl}
         </button>
       ))}
+      {isFcst && <ForecastStepButtons step={step} onChangeStep={onChangeStep} />}
+      <button
+        type="button"
+        className="overlay-pill-mode-btn"
+        onClick={() => onSelectMode(isFcst ? 'qpe24' : 'snowFcst')}
+        title={
+          isFcst
+            ? 'Switch to observed past rain & snow depth'
+            : 'Switch to 72h snow, ice & precip forecast maps'
+        }
+      >
+        {isFcst ? 'Past' : 'Fcst'}
+      </button>
       <button
         type="button"
         className="overlay-pill-close"
         onClick={onHide}
-        aria-label="Hide Rainfall Totals and Snow Depth overlay"
-        title="Hide Rain / Snow Accum (R)"
+        aria-label="Hide Snow, Ice and Rain Totals overlay"
+        title="Hide Snow / Ice / Rain overlay (R)"
       >
         <X size={11} aria-hidden="true" />
       </button>
@@ -644,6 +785,7 @@ function ActiveOverlayPills({
   metarsEnabled,
   airQualityMode,
   precipAccumMode,
+  forecastAccumStep,
   tropicalEnabled,
   tropicalBundle,
   units,
@@ -657,6 +799,7 @@ function ActiveOverlayPills({
   onSwapAirQuality,
   onHideAirQuality,
   onSelectPrecipAccum,
+  onChangeForecastAccumStep,
   onHidePrecipAccum,
   onSelectTropicalCyclone,
   onHideTropical,
@@ -670,6 +813,7 @@ function ActiveOverlayPills({
   metarsEnabled: boolean;
   airQualityMode: AirQualityMode;
   precipAccumMode: PrecipAccumMode;
+  forecastAccumStep: ForecastAccumStep;
   tropicalEnabled: boolean;
   tropicalBundle: TropicalCyclonesBundle | null;
   units: UnitPreferences;
@@ -683,6 +827,7 @@ function ActiveOverlayPills({
   onSwapAirQuality: () => void;
   onHideAirQuality: () => void;
   onSelectPrecipAccum: (m: Exclude<PrecipAccumMode, 'off'>) => void;
+  onChangeForecastAccumStep: (s: ForecastAccumStep) => void;
   onHidePrecipAccum: () => void;
   onSelectTropicalCyclone: (storm: TropicalCyclone) => void;
   onHideTropical: () => void;
@@ -771,8 +916,10 @@ function ActiveOverlayPills({
       {precipAccumMode !== 'off' && (
         <PrecipAccumLegendPill
           mode={precipAccumMode}
+          step={forecastAccumStep}
           units={units}
           onSelectMode={onSelectPrecipAccum}
+          onChangeStep={onChangeForecastAccumStep}
           onHide={onHidePrecipAccum}
         />
       )}
@@ -876,6 +1023,9 @@ export default function App() {
   );
   const [precipAccumMode, setPrecipAccumMode] = useState<PrecipAccumMode>(
     () => initialUrl.precipAccumMode ?? 'off',
+  );
+  const [forecastAccumStep, setForecastAccumStep] = useState<ForecastAccumStep>(
+    () => initialUrl.forecastAccumStep ?? 'total',
   );
   const [tropicalEnabled, setTropicalEnabled] = useState<boolean>(
     () => initialUrl.tropicalEnabled ?? false,
@@ -1217,6 +1367,7 @@ export default function App() {
       metarsEnabled,
       airQualityMode,
       precipAccumMode,
+      forecastAccumStep,
       tropicalEnabled,
       tempEnabled,
       tempField,
@@ -1257,6 +1408,7 @@ export default function App() {
       metarsEnabled,
       airQualityMode,
       precipAccumMode,
+      forecastAccumStep,
       tropicalEnabled,
       tempEnabled,
       tempField,
@@ -1360,10 +1512,27 @@ export default function App() {
   }, []);
 
   const handleCyclePrecipAccum = useCallback(() => {
-    setPrecipAccumMode((cur) =>
-      cur === 'off' ? 'qpe24' : cur === 'qpe24' ? 'qpe72' : cur === 'qpe72' ? 'snow' : 'off',
-    );
+    const order: PrecipAccumMode[] = [
+      'off',
+      'snowFcst',
+      'iceFcst',
+      'qpfFcst',
+      'qpe24',
+      'qpe72',
+      'snow',
+    ];
+    setPrecipAccumMode((cur) => order[(order.indexOf(cur) + 1) % order.length]);
   }, []);
+
+  const handleChangeTripDepartOffsetHours = useCallback(
+    (hours: number) => {
+      tripClip.setTripDepartOffsetHours(hours);
+      if (isForecastAccumMode(precipAccumMode) && typeof forecastAccumStep === 'number') {
+        setForecastAccumStep(Math.min(66, Math.floor(Math.max(0, hours) / 6) * 6));
+      }
+    },
+    [tripClip, precipAccumMode, forecastAccumStep],
+  );
 
   const handleToggleTropical = useCallback(() => {
     setTropicalEnabled((v) => {
@@ -1806,6 +1975,7 @@ export default function App() {
             metarsEnabled={metarsEnabled}
             airQualityMode={airQualityMode}
             precipAccumMode={precipAccumMode}
+            forecastAccumStep={forecastAccumStep}
             tropicalEnabled={tropicalEnabled}
             tropicalBundle={tropicalBundle}
             tempEnabled={tempEnabled}
@@ -1939,6 +2109,7 @@ export default function App() {
           metarsEnabled={metarsEnabled}
           airQualityMode={airQualityMode}
           precipAccumMode={precipAccumMode}
+          forecastAccumStep={forecastAccumStep}
           tropicalEnabled={tropicalEnabled}
           tropicalBundle={tropicalBundle}
           units={themePrefs.units}
@@ -1952,6 +2123,7 @@ export default function App() {
           onSwapAirQuality={() => setAirQualityMode((m) => (m === 'aqi' ? 'uv' : 'aqi'))}
           onHideAirQuality={() => setAirQualityMode('off')}
           onSelectPrecipAccum={setPrecipAccumMode}
+          onChangeForecastAccumStep={setForecastAccumStep}
           onHidePrecipAccum={() => setPrecipAccumMode('off')}
           onSelectTropicalCyclone={handleFocusTropicalCyclone}
           onHideTropical={() => {
@@ -2161,7 +2333,7 @@ export default function App() {
             onChangeDestination={tripClip.setTripDestination}
             onSwapEndpoints={tripClip.handleSwapTripEndpoints}
             onChangePickingSlot={tripClip.setTripPickingSlot}
-            onChangeDepartOffsetHours={tripClip.setTripDepartOffsetHours}
+            onChangeDepartOffsetHours={handleChangeTripDepartOffsetHours}
             onSelectWaypoint={tripClip.handleSelectTripWaypoint}
             onInspectWaypointWeather={tripClip.handleInspectTripWaypointWeather}
             onFitRoute={() => {
@@ -2169,6 +2341,10 @@ export default function App() {
             }}
             onOpenAlert={setActiveAlert}
             onClose={tripClip.handleCloseTrip}
+            precipAccumMode={precipAccumMode}
+            forecastAccumStep={forecastAccumStep}
+            onSelectForecastMap={setPrecipAccumMode}
+            onChangeForecastStep={setForecastAccumStep}
           />
         </LazyPanel>
 

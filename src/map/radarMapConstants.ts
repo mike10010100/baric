@@ -9,6 +9,7 @@ import type {
   CompositeMode,
   CrossSectionBaseline,
   CursorTelemetry,
+  ForecastAccumStep,
   Level2Volume,
   MeasurePoint,
   MetarObservation,
@@ -76,6 +77,7 @@ export interface RadarMapProps {
   metarsEnabled?: boolean;
   airQualityMode?: AirQualityMode;
   precipAccumMode?: PrecipAccumMode;
+  forecastAccumStep?: ForecastAccumStep;
   tropicalEnabled?: boolean;
   tropicalBundle?: TropicalCyclonesBundle | null;
   wavesEnabled: boolean;
@@ -234,6 +236,11 @@ export const ACCUM_US_72H_SOURCE = 'baric-accum-us-72h-src';
 export const ACCUM_US_72H_LAYER = 'baric-accum-us-72h-layer';
 export const ACCUM_US_SNOW_SOURCE = 'baric-accum-us-snow-src';
 export const ACCUM_US_SNOW_LAYER = 'baric-accum-us-snow-layer';
+export const FORECAST_NDFD_SOURCE = 'baric-fcst-ndfd-src';
+export const FORECAST_NDFD_FILL = 'baric-fcst-ndfd-fill';
+export const FORECAST_NDFD_LINE = 'baric-fcst-ndfd-line';
+export const FORECAST_WPC_QPF_SOURCE = 'baric-fcst-wpc-qpf-src';
+export const FORECAST_WPC_QPF_LAYER = 'baric-fcst-wpc-qpf-layer';
 export const ACCUM_LABELS_SOURCE = 'baric-accum-labels-src';
 export const ACCUM_LABELS_LAYER = 'baric-accum-labels-layer';
 export const TROPICAL_OUTLOOK_SOURCE = 'baric-tropical-outlook-src';

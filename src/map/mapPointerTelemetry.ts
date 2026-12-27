@@ -6,28 +6,32 @@ import type * as MarineModule from '../providers/marine';
 import { sampleSteeringVectorAt } from '../providers/steeringFlow';
 import type * as TemperatureModule from '../providers/temperature';
 import { sampleCompositeAt } from '../providers/tileHarmonizer';
+import type * as WinterForecastModule from '../providers/winterForecast';
 import {
   computeVectorShearKt,
   samplePressureAt,
   sampleUpperWindAt,
   sampleWindAt,
 } from '../providers/wind';
-import type {
-  AirQualityGrid,
-  BuoyObservation,
-  CursorTelemetry,
-  MarineGrid,
-  MetarObservation,
-  PrecipAccumGrid,
-  SingleSiteProduct,
-  TemperatureGrid,
-  WindGrid,
+import {
+  isForecastAccumMode,
+  type AirQualityGrid,
+  type BuoyObservation,
+  type CursorTelemetry,
+  type MarineGrid,
+  type MetarObservation,
+  type PrecipAccumGrid,
+  type SingleSiteProduct,
+  type TemperatureGrid,
+  type WindGrid,
+  type WinterForecastGrid,
 } from '../types/radar';
 import {
   AIRNOW_MONITORS_DOT,
   AIRNOW_MONITORS_LABEL,
   ALERTS_FILL,
   BUOYS_DOT,
+  FORECAST_NDFD_FILL,
   METARS_DOT,
   STATIONS_DOT,
   STATIONS_GLOW,
@@ -53,9 +57,11 @@ export interface MouseMoveContext {
   tempGrid: TemperatureGrid | null;
   aqGrid: AirQualityGrid | null;
   accumGrid: PrecipAccumGrid | null;
+  winterForecastGrid: WinterForecastGrid | null;
   marineMod: typeof MarineModule | null;
   tempMod: typeof TemperatureModule | null;
   echoTopsMod: typeof EchoTopsModule | null;
+  winterForecastMod: typeof WinterForecastModule | null;
   lastMoveTsRef: { current: number };
   setAlertHoverTip: (
     updater: AlertHoverTip | null | ((prev: AlertHoverTip | null) => AlertHoverTip | null),
@@ -454,6 +460,71 @@ function sampleHoveredAirQuality(
   };
 }
 
+function queryHighestNdfdHoverLabel(
+  map: maplibregl.Map,
+  point: maplibregl.Point,
+  mode: 'snowFcst' | 'iceFcst',
+  tag: string,
+  imperial: boolean,
+): string | null {
+  if (!map.getLayer(FORECAST_NDFD_FILL)) return null;
+  try {
+    const hits = map.queryRenderedFeatures(point, { layers: [FORECAST_NDFD_FILL] });
+    if (hits.length === 0) return null;
+    let best = hits[0].properties as Record<string, unknown> | undefined;
+    let bestOrder = Number(best?.sortOrder ?? 0);
+    for (let i = 1; i < hits.length; i++) {
+      const p = hits[i].properties as Record<string, unknown> | undefined;
+      const ord = Number(p?.sortOrder ?? 0);
+      if (ord > bestOrder) {
+        bestOrder = ord;
+        best = p;
+      }
+    }
+    const rawLbl = imperial ? best?.labelImp : best?.labelMetric;
+    if (typeof rawLbl !== 'string' || rawLbl.length === 0) return null;
+    return `${mode === 'snowFcst' ? 'Snow Fcst' : 'Ice Fcst'} ${rawLbl} (${tag})`;
+  } catch {
+    return null;
+  }
+}
+
+function sampleHoveredForecastAccum(
+  map: maplibregl.Map,
+  point: maplibregl.Point,
+  cur: RadarMapProps,
+  ctx: MouseMoveContext,
+  lat: number,
+  lon: number,
+): string | null {
+  const mode = cur.precipAccumMode ?? 'off';
+  if (!isForecastAccumMode(mode)) return null;
+  const step = cur.forecastAccumStep ?? 'total';
+  const tag = step === 'total' ? '72h' : `+${step}–${step + 6}h`;
+
+  if (mode === 'snowFcst' || mode === 'iceFcst') {
+    const ndfdLabel = queryHighestNdfdHoverLabel(
+      map,
+      point,
+      mode,
+      tag,
+      cur.units.distance === 'mi',
+    );
+    if (ndfdLabel) return ndfdLabel;
+  }
+
+  return ctx.winterForecastMod
+    ? ctx.winterForecastMod.sampleWinterForecastAt(
+        ctx.winterForecastGrid,
+        mode,
+        step,
+        lat,
+        lon,
+        cur.units,
+      )
+    : null;
+}
+
 function sampleHoveredAccum(
   cur: RadarMapProps,
   grid: PrecipAccumGrid | null,
@@ -461,7 +532,9 @@ function sampleHoveredAccum(
   lon: number,
 ): { rain24Mm: number | null; rain72Mm: number | null; snowDepthM: number | null } {
   const mode = cur.precipAccumMode ?? 'off';
-  if (mode === 'off' || !grid) return { rain24Mm: null, rain72Mm: null, snowDepthM: null };
+  if (mode === 'off' || isForecastAccumMode(mode) || !grid) {
+    return { rain24Mm: null, rain72Mm: null, snowDepthM: null };
+  }
   const lonSpan = Math.max(1e-4, grid.east - grid.west);
   const latSpan = Math.max(1e-4, grid.north - grid.south);
   const mid = 0.5 * (grid.west + grid.east);
@@ -532,6 +605,7 @@ function buildCompositeTelemetry(
       : null;
   const aqSample = sampleHoveredAirQuality(cur, ctx.aqGrid, lat, lon, forecastHour);
   const accumSample = sampleHoveredAccum(cur, ctx.accumGrid, lat, lon);
+  const forecastAccumLabel = sampleHoveredForecastAccum(map, e.point, cur, ctx, lat, lon);
   const hoveredBuoy = sampleHoveredBuoy(map, e.point, cur.wavesEnabled, ctx.buoysById);
 
   const { echoTopKft, echoTopSource } = resolveCursorEchoTop(
@@ -565,6 +639,7 @@ function buildCompositeTelemetry(
     accumRain24Mm: accumSample.rain24Mm,
     accumRain72Mm: accumSample.rain72Mm,
     accumSnowDepthM: accumSample.snowDepthM,
+    forecastAccumLabel,
     waveHeightM: hoveredBuoy?.waveHeightM ?? marineSample?.waveHeightM ?? null,
     wavePeriodS: hoveredBuoy?.dominantPeriodS ?? marineSample?.wavePeriodS ?? null,
     waveDirDeg: hoveredBuoy?.meanWaveDirDeg ?? marineSample?.waveDirDeg ?? null,

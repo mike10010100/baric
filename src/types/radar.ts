@@ -386,6 +386,8 @@ export interface CursorTelemetry {
   accumRain24Mm?: number | null;
   accumRain72Mm?: number | null;
   accumSnowDepthM?: number | null;
+  /** Formatted 72h or 6h Forecast Snow / Ice / QPF hover readout (US NDFD or Global Open-Meteo) */
+  forecastAccumLabel?: string | null;
   wavePeriodS?: number | null;
   waveDirDeg?: number | null;
   swellHeightM?: number | null;
@@ -526,6 +528,8 @@ export interface TripCorridorEvaluation {
   }>;
   intersectingAlerts: WeatherAlertFeature[];
   recommendation: TripDepartureRecommendation | null;
+  /** True when departure or arrival extends past 48h into Day 3–6 synoptic rough-planning range */
+  isExtendedHorizon?: boolean;
 }
 
 export interface HourlyForecastPoint {
@@ -870,7 +874,46 @@ export interface WatchdogLogEntry {
   firedAtMs: number;
 }
 
-export type PrecipAccumMode = 'off' | 'qpe24' | 'qpe72' | 'snow';
+export type PrecipAccumMode =
+  'off' | 'qpe24' | 'qpe72' | 'snow' | 'snowFcst' | 'iceFcst' | 'qpfFcst';
+
+export type ForecastAccumMode = 'snowFcst' | 'iceFcst' | 'qpfFcst';
+
+/** `'total'` = 72-hour storm total; `0 | 6 | 12 | ... | 66` = 6-hour forecast slice offset (hours) */
+export type ForecastAccumStep = 'total' | number;
+
+export function isForecastAccumMode(mode: PrecipAccumMode): mode is ForecastAccumMode {
+  return mode === 'snowFcst' || mode === 'iceFcst' || mode === 'qpfFcst';
+}
+
+export interface NdfdTimeWindow {
+  startMs: number;
+  endMs: number;
+  label: string;
+}
+
+export interface WinterForecastGrid {
+  west: number;
+  south: number;
+  east: number;
+  north: number;
+  cols: number;
+  rows: number;
+  /** UTC epoch ms of the 00h start of the 72h forecast grid */
+  baseTimeMs: number;
+  /** 72h cumulative forecast snowfall (cm), freezing-rain ice (mm), and total precip (mm) */
+  snow72Cm: Float32Array;
+  ice72Mm: Float32Array;
+  precip72Mm: Float32Array;
+  /** 12 × 6-hour incremental slices [stepIdx * rows * cols + r * cols + c] */
+  snow6hCm: Float32Array;
+  ice6hMm: Float32Array;
+  precip6hMm: Float32Array;
+  hasSnowData: boolean;
+  hasIceData: boolean;
+  hasPrecipData: boolean;
+  fetchedAtMs: number;
+}
 
 export interface PrecipAccumGrid {
   west: number;
