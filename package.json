@@ -15,10 +15,11 @@
     "complexity": "node scripts/complexity-report.mjs",
     "complexity:check": "node scripts/complexity-report.mjs --check",
     "budget:check": "node scripts/bundle-budget.mjs",
-    "format": "prettier --write \"src/**/*.{ts,tsx,css}\" \"worker/src/**/*.ts\" \"tests/**/*.ts\" \"scripts/**/*.mjs\"",
-    "format:check": "prettier --check \"src/**/*.{ts,tsx,css}\" \"worker/src/**/*.ts\" \"tests/**/*.ts\" \"scripts/**/*.mjs\"",
+    "format": "prettier --write \"src/**/*.{ts,tsx,css}\" \"worker/src/**/*.ts\" \"tests/**/*.ts\" \"e2e/**/*.ts\" \"playwright.config.ts\" \"scripts/**/*.mjs\"",
+    "format:check": "prettier --check \"src/**/*.{ts,tsx,css}\" \"worker/src/**/*.ts\" \"tests/**/*.ts\" \"e2e/**/*.ts\" \"playwright.config.ts\" \"scripts/**/*.mjs\"",
     "knip": "knip",
-    "test": "vitest run",
+    "test": "vitest run tests",
+    "test:e2e": "playwright test",
     "check": "npm run typecheck && npm run typecheck:worker && npm run build:worker && npm run lint && npm run complexity:check && npm run format:check && npm run knip && npm run test && npm run build && npm run budget:check"
   },
   "dependencies": {
@@ -31,6 +32,7 @@
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.12",
+    "@playwright/test": "^1.66.1",
     "@types/geojson": "^7946.0.16",
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",

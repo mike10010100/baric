@@ -952,6 +952,167 @@ const CATEGORY_RANK: Record<WatchdogAlertCategory, number> = {
   advisory: 4,
 };
 
+function computeNearestLightningKm(
+  place: WatchedPlaceInput,
+  flashes: ReadonlyArray<{ lat: number; lon: number }>,
+): number | null {
+  if (flashes.length === 0) return null;
+  let minDist = Infinity;
+  for (const f of flashes) {
+    if (Math.abs(f.lat - place.lat) > 0.7 || Math.abs(f.lon - place.lon) > 1.0) continue;
+    const d = haversineKm(place.lat, place.lon, f.lat, f.lon);
+    if (d < minDist) minDist = d;
+  }
+  return minDist < 120 ? minDist : null;
+}
+
+function computePlacePrecipEta(
+  place: WatchedPlaceInput,
+  wx: LightweightPlaceWeather | null,
+  frames: TimelineFrame[],
+  mapZoom: number,
+  winterPrecip: boolean,
+): PrecipEtaSummary | null {
+  if (!wx) return null;
+  const pointWx: PointWeather = {
+    lat: place.lat,
+    lon: place.lon,
+    placeName: place.name,
+    temperatureC: wx.temperatureC,
+    apparentTempC: wx.apparentTempC,
+    humidityPct: 0,
+    windSpeedKmh: 0,
+    windDirectionDeg: 0,
+    windGustKmh: wx.windGustKmh,
+    precipMm: wx.precipMm,
+    weatherCode: wx.weatherCode,
+    isDay: wx.isDay,
+    steeringWindKmh: wx.steeringWindKmh,
+    steeringWindFromDeg: wx.steeringWindFromDeg,
+    minutely15: wx.minutely15,
+    hourly: [],
+  };
+  return computePrecipEta(pointWx, frames, mapZoom, winterPrecip);
+}
+
+function collectOfficialWatchdogAlerts(
+  place: WatchedPlaceInput,
+  rules: AlertWatchdogRules,
+  officialAlerts: WeatherAlertFeature[],
+  nowMs: number,
+  out: WatchdogAlertItem[],
+): void {
+  if (!rules.severeWarnings || officialAlerts.length === 0) return;
+  for (const alert of officialAlerts.slice(0, 4)) {
+    const cat = classifyOfficialCategory(alert);
+    if (!matchesWarningTier(cat, rules.warningTier)) continue;
+    out.push({
+      id: `official:${place.id}:${alert.id}`,
+      dedupeKey: `official:${alert.id}`,
+      placeId: place.id,
+      placeName: place.name,
+      lat: place.lat,
+      lon: place.lon,
+      category: cat,
+      title: `${alert.event} · ${place.name}`,
+      body: alert.headline || `${alert.senderName} alert active for ${place.name}`,
+      timestampMs: nowMs,
+      officialAlert: alert,
+    });
+  }
+}
+
+function collectPrecipWatchdogAlert(
+  place: WatchedPlaceInput,
+  rules: AlertWatchdogRules,
+  precipEta: PrecipEtaSummary | null,
+  nowMs: number,
+  out: WatchdogAlertItem[],
+): void {
+  if (!rules.rainOnset || !precipEta || precipEta.status === 'dry') return;
+  const minBar = rules.precipMinIntensity === 'heavy' ? 0.55 : 0.01;
+  const soonIncoming =
+    precipEta.status === 'incoming' &&
+    precipEta.bars.some((b) => b.offsetMin > 0 && b.offsetMin <= 60 && b.level01 >= minBar);
+  const activePrecip =
+    precipEta.status === 'active' &&
+    (rules.precipMinIntensity === 'any' ||
+      precipEta.bars.some((b) => b.offsetMin <= 30 && b.level01 >= minBar));
+  if (!soonIncoming && !activePrecip) return;
+  out.push({
+    id: `precip:${place.id}:${precipEta.status}:${precipEta.precipType}`,
+    dedupeKey: `precip:${place.id}:${precipEta.status}:${precipEta.precipType}`,
+    placeId: place.id,
+    placeName: place.name,
+    lat: place.lat,
+    lon: place.lon,
+    category: 'precip',
+    title: `${precipEta.headline} · ${place.name}`,
+    body: precipEta.subline,
+    timestampMs: nowMs,
+  });
+}
+
+function collectConditionWatchdogAlerts(opts: {
+  place: WatchedPlaceInput;
+  rules: AlertWatchdogRules;
+  wx: LightweightPlaceWeather | null;
+  nearestLightningKm: number | null;
+  units: UnitPreferences | UnitsSystem;
+  nowMs: number;
+  out: WatchdogAlertItem[];
+}): void {
+  const { place, rules, wx, nearestLightningKm, units, nowMs, out } = opts;
+  if (
+    rules.lightningProximity &&
+    nearestLightningKm !== null &&
+    nearestLightningKm <= rules.lightningRadiusKm
+  ) {
+    out.push({
+      id: `lightning:${place.id}`,
+      dedupeKey: `lightning:${place.id}`,
+      placeId: place.id,
+      placeName: place.name,
+      lat: place.lat,
+      lon: place.lon,
+      category: 'lightning',
+      title: `Lightning ${fmtDist(nearestLightningKm, units)} from ${place.name}`,
+      body: `GOES GLM flash detected within your ${fmtDist(rules.lightningRadiusKm, units)} safety radius.`,
+      timestampMs: nowMs,
+    });
+  }
+
+  if (rules.highWindThresholdKmh !== null && wx && wx.windGustKmh >= rules.highWindThresholdKmh) {
+    out.push({
+      id: `wind:${place.id}`,
+      dedupeKey: `wind:${place.id}:${rules.highWindThresholdKmh}`,
+      placeId: place.id,
+      placeName: place.name,
+      lat: place.lat,
+      lon: place.lon,
+      category: 'advisory',
+      title: `Gusts ${fmtSpeed(wx.windGustKmh, units)} · ${place.name}`,
+      body: `Wind gusts exceed your ${fmtSpeed(rules.highWindThresholdKmh, units)} threshold.`,
+      timestampMs: nowMs,
+    });
+  }
+
+  if (rules.freezeAlert && wx && wx.temperatureC <= 0) {
+    out.push({
+      id: `freeze:${place.id}`,
+      dedupeKey: `freeze:${place.id}`,
+      placeId: place.id,
+      placeName: place.name,
+      lat: place.lat,
+      lon: place.lon,
+      category: 'advisory',
+      title: `Freezing (${fmtTemp(wx.temperatureC, units)}) · ${place.name}`,
+      body: `Air temp at or below freezing (feels like ${fmtTemp(wx.apparentTempC, units)}) — watch for slick roads & black ice.`,
+      timestampMs: nowMs,
+    });
+  }
+}
+
 /**
  * Evaluates all watched locations against live official alerts, cached radar + 15-min HRRR
  * Dark Sky precipitation onset/ending, GOES GLM lightning proximity, wind gusts, and freezing temps.
@@ -984,7 +1145,6 @@ export async function evaluateAllWatchedPlaces(opts: {
   const nowMs = Date.now();
   const mutedSet = new Set(rules.mutedPlaceIds);
 
-  // Fetch compact Open-Meteo 15m snapshots and zone-level NWS alerts in parallel for watched places
   const [weatherSnapshots, pointNwsSnapshots] = await Promise.all([
     Promise.all(
       places.map((p, idx) =>
@@ -1002,163 +1162,34 @@ export async function evaluateAllWatchedPlaces(opts: {
     ),
   ]);
 
-  const results: WatchedPlaceStatus[] = [];
-
-  for (let i = 0; i < places.length; i++) {
-    const place = places[i];
+  return places.map((place, i): WatchedPlaceStatus => {
     const wx = weatherSnapshots[i];
     const isMuted = mutedSet.has(place.id);
     const officialAlerts = mergeAlertsForPoint(
       findAlertsAtPoint(place.lat, place.lon, alertsList),
       pointNwsSnapshots[i] ?? [],
     );
-
-    // Compute nearest live GLM lightning flash
-    let nearestLightningKm: number | null = null;
-    if (flashes.length > 0) {
-      let minDist = Infinity;
-      for (const f of flashes) {
-        if (Math.abs(f.lat - place.lat) > 0.7 || Math.abs(f.lon - place.lon) > 1.0) continue;
-        const d = haversineKm(place.lat, place.lon, f.lat, f.lon);
-        if (d < minDist) minDist = d;
-      }
-      if (minDist < 120) nearestLightningKm = minDist;
-    }
-
-    // Synthesize Dark Sky 15-min + radar precipitation countdown
-    let precipEta: PrecipEtaSummary | null = null;
-    if (wx) {
-      const pointWx: PointWeather = {
-        lat: place.lat,
-        lon: place.lon,
-        placeName: place.name,
-        temperatureC: wx.temperatureC,
-        apparentTempC: wx.apparentTempC,
-        humidityPct: 0,
-        windSpeedKmh: 0,
-        windDirectionDeg: 0,
-        windGustKmh: wx.windGustKmh,
-        precipMm: wx.precipMm,
-        weatherCode: wx.weatherCode,
-        isDay: wx.isDay,
-        steeringWindKmh: wx.steeringWindKmh,
-        steeringWindFromDeg: wx.steeringWindFromDeg,
-        minutely15: wx.minutely15,
-        hourly: [],
-      };
-      precipEta = computePrecipEta(pointWx, frames, mapZoom, winterPrecip);
-    }
-
+    const nearestLightningKm = computeNearestLightningKm(place, flashes);
+    const precipEta = computePlacePrecipEta(place, wx, frames, mapZoom, winterPrecip);
     const activeAlerts: WatchdogAlertItem[] = [];
 
     if (rules.enabled && !isMuted) {
-      // 1. Official NWS / ECCC / MET Norway Warnings (filtered by warningTier)
-      if (rules.severeWarnings && officialAlerts.length > 0) {
-        for (const alert of officialAlerts.slice(0, 4)) {
-          const cat = classifyOfficialCategory(alert);
-          if (!matchesWarningTier(cat, rules.warningTier)) continue;
-          activeAlerts.push({
-            id: `official:${place.id}:${alert.id}`,
-            dedupeKey: `official:${alert.id}`,
-            placeId: place.id,
-            placeName: place.name,
-            lat: place.lat,
-            lon: place.lon,
-            category: cat,
-            title: `${alert.event} · ${place.name}`,
-            body: alert.headline || `${alert.senderName} alert active for ${place.name}`,
-            timestampMs: nowMs,
-            officialAlert: alert,
-          });
-        }
-      }
-
-      // 2. Live GOES GLM Lightning Proximity
-      if (
-        rules.lightningProximity &&
-        nearestLightningKm !== null &&
-        nearestLightningKm <= rules.lightningRadiusKm
-      ) {
-        activeAlerts.push({
-          id: `lightning:${place.id}`,
-          dedupeKey: `lightning:${place.id}`,
-          placeId: place.id,
-          placeName: place.name,
-          lat: place.lat,
-          lon: place.lon,
-          category: 'lightning',
-          title: `Lightning ${fmtDist(nearestLightningKm, units)} from ${place.name}`,
-          body: `GOES GLM flash detected within your ${fmtDist(rules.lightningRadiusKm, units)} safety radius.`,
-          timestampMs: nowMs,
-        });
-      }
-
-      // 3. Dark Sky Precipitation Starting Soon / Ending Soon (respecting precipMinIntensity)
-      if (rules.rainOnset && precipEta && precipEta.status !== 'dry') {
-        const minBar = rules.precipMinIntensity === 'heavy' ? 0.55 : 0.01;
-        const soonIncoming =
-          precipEta.status === 'incoming' &&
-          precipEta.bars.some((b) => b.offsetMin > 0 && b.offsetMin <= 60 && b.level01 >= minBar);
-        const activePrecip =
-          precipEta.status === 'active' &&
-          (rules.precipMinIntensity === 'any' ||
-            precipEta.bars.some((b) => b.offsetMin <= 30 && b.level01 >= minBar));
-        if (soonIncoming || activePrecip) {
-          activeAlerts.push({
-            id: `precip:${place.id}:${precipEta.status}:${precipEta.precipType}`,
-            dedupeKey: `precip:${place.id}:${precipEta.status}:${precipEta.precipType}`,
-            placeId: place.id,
-            placeName: place.name,
-            lat: place.lat,
-            lon: place.lon,
-            category: 'precip',
-            title: `${precipEta.headline} · ${place.name}`,
-            body: precipEta.subline,
-            timestampMs: nowMs,
-          });
-        }
-      }
-
-      // 4. High Wind Gust Threshold
-      if (
-        rules.highWindThresholdKmh !== null &&
-        wx &&
-        wx.windGustKmh >= rules.highWindThresholdKmh
-      ) {
-        activeAlerts.push({
-          id: `wind:${place.id}`,
-          dedupeKey: `wind:${place.id}:${rules.highWindThresholdKmh}`,
-          placeId: place.id,
-          placeName: place.name,
-          lat: place.lat,
-          lon: place.lon,
-          category: 'advisory',
-          title: `Gusts ${fmtSpeed(wx.windGustKmh, units)} · ${place.name}`,
-          body: `Wind gusts exceed your ${fmtSpeed(rules.highWindThresholdKmh, units)} threshold.`,
-          timestampMs: nowMs,
-        });
-      }
-
-      // 5. Freezing Temperature Alert (air temperature only — wind chill does not freeze liquid water on roads)
-      if (rules.freezeAlert && wx && wx.temperatureC <= 0) {
-        activeAlerts.push({
-          id: `freeze:${place.id}`,
-          dedupeKey: `freeze:${place.id}`,
-          placeId: place.id,
-          placeName: place.name,
-          lat: place.lat,
-          lon: place.lon,
-          category: 'advisory',
-          title: `Freezing (${fmtTemp(wx.temperatureC, units)}) · ${place.name}`,
-          body: `Air temp at or below freezing (feels like ${fmtTemp(wx.apparentTempC, units)}) — watch for slick roads & black ice.`,
-          timestampMs: nowMs,
-        });
-      }
+      collectOfficialWatchdogAlerts(place, rules, officialAlerts, nowMs, activeAlerts);
+      collectPrecipWatchdogAlert(place, rules, precipEta, nowMs, activeAlerts);
+      collectConditionWatchdogAlerts({
+        place,
+        rules,
+        wx,
+        nearestLightningKm,
+        units,
+        nowMs,
+        out: activeAlerts,
+      });
     }
 
     activeAlerts.sort((a, b) => CATEGORY_RANK[a.category] - CATEGORY_RANK[b.category]);
 
-    results.push({
+    return {
       id: place.id,
       name: place.name,
       lat: place.lat,
@@ -1173,10 +1204,8 @@ export async function evaluateAllWatchedPlaces(opts: {
       gustKmh: wx?.windGustKmh ?? null,
       activeAlerts,
       updatedAtMs: nowMs,
-    });
-  }
-
-  return results;
+    };
+  });
 }
 
 /**

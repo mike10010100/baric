@@ -8,9 +8,18 @@
     "worker/src/index.ts",
     "worker/local-server.mjs",
     "worker/cloudflare.config.ts",
-    "tests/**/*.test.ts"
+    "playwright.config.ts",
+    "tests/**/*.test.ts",
+    "e2e/**/*.spec.ts"
   ],
-  "project": ["src/**/*.{ts,tsx}", "worker/**/*.{ts,mjs}", "scripts/**/*.mjs", "tests/**/*.ts"],
+  "project": [
+    "src/**/*.{ts,tsx}",
+    "worker/**/*.{ts,mjs}",
+    "scripts/**/*.mjs",
+    "tests/**/*.ts",
+    "e2e/**/*.ts",
+    "playwright.config.ts"
+  ],
   "ignoreBinaries": ["rolldown"],
   "ignoreDependencies": ["@biomejs/biome"],
   "rules": {

@@ -614,6 +614,184 @@ export function computeSoundingMetrics(
   };
 }
 
+function collectPhaseIndices(
+  hourlyMetrics: SoundingMetrics[],
+  phase: SoundingMetrics['precipPhase'],
+): number[] {
+  const out: number[] = [];
+  for (let i = 0; i < hourlyMetrics.length; i++) {
+    if (hourlyMetrics[i].precipPhase === phase) out.push(i);
+  }
+  return out;
+}
+
+function detectFreezingRainHazard(
+  airColumn: HourlyAirColumn[],
+  hourlyMetrics: SoundingMetrics[],
+  units: UnitPreferences | UnitsSystem,
+): AirColumnAnalysis24h | null {
+  const fzraIndices = collectPhaseIndices(hourlyMetrics, 'freezing-rain');
+  if (fzraIndices.length === 0) return null;
+  let peakIdx = fzraIndices[0];
+  for (const idx of fzraIndices) {
+    if (hourlyMetrics[idx].maxAloftTempC > hourlyMetrics[peakIdx].maxAloftTempC) {
+      peakIdx = idx;
+    }
+  }
+  const pm = hourlyMetrics[peakIdx];
+  const startLbl = fmtClockHour(airColumn[fzraIndices[0]].time, fzraIndices[0]);
+  const endLbl = fmtClockHour(
+    airColumn[fzraIndices[fzraIndices.length - 1]].time,
+    fzraIndices[fzraIndices.length - 1],
+    false,
+  );
+  const windowStr = fzraIndices.length > 1 ? `${startLbl}–${endLbl}` : `around ${startLbl}`;
+  const altStr = pm.maxAloftAltAglM ? fmtAltShort(pm.maxAloftAltAglM, units) : '850 hPa';
+  return {
+    hourlyMetrics,
+    suggestedHourIdx: peakIdx,
+    hazard: {
+      kind: 'freezing-rain',
+      severity: 'danger',
+      badge: 'Warm Nose · Icing',
+      headline: 'Freezing-Rain Warm Nose Detected',
+      detail: `${fmtTempShort(pm.maxAloftTempC, units)} aloft at ${altStr} over ${fmtTempShort(pm.surfaceTempC, units)} surface (${windowStr}) — glaze ice risk.`,
+      peakHourIdx: peakIdx,
+    },
+  };
+}
+
+function detectSleetHazard(
+  airColumn: HourlyAirColumn[],
+  hourlyMetrics: SoundingMetrics[],
+  units: UnitPreferences | UnitsSystem,
+): AirColumnAnalysis24h | null {
+  const sleetIndices = collectPhaseIndices(hourlyMetrics, 'sleet');
+  if (sleetIndices.length === 0) return null;
+  const peakIdx = sleetIndices[0];
+  const pm = hourlyMetrics[peakIdx];
+  const when = fmtClockHour(airColumn[peakIdx].time, peakIdx);
+  return {
+    hourlyMetrics,
+    suggestedHourIdx: peakIdx,
+    hazard: {
+      kind: 'sleet',
+      severity: 'warning',
+      badge: 'Sleet Layer',
+      headline: 'Sleet / Ice Pellet Profile',
+      detail: `Shallow melting layer (${fmtTempShort(pm.maxAloftTempC, units)}) over deep sub-freezing air (${fmtTempShort(pm.surfaceTempC, units)}) near ${when}.`,
+      peakHourIdx: peakIdx,
+    },
+  };
+}
+
+function detectSevereShearHazard(
+  airColumn: HourlyAirColumn[],
+  hourlyMetrics: SoundingMetrics[],
+): AirColumnAnalysis24h | null {
+  let peakIdx = -1;
+  let bestScore = 0;
+  for (let i = 0; i < hourlyMetrics.length; i++) {
+    const m = hourlyMetrics[i];
+    const shear = m.bulkShear06Kt ?? 0;
+    const srh = m.srh03M2S2 ?? 0;
+    const lapse = m.lapseRate700500CPerKm ?? 0;
+    if (m.capeJkg < 400 || (shear < 35 && srh < 150 && lapse < 7.0)) continue;
+    const score = m.capeJkg * 0.5 + shear * 10 + Math.max(0, srh) * 2;
+    if (score > bestScore) {
+      bestScore = score;
+      peakIdx = i;
+    }
+  }
+  if (peakIdx < 0) return null;
+  const pm = hourlyMetrics[peakIdx];
+  const when = fmtClockHour(airColumn[peakIdx].time, peakIdx);
+  const parts: string[] = [`CAPE ${Math.round(pm.capeJkg).toLocaleString()} J/kg`];
+  if (pm.bulkShear06Kt != null) parts.push(`${pm.bulkShear06Kt} kt 0–6 km shear`);
+  if (pm.srh03M2S2 != null && pm.srh03M2S2 >= 100) parts.push(`${pm.srh03M2S2} m²/s² SRH`);
+  return {
+    hourlyMetrics,
+    suggestedHourIdx: peakIdx,
+    hazard: {
+      kind: 'severe-shear',
+      severity: 'warning',
+      badge: 'Severe Profile',
+      headline: `Storm Shear Environment (${when})`,
+      detail: `${parts.join(' · ')} — supportive of organized storms.`,
+      peakHourIdx: peakIdx,
+    },
+  };
+}
+
+function detectAllSnowHazard(
+  hourly: HourlyForecastPoint[],
+  hourlyMetrics: SoundingMetrics[],
+): AirColumnAnalysis24h | null {
+  const snowIndices = collectPhaseIndices(hourlyMetrics, 'snow');
+  if (snowIndices.length === 0) return null;
+  let peakIdx = snowIndices[0];
+  for (const idx of snowIndices) {
+    if ((hourly[idx]?.precipProb ?? 0) > (hourly[peakIdx]?.precipProb ?? 0)) {
+      peakIdx = idx;
+    }
+  }
+  const slr = hourlyMetrics[peakIdx].slrRatio ?? 10;
+  const texture = slr >= 14 ? 'dry fluffy' : slr >= 11 ? 'powdery' : 'wet heavy';
+  return {
+    hourlyMetrics,
+    suggestedHourIdx: peakIdx,
+    hazard: {
+      kind: 'all-snow',
+      severity: 'info',
+      badge: `All-Snow · ~${slr}:1`,
+      headline: 'All-Snow Vertical Air Column',
+      detail: `Sub-freezing surface to 500 hPa (no warm nose) — favors ${texture} ~${slr}:1 snow.`,
+      peakHourIdx: peakIdx,
+    },
+  };
+}
+
+function detectDryWarmNoseHazard(
+  hourlyMetrics: SoundingMetrics[],
+  units: UnitPreferences | UnitsSystem,
+): AirColumnAnalysis24h | null {
+  let peakIdx = -1;
+  for (let i = 0; i < hourlyMetrics.length; i++) {
+    if (hourlyMetrics[i].precipPhase !== 'warm-nose-dry') continue;
+    if (peakIdx < 0 || hourlyMetrics[i].maxAloftTempC > hourlyMetrics[peakIdx].maxAloftTempC) {
+      peakIdx = i;
+    }
+  }
+  if (peakIdx < 0) return null;
+  const pm = hourlyMetrics[peakIdx];
+  const altStr = pm.maxAloftAltAglM ? fmtAltShort(pm.maxAloftAltAglM, units) : '850 hPa';
+  return {
+    hourlyMetrics,
+    suggestedHourIdx: peakIdx,
+    hazard: {
+      kind: 'warm-nose-aloft',
+      severity: 'info',
+      badge: 'Warm Nose Aloft',
+      headline: 'Temperature Inversion Aloft (Dry)',
+      detail: `${fmtTempShort(pm.maxAloftTempC, units)} at ${altStr} over ${fmtTempShort(pm.surfaceTempC, units)} surface — any stray precip could freeze.`,
+      peakHourIdx: peakIdx,
+    },
+  };
+}
+
+function findDefaultSuggestedHour(hourly: HourlyForecastPoint[], limit: number): number {
+  let suggested = 0;
+  let bestProb = 0;
+  for (let i = 0; i < limit; i++) {
+    const p = hourly[i]?.precipProb ?? 0;
+    if (p >= 25 && p > bestProb) {
+      bestProb = p;
+      suggested = i;
+    }
+  }
+  return suggested;
+}
+
 /**
  * Scans all 24 hourly air columns to surface high-signal vertical hazards
  * (Freezing-Rain Warm Nose, Sleet Refreezing Layer, Severe Shear/CAPE, All-Snow Column)
@@ -626,176 +804,17 @@ export function analyzeAirColumn24h(
   units: UnitPreferences | UnitsSystem,
 ): AirColumnAnalysis24h | null {
   if (!airColumn || airColumn.length === 0) return null;
-
   const hourlyMetrics = airColumn.map((col, idx) => computeSoundingMetrics(col, hourly[idx], lat));
 
-  // 1. Freezing-Rain Warm Nose (highest danger priority)
-  const fzraIndices: number[] = [];
-  for (let i = 0; i < hourlyMetrics.length; i++) {
-    if (hourlyMetrics[i].precipPhase === 'freezing-rain') fzraIndices.push(i);
-  }
-  if (fzraIndices.length > 0) {
-    let peakIdx = fzraIndices[0];
-    for (const idx of fzraIndices) {
-      if (hourlyMetrics[idx].maxAloftTempC > hourlyMetrics[peakIdx].maxAloftTempC) {
-        peakIdx = idx;
-      }
-    }
-    const pm = hourlyMetrics[peakIdx];
-    const startLbl = fmtClockHour(airColumn[fzraIndices[0]].time, fzraIndices[0]);
-    const endLbl = fmtClockHour(
-      airColumn[fzraIndices[fzraIndices.length - 1]].time,
-      fzraIndices[fzraIndices.length - 1],
-      false,
-    );
-    const windowStr = fzraIndices.length > 1 ? `${startLbl}–${endLbl}` : `around ${startLbl}`;
-    const altStr = pm.maxAloftAltAglM ? fmtAltShort(pm.maxAloftAltAglM, units) : '850 hPa';
-    return {
+  return (
+    detectFreezingRainHazard(airColumn, hourlyMetrics, units) ??
+    detectSleetHazard(airColumn, hourlyMetrics, units) ??
+    detectSevereShearHazard(airColumn, hourlyMetrics) ??
+    detectAllSnowHazard(hourly, hourlyMetrics) ??
+    detectDryWarmNoseHazard(hourlyMetrics, units) ?? {
       hourlyMetrics,
-      suggestedHourIdx: peakIdx,
-      hazard: {
-        kind: 'freezing-rain',
-        severity: 'danger',
-        badge: 'Warm Nose · Icing',
-        headline: 'Freezing-Rain Warm Nose Detected',
-        detail: `${fmtTempShort(pm.maxAloftTempC, units)} aloft at ${altStr} over ${fmtTempShort(pm.surfaceTempC, units)} surface (${windowStr}) — glaze ice risk.`,
-        peakHourIdx: peakIdx,
-      },
-    };
-  }
-
-  // 2. Sleet / Ice Pellets (shallow warm nose over deep cold refreezing layer)
-  const sleetIndices: number[] = [];
-  for (let i = 0; i < hourlyMetrics.length; i++) {
-    if (hourlyMetrics[i].precipPhase === 'sleet') sleetIndices.push(i);
-  }
-  if (sleetIndices.length > 0) {
-    const peakIdx = sleetIndices[0];
-    const pm = hourlyMetrics[peakIdx];
-    const when = fmtClockHour(airColumn[peakIdx].time, peakIdx);
-    return {
-      hourlyMetrics,
-      suggestedHourIdx: peakIdx,
-      hazard: {
-        kind: 'sleet',
-        severity: 'warning',
-        badge: 'Sleet Layer',
-        headline: 'Sleet / Ice Pellet Profile',
-        detail: `Shallow melting layer (${fmtTempShort(pm.maxAloftTempC, units)}) over deep sub-freezing air (${fmtTempShort(pm.surfaceTempC, units)}) near ${when}.`,
-        peakHourIdx: peakIdx,
-      },
-    };
-  }
-
-  // 3. Severe Convective Shear + Instability Environment
-  let severePeakIdx = -1;
-  let severeBestScore = 0;
-  for (let i = 0; i < hourlyMetrics.length; i++) {
-    const m = hourlyMetrics[i];
-    const shear = m.bulkShear06Kt ?? 0;
-    const srh = m.srh03M2S2 ?? 0;
-    const lapse = m.lapseRate700500CPerKm ?? 0;
-    const qualifies = m.capeJkg >= 400 && (shear >= 35 || srh >= 150 || lapse >= 7.0);
-    if (qualifies) {
-      const score = m.capeJkg * 0.5 + shear * 10 + Math.max(0, srh) * 2;
-      if (score > severeBestScore) {
-        severeBestScore = score;
-        severePeakIdx = i;
-      }
+      hazard: null,
+      suggestedHourIdx: findDefaultSuggestedHour(hourly, Math.min(hourly.length, airColumn.length)),
     }
-  }
-  if (severePeakIdx >= 0) {
-    const pm = hourlyMetrics[severePeakIdx];
-    const when = fmtClockHour(airColumn[severePeakIdx].time, severePeakIdx);
-    const parts: string[] = [`CAPE ${Math.round(pm.capeJkg).toLocaleString()} J/kg`];
-    if (pm.bulkShear06Kt != null) parts.push(`${pm.bulkShear06Kt} kt 0–6 km shear`);
-    if (pm.srh03M2S2 != null && pm.srh03M2S2 >= 100) parts.push(`${pm.srh03M2S2} m²/s² SRH`);
-    return {
-      hourlyMetrics,
-      suggestedHourIdx: severePeakIdx,
-      hazard: {
-        kind: 'severe-shear',
-        severity: 'warning',
-        badge: 'Severe Profile',
-        headline: `Storm Shear Environment (${when})`,
-        detail: `${parts.join(' · ')} — supportive of organized storms.`,
-        peakHourIdx: severePeakIdx,
-      },
-    };
-  }
-
-  // 4. All-Snow Sub-Freezing Column during active/forecast snow
-  const snowIndices: number[] = [];
-  for (let i = 0; i < hourlyMetrics.length; i++) {
-    if (hourlyMetrics[i].precipPhase === 'snow') snowIndices.push(i);
-  }
-  if (snowIndices.length > 0) {
-    let peakIdx = snowIndices[0];
-    for (const idx of snowIndices) {
-      const a = hourly[idx]?.precipProb ?? 0;
-      const b = hourly[peakIdx]?.precipProb ?? 0;
-      if (a > b) peakIdx = idx;
-    }
-    const pm = hourlyMetrics[peakIdx];
-    const slr = pm.slrRatio ?? 10;
-    const texture = slr >= 14 ? 'dry fluffy' : slr >= 11 ? 'powdery' : 'wet heavy';
-    return {
-      hourlyMetrics,
-      suggestedHourIdx: peakIdx,
-      hazard: {
-        kind: 'all-snow',
-        severity: 'info',
-        badge: `All-Snow · ~${slr}:1`,
-        headline: 'All-Snow Vertical Air Column',
-        detail: `Sub-freezing surface to 500 hPa (no warm nose) — favors ${texture} ~${slr}:1 snow.`,
-        peakHourIdx: peakIdx,
-      },
-    };
-  }
-
-  // 5. Dry Elevated Warm Nose (strong inversion >= +2°C aloft over sub-freezing ground)
-  let dryWarmIdx = -1;
-  for (let i = 0; i < hourlyMetrics.length; i++) {
-    if (hourlyMetrics[i].precipPhase === 'warm-nose-dry') {
-      if (
-        dryWarmIdx < 0 ||
-        hourlyMetrics[i].maxAloftTempC > hourlyMetrics[dryWarmIdx].maxAloftTempC
-      ) {
-        dryWarmIdx = i;
-      }
-    }
-  }
-  if (dryWarmIdx >= 0) {
-    const pm = hourlyMetrics[dryWarmIdx];
-    const altStr = pm.maxAloftAltAglM ? fmtAltShort(pm.maxAloftAltAglM, units) : '850 hPa';
-    return {
-      hourlyMetrics,
-      suggestedHourIdx: dryWarmIdx,
-      hazard: {
-        kind: 'warm-nose-aloft',
-        severity: 'info',
-        badge: 'Warm Nose Aloft',
-        headline: 'Temperature Inversion Aloft (Dry)',
-        detail: `${fmtTempShort(pm.maxAloftTempC, units)} at ${altStr} over ${fmtTempShort(pm.surfaceTempC, units)} surface — any stray precip could freeze.`,
-        peakHourIdx: dryWarmIdx,
-      },
-    };
-  }
-
-  // Default suggested hour: peak precip hour if wet, else Now (0)
-  let suggestedHourIdx = 0;
-  let bestProb = 0;
-  for (let i = 0; i < Math.min(hourly.length, airColumn.length); i++) {
-    const p = hourly[i]?.precipProb ?? 0;
-    if (p >= 25 && p > bestProb) {
-      bestProb = p;
-      suggestedHourIdx = i;
-    }
-  }
-
-  return {
-    hourlyMetrics,
-    hazard: null,
-    suggestedHourIdx,
-  };
+  );
 }
