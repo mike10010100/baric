@@ -559,9 +559,9 @@ export function OverlayAndCompositeSections(props: OverlayAndCompositeSectionsPr
             className={`overlay-chip is-lightning ${overlays.lightning ? 'is-on' : ''}`}
             onClick={() => onUpdateOverlays({ lightning: !overlays.lightning })}
             aria-pressed={overlays.lightning}
-            title="Live GOES-19 / GOES-18 GLM Lightning Flash Extent Density (L)"
+            title="Live 5-min satellite lightning: NOAA GOES-19/18 GLM + EUMETSAT MTG-LI (L)"
           >
-            <Zap size={13} aria-hidden="true" /> GLM Lightning
+            <Zap size={13} aria-hidden="true" /> Lightning
           </button>
           <button
             type="button"

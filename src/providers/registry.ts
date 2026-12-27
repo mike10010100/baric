@@ -89,11 +89,11 @@ export const RADAR_PROVIDERS: RadarProviderInfo[] = [
   },
   {
     id: 'goes-glm-lightning',
-    name: 'GOES-19 / GOES-18 GLM Lightning Density',
-    agency: 'NOAA GOES GLM · UW-Madison SSEC',
-    region: 'CONUS · Pacific · Americas',
-    bounds: { west: -178.0, south: 6.0, east: -28.0, north: 65.0 },
-    resolution: '5-min Flash Extent Density',
+    name: 'GOES-19/18 GLM + EUMETSAT MTG-LI Lightning',
+    agency: 'NOAA GOES GLM · EUMETSAT MTG-LI',
+    region: 'Americas · Atlantic · Europe · Africa · Middle East',
+    bounds: { west: -178.0, south: -70.0, east: 70.0, north: 70.0 },
+    resolution: '5-min Satellite Flash Density',
     status: 'live',
   },
   {

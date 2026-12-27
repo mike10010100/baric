@@ -969,13 +969,13 @@ function LayersSettingsTab(props: {
           </button>
         </div>
         <div className="setting-label-row">
-          <span className="setting-label">GOES GLM Lightning</span>
+          <span className="setting-label">Live Lightning</span>
           <button
             type="button"
             className={`chip-toggle is-lightning ${lightningEnabled ? 'is-on' : ''}`}
             onClick={onToggleLightning}
             aria-pressed={lightningEnabled}
-            title="Live GOES-19 / GOES-18 GLM 5-min Flash Extent Density lightning overlay (L)"
+            title="Live 5-min satellite lightning: NOAA GOES-19/18 GLM (Americas & Pacific) + EUMETSAT MTG-LI (Europe, Africa & Middle East) (L)"
           >
             <Zap size={12} aria-hidden="true" style={{ marginRight: 4, verticalAlign: -1 }} />
             {lightningEnabled ? 'Live' : 'Off'}

@@ -757,13 +757,13 @@ function ActiveOverlayPills({
       {overlays.lightning && (
         <div className="active-overlay-pill glass-pill is-lightning">
           <Zap size={12} aria-hidden="true" />
-          <span>GLM Lightning Live</span>
+          <span>Lightning Live</span>
           <button
             type="button"
             className="overlay-pill-close"
             onClick={onHideLightning}
-            aria-label="Hide GOES GLM Lightning overlay"
-            title="Hide GLM Lightning (L)"
+            aria-label="Hide Live Lightning overlay"
+            title="Hide Live Lightning (L)"
           >
             <X size={11} aria-hidden="true" />
           </button>
