@@ -68,6 +68,7 @@ import {
   STORM_CONES_FILL,
   STORM_CONES_LINE,
   STORM_CONES_SOURCE,
+  STORM_PAST_LINE,
   STORM_TRACKS_CASING,
   STORM_TRACKS_LINE,
   STORM_TRACKS_SOURCE,
@@ -460,7 +461,7 @@ function setupAlertAndStormTrackLayers(
 }
 
 function setupStormConesAndTracks(map: maplibregl.Map, isDark: boolean): void {
-  // NEXRAD Storm Motion Uncertainty Cones (+15m / +30m / +45m)
+  // NEXRAD Storm Motion Uncertainty Cones (WSR-88D SCIT +15m..+60m)
   if (!map.getSource(STORM_CONES_SOURCE)) {
     map.addSource(STORM_CONES_SOURCE, { type: 'geojson', data: EMPTY_FC });
     map.addLayer({
@@ -499,13 +500,33 @@ function setupStormConesAndTracks(map: maplibregl.Map, isDark: boolean): void {
     });
   }
 
-  // NEXRAD Storm Motion Projected Tracks (now -> +15m -> +30m -> +45m)
+  // NEXRAD Storm Tracks: observed curved past trails (dashed) & SCIT forecast tracks (+15m..+60m)
   if (!map.getSource(STORM_TRACKS_SOURCE)) {
     map.addSource(STORM_TRACKS_SOURCE, { type: 'geojson', data: EMPTY_FC });
+    map.addLayer({
+      id: STORM_PAST_LINE,
+      type: 'line',
+      source: STORM_TRACKS_SOURCE,
+      filter: ['==', ['get', 'kind'], 'past'],
+      layout: { visibility: 'none', 'line-cap': 'round', 'line-join': 'round' },
+      paint: {
+        'line-color': ['coalesce', ['get', 'color'], '#38bdf8'],
+        'line-dasharray': [2.2, 2],
+        'line-width': [
+          'step',
+          ['zoom'],
+          ['case', ['>=', ['get', 'rank'], 3], 1.7, ['>=', ['get', 'rank'], 2], 1.25, 0],
+          6.0,
+          ['case', ['>=', ['get', 'rank'], 3], 1.9, 1.4],
+        ],
+        'line-opacity': 0.68,
+      },
+    });
     map.addLayer({
       id: STORM_TRACKS_CASING,
       type: 'line',
       source: STORM_TRACKS_SOURCE,
+      filter: ['!=', ['get', 'kind'], 'past'],
       layout: { visibility: 'none', 'line-cap': 'round', 'line-join': 'round' },
       paint: {
         'line-color': isDark ? 'rgba(6, 13, 26, 0.85)' : 'rgba(255, 255, 255, 0.92)',
@@ -522,6 +543,7 @@ function setupStormConesAndTracks(map: maplibregl.Map, isDark: boolean): void {
       id: STORM_TRACKS_LINE,
       type: 'line',
       source: STORM_TRACKS_SOURCE,
+      filter: ['!=', ['get', 'kind'], 'past'],
       layout: { visibility: 'none', 'line-cap': 'round', 'line-join': 'round' },
       paint: {
         'line-color': ['coalesce', ['get', 'color'], '#38bdf8'],
@@ -538,50 +560,75 @@ function setupStormConesAndTracks(map: maplibregl.Map, isDark: boolean): void {
   }
 }
 
-function setupStormCellsAndWaypoints(map: maplibregl.Map, isDark: boolean): void {
-  // Forecast Track Waypoints (+15m, +30m, +45m)
-  if (!map.getSource(STORM_WAYPOINTS_SOURCE)) {
-    map.addSource(STORM_WAYPOINTS_SOURCE, { type: 'geojson', data: EMPTY_FC });
-    map.addLayer({
-      id: STORM_WAYPOINTS_DOT,
-      type: 'circle',
-      source: STORM_WAYPOINTS_SOURCE,
-      layout: { visibility: 'none' },
-      paint: {
-        'circle-radius': [
-          'step',
-          ['zoom'],
+function setupStormWaypointsLayers(map: maplibregl.Map, isDark: boolean): void {
+  // Past Centroid Markers & Forecast Track Waypoints (+15m, +30m, +45m, +60m)
+  if (map.getSource(STORM_WAYPOINTS_SOURCE)) return;
+  map.addSource(STORM_WAYPOINTS_SOURCE, { type: 'geojson', data: EMPTY_FC });
+  map.addLayer({
+    id: STORM_WAYPOINTS_DOT,
+    type: 'circle',
+    source: STORM_WAYPOINTS_SOURCE,
+    layout: { visibility: 'none' },
+    paint: {
+      'circle-radius': [
+        'step',
+        ['zoom'],
+        [
+          'case',
+          ['==', ['get', 'kind'], 'past'],
+          ['case', ['>=', ['get', 'rank'], 3], 2.0, 0],
           ['case', ['>=', ['get', 'rank'], 3], 2.6, 0],
-          5.6,
-          ['case', ['>=', ['get', 'rank'], 2], 2.8, 0],
-          6.6,
-          2.6,
         ],
-        'circle-color': isDark ? '#f8fafc' : '#0f172a',
-        'circle-stroke-color': ['coalesce', ['get', 'color'], '#38bdf8'],
-        'circle-stroke-width': 1.4,
-      },
-    });
-    map.addLayer({
-      id: STORM_WAYPOINTS_LABEL,
-      type: 'symbol',
-      source: STORM_WAYPOINTS_SOURCE,
-      minzoom: 7.2,
-      layout: {
-        visibility: 'none',
-        'text-field': ['get', 'label'],
-        'text-font': ['Noto Sans Regular'],
-        'text-size': 9.5,
-        'text-offset': [0, 1.15],
-        'text-allow-overlap': false,
-      },
-      paint: {
-        'text-color': isDark ? '#e2e8f0' : '#0f172a',
-        'text-halo-color': isDark ? 'rgba(6, 13, 26, 0.92)' : 'rgba(255, 255, 255, 0.94)',
-        'text-halo-width': 1.5,
-      },
-    });
-  }
+        5.6,
+        [
+          'case',
+          ['==', ['get', 'kind'], 'past'],
+          ['case', ['>=', ['get', 'rank'], 3], 2.0, 0],
+          ['case', ['>=', ['get', 'rank'], 2], 2.8, 0],
+        ],
+        6.4,
+        ['case', ['==', ['get', 'kind'], 'past'], 2.1, 2.7],
+      ],
+      'circle-color': [
+        'case',
+        ['==', ['get', 'kind'], 'past'],
+        ['coalesce', ['get', 'color'], '#38bdf8'],
+        isDark ? '#f8fafc' : '#0f172a',
+      ],
+      'circle-opacity': ['case', ['==', ['get', 'kind'], 'past'], 0.72, 1],
+      'circle-stroke-color': [
+        'case',
+        ['==', ['get', 'kind'], 'past'],
+        isDark ? 'rgba(6, 13, 26, 0.85)' : 'rgba(255, 255, 255, 0.9)',
+        ['coalesce', ['get', 'color'], '#38bdf8'],
+      ],
+      'circle-stroke-width': ['case', ['==', ['get', 'kind'], 'past'], 1, 1.4],
+    },
+  });
+  map.addLayer({
+    id: STORM_WAYPOINTS_LABEL,
+    type: 'symbol',
+    source: STORM_WAYPOINTS_SOURCE,
+    filter: ['!=', ['get', 'kind'], 'past'],
+    minzoom: 7.2,
+    layout: {
+      visibility: 'none',
+      'text-field': ['get', 'label'],
+      'text-font': ['Noto Sans Regular'],
+      'text-size': 9.5,
+      'text-offset': [0, 1.15],
+      'text-allow-overlap': false,
+    },
+    paint: {
+      'text-color': isDark ? '#e2e8f0' : '#0f172a',
+      'text-halo-color': isDark ? 'rgba(6, 13, 26, 0.92)' : 'rgba(255, 255, 255, 0.94)',
+      'text-halo-width': 1.5,
+    },
+  });
+}
+
+function setupStormCellsAndWaypoints(map: maplibregl.Map, isDark: boolean): void {
+  setupStormWaypointsLayers(map, isDark);
 
   // NEXRAD Storm Cell Attributes (TVS, Mesocyclone, Hail Size & Cell ID markers)
   if (!map.getSource(STORM_CELLS_SOURCE)) {

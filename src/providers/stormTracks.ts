@@ -1,4 +1,6 @@
+import type { NstCellTrack, ParsedNstProduct } from '../nexrad/nstParser';
 import { fetchWithTimeout, safeParseJson } from '../utils/fetchWithTimeout';
+import { destinationPoint } from '../utils/geoMeasure';
 import type { StormCellAttribute, StormSeverityTier, StormTracksBundle } from '../types/radar';
 
 function finiteNum(val: unknown, fallback = 0): number {
@@ -8,10 +10,7 @@ function finiteNum(val: unknown, fallback = 0): number {
 }
 
 const IEM_NEXRAD_ATTR_URL = 'https://mesonet.agron.iastate.edu/geojson/nexrad_attr.geojson';
-
-const EARTH_RADIUS_KM = 6371.0088;
-const DEG2RAD = Math.PI / 180;
-const RAD2DEG = 180 / Math.PI;
+const MAX_NST_RADARS = 24;
 const KT_TO_KMH = 1.852;
 
 interface RawNexradAttrFeature {
@@ -37,41 +36,6 @@ interface RawNexradAttrFeature {
     sknt?: number;
     valid?: string;
   };
-}
-
-/**
- * Great-circle destination point starting at (lat, lon) traveling `distKm` on `bearingDeg`.
- */
-export function destinationPoint(
-  lat: number,
-  lon: number,
-  bearingDeg: number,
-  distKm: number,
-): [number, number] {
-  if (
-    !Number.isFinite(lat) ||
-    !Number.isFinite(lon) ||
-    !Number.isFinite(bearingDeg) ||
-    !Number.isFinite(distKm)
-  ) {
-    return [Number.isFinite(lon) ? lon : 0, Number.isFinite(lat) ? lat : 0];
-  }
-  const ang = distKm / EARTH_RADIUS_KM;
-  const brng = bearingDeg * DEG2RAD;
-  const lat1 = lat * DEG2RAD;
-  const lon1 = lon * DEG2RAD;
-  const sinLat1 = Math.sin(lat1);
-  const cosLat1 = Math.cos(lat1);
-  const sinAng = Math.sin(ang);
-  const cosAng = Math.cos(ang);
-
-  const lat2 = Math.asin(
-    Math.max(-1, Math.min(1, sinLat1 * cosAng + cosLat1 * sinAng * Math.cos(brng))),
-  );
-  const lon2 =
-    lon1 + Math.atan2(Math.sin(brng) * sinAng * cosLat1, cosAng - sinLat1 * Math.sin(lat2));
-  const normLon = ((((lon2 * RAD2DEG + 540) % 360) + 360) % 360) - 180;
-  return [normLon, lat2 * RAD2DEG];
 }
 
 /** Converts 3-letter IEM NEXRAD code (e.g. "OKX", "ADW", "JUA", "HKM") to standard 4-letter ICAO station ID. */
@@ -135,24 +99,32 @@ function classifyStormCell(
 }
 
 /**
- * Builds a smooth widening forecast uncertainty cone polygon (now -> +45 min) for moving severe/strong storms.
+ * Builds a widening forecast uncertainty cone polygon out to `horizonMin` (15..60 min) for moving storms.
+ * When live WSR-88D SCIT error (`errNm`) is present, cone width adapts to observed cell tracking error.
  */
 function buildMotionConePolygon(
   lat: number,
   lon: number,
   bearingToDeg: number,
   speedKt: number,
+  horizonMin: number,
+  errNm?: number | null,
 ): GeoJSON.Position[][] | null {
-  if (speedKt < 8 || speedKt > 130) return null;
+  if (speedKt < 8 || speedKt > 130 || horizonMin < 15) return null;
   const speedKmh = speedKt * KT_TO_KMH;
-  const steps = [0, 15, 30, 45];
+  const steps: number[] = [0];
+  for (let m = 15; m <= horizonMin; m += 15) steps.push(m);
   const leftEdge: GeoJSON.Position[] = [];
   const rightEdge: GeoJSON.Position[] = [];
+  const hasScitErr = typeof errNm === 'number' && Number.isFinite(errNm) && errNm > 0;
 
   for (const mins of steps) {
     const distKm = speedKmh * (mins / 60);
-    // Half-width grows from 2.2 km at origin to max(6 km, 24% of travel distance) at +45m (~±13.5° cone)
-    const halfWidthKm = mins === 0 ? 2.2 : Math.max(4.5, distKm * 0.24);
+    let halfWidthKm = mins === 0 ? 2.2 : Math.max(4.5, distKm * 0.24);
+    if (mins > 0 && hasScitErr) {
+      const scitSpreadKm = errNm * KT_TO_KMH * (mins / 15) * 1.35;
+      halfWidthKm = Math.max(3.5, Math.min(distKm * 0.36, Math.max(distKm * 0.16, scitSpreadKm)));
+    }
     const center =
       mins === 0
         ? ([lon, lat] as [number, number])
@@ -168,10 +140,208 @@ function buildMotionConePolygon(
     rightEdge.push(rightPt);
   }
 
-  // Soft curved nose tip beyond +45m center
-  const tip45 = destinationPoint(lat, lon, bearingToDeg, speedKmh * (45 / 60) + 3.2);
-  const ring: GeoJSON.Position[] = [...leftEdge, tip45, ...rightEdge.toReversed(), leftEdge[0]];
+  const tip = destinationPoint(lat, lon, bearingToDeg, speedKmh * (horizonMin / 60) + 3.2);
+  const ring: GeoJSON.Position[] = [...leftEdge, tip, ...rightEdge.toReversed(), leftEdge[0]];
   return [ring];
+}
+
+function selectNstRadarRequests(
+  cells: StormCellAttribute[],
+  focusCenter?: [number, number],
+): Array<{ nexrad: string; validIso: string }> {
+  const bySite = new Map<
+    string,
+    { nexrad: string; validIso: string; maxRank: number; count: number; minDistSq: number }
+  >();
+  for (const c of cells) {
+    const rank = severityRank(c.severityTier);
+    const distSq = focusCenter ? (c.lon - focusCenter[0]) ** 2 + (c.lat - focusCenter[1]) ** 2 : 0;
+    const prev = bySite.get(c.nexrad);
+    if (!prev) {
+      bySite.set(c.nexrad, {
+        nexrad: c.nexrad,
+        validIso: c.validIso,
+        maxRank: rank,
+        count: 1,
+        minDistSq: distSq,
+      });
+    } else {
+      prev.maxRank = Math.max(prev.maxRank, rank);
+      prev.count++;
+      prev.minDistSq = Math.min(prev.minDistSq, distSq);
+      if (c.validIso > prev.validIso) prev.validIso = c.validIso;
+    }
+  }
+  return Array.from(bySite.values())
+    .toSorted((a, b) => {
+      if (focusCenter && a.minDistSq !== b.minDistSq) {
+        const aNear = a.minDistSq < 144; // ~12 deg around viewport center
+        const bNear = b.minDistSq < 144;
+        if (aNear !== bNear) return aNear ? -1 : 1;
+      }
+      if (b.maxRank !== a.maxRank) return b.maxRank - a.maxRank;
+      if (focusCenter && a.minDistSq !== b.minDistSq) return a.minDistSq - b.minDistSq;
+      return b.count - a.count;
+    })
+    .slice(0, MAX_NST_RADARS)
+    .map(({ nexrad, validIso }) => ({ nexrad, validIso }));
+}
+
+function appendConeFeature(
+  cell: StormCellAttribute,
+  rank: number,
+  horizonMin: number,
+  errNm: number | null | undefined,
+  baseProps: Record<string, unknown>,
+  coneFeatures: GeoJSON.Feature[],
+): void {
+  if (rank < 2) return;
+  const cone = buildMotionConePolygon(
+    cell.lat,
+    cell.lon,
+    cell.motionToDeg,
+    cell.speedKt,
+    horizonMin,
+    errNm,
+  );
+  if (!cone) return;
+  coneFeatures.push({
+    type: 'Feature',
+    geometry: { type: 'Polygon', coordinates: cone },
+    properties: baseProps,
+  });
+}
+
+function appendNstTrackGeometry(
+  cell: StormCellAttribute,
+  rank: number,
+  nstTrack: NstCellTrack,
+  baseProps: Record<string, unknown>,
+  trackFeatures: GeoJSON.Feature[],
+  waypointFeatures: GeoJSON.Feature[],
+  coneFeatures: GeoJSON.Feature[],
+): void {
+  cell.trackSource = 'nst';
+  cell.isNewCell = nstTrack.isNew;
+  cell.pastPointsCount = nstTrack.pastPoints.length;
+  cell.fcstErrNm = nstTrack.fcstErrNm;
+  cell.meanErrNm = nstTrack.meanErrNm;
+
+  if (nstTrack.pastTrack.length >= 2) {
+    const anchoredPast = [...nstTrack.pastTrack.slice(0, -1), [cell.lon, cell.lat]];
+    trackFeatures.push({
+      type: 'Feature',
+      geometry: { type: 'LineString', coordinates: anchoredPast },
+      properties: { ...baseProps, kind: 'past' },
+    });
+    for (const pt of nstTrack.pastPoints) {
+      waypointFeatures.push({
+        type: 'Feature',
+        geometry: { type: 'Point', coordinates: pt },
+        properties: { ...baseProps, kind: 'past', label: '' },
+      });
+    }
+  }
+
+  const stops = nstTrack.forecastPoints;
+  cell.forecastHorizonMin = stops.length > 0 ? stops[stops.length - 1].minutes : 0;
+  if (stops.length === 0) return;
+
+  trackFeatures.push({
+    type: 'Feature',
+    geometry: {
+      type: 'LineString',
+      coordinates: [[cell.lon, cell.lat], ...stops.map((s) => s.coord)],
+    },
+    properties: { ...baseProps, kind: 'forecast' },
+  });
+  for (const s of stops) {
+    waypointFeatures.push({
+      type: 'Feature',
+      geometry: { type: 'Point', coordinates: s.coord },
+      properties: { ...baseProps, kind: 'forecast', label: `+${s.minutes}m` },
+    });
+  }
+  appendConeFeature(
+    cell,
+    rank,
+    cell.forecastHorizonMin,
+    nstTrack.meanErrNm ?? nstTrack.fcstErrNm,
+    baseProps,
+    coneFeatures,
+  );
+}
+
+function appendVectorFallbackGeometry(
+  cell: StormCellAttribute,
+  rank: number,
+  baseProps: Record<string, unknown>,
+  trackFeatures: GeoJSON.Feature[],
+  waypointFeatures: GeoJSON.Feature[],
+  coneFeatures: GeoJSON.Feature[],
+): void {
+  cell.trackSource = 'vector';
+  cell.pastPointsCount = 0;
+  if (cell.speedKt < 5 || cell.speedKt > 130) {
+    cell.forecastHorizonMin = 0;
+    return;
+  }
+
+  const speedKmh = cell.speedKt * KT_TO_KMH;
+  const stops: Array<{ pt: [number, number]; label: string }> = [15, 30, 45, 60].map((m) => ({
+    pt: destinationPoint(cell.lat, cell.lon, cell.motionToDeg, speedKmh * (m / 60)),
+    label: `+${m}m`,
+  }));
+  cell.forecastHorizonMin = 60;
+
+  trackFeatures.push({
+    type: 'Feature',
+    geometry: {
+      type: 'LineString',
+      coordinates: [[cell.lon, cell.lat], ...stops.map((s) => s.pt)],
+    },
+    properties: { ...baseProps, kind: 'forecast' },
+  });
+  for (const s of stops) {
+    waypointFeatures.push({
+      type: 'Feature',
+      geometry: { type: 'Point', coordinates: s.pt },
+      properties: { ...baseProps, kind: 'forecast', label: s.label },
+    });
+  }
+  appendConeFeature(cell, rank, 60, null, baseProps, coneFeatures);
+}
+
+function appendCellTrackGeometry(params: {
+  cell: StormCellAttribute;
+  rank: number;
+  nstTrack: NstCellTrack | undefined;
+  trackFeatures: GeoJSON.Feature[];
+  waypointFeatures: GeoJSON.Feature[];
+  coneFeatures: GeoJSON.Feature[];
+}): void {
+  const { cell, rank, nstTrack, trackFeatures, waypointFeatures, coneFeatures } = params;
+  const baseProps = { id: cell.id, severityTier: cell.severityTier, rank, color: cell.color };
+  if (nstTrack) {
+    appendNstTrackGeometry(
+      cell,
+      rank,
+      nstTrack,
+      baseProps,
+      trackFeatures,
+      waypointFeatures,
+      coneFeatures,
+    );
+    return;
+  }
+  appendVectorFallbackGeometry(
+    cell,
+    rank,
+    baseProps,
+    trackFeatures,
+    waypointFeatures,
+    coneFeatures,
+  );
 }
 
 export function createEmptyStormTracksBundle(): StormTracksBundle {
@@ -190,13 +360,15 @@ export function createEmptyStormTracksBundle(): StormTracksBundle {
 }
 
 /**
- * Fetches live NEXRAD Storm Attributes (TVS, Mesocyclone, Hail Size/POH/POSH, VIL, Echo Tops,
- * and Storm Motion) directly from Iowa Environmental Mesonet (`Access-Control-Allow-Origin: *`).
- *
- * Deduplicates overlapping detections from neighboring WSR-88D domes and synthesizes
- * +15m / +30m / +45m projected motion tracks & forecast uncertainty cones.
+ * Fetches live NEXRAD Storm Attributes (TVS, Mesocyclone, Hail Size/POH/POSH, VIL, Echo Tops)
+ * from Iowa Environmental Mesonet and fuses live WSR-88D Level III Product 58 (NST / SCIT)
+ * curved observed past trails + variable 15–60 min forecast positions & forecast error directly
+ * from NSF Unidata's public AWS S3 bucket (`Access-Control-Allow-Origin: *`).
  */
-export async function fetchNexradStormTracks(signal?: AbortSignal): Promise<StormTracksBundle> {
+export async function fetchNexradStormTracks(
+  signal?: AbortSignal,
+  focusCenter?: [number, number],
+): Promise<StormTracksBundle> {
   const res = await fetchWithTimeout(
     IEM_NEXRAD_ATTR_URL,
     {
@@ -331,6 +503,16 @@ export async function fetchNexradStormTracks(signal?: AbortSignal): Promise<Stor
 
   // Sort ascending by severity so higher-priority cells (TVS/Meso/Hail) draw cleanly on top
   const cells = Array.from(spatialBest.values()).toSorted(compareCellPriority);
+
+  // Lazily stream live WSR-88D Level III Product 58 (NST) tracks for active radars
+  const siteRequests = selectNstRadarRequests(cells, focusCenter);
+  let nstBySite: Map<string, ParsedNstProduct> = new Map();
+  if (siteRequests.length > 0) {
+    nstBySite = await import('../nexrad/nstParser')
+      .then(({ fetchNstTracksForSites }) => fetchNstTracksForSites(siteRequests, signal))
+      .catch(() => new Map<string, ParsedNstProduct>());
+  }
+
   const cellsById: Record<string, StormCellAttribute> = {};
   const cellFeatures: GeoJSON.Feature[] = [];
   const trackFeatures: GeoJSON.Feature[] = [];
@@ -365,68 +547,14 @@ export async function fetchNexradStormTracks(signal?: AbortSignal): Promise<Stor
       },
     });
 
-    // Projected +15m / +30m / +45m storm motion track
-    if (cell.speedKt >= 5 && cell.speedKt <= 130) {
-      const speedKmh = cell.speedKt * KT_TO_KMH;
-      const pt15 = destinationPoint(cell.lat, cell.lon, cell.motionToDeg, speedKmh * 0.25);
-      const pt30 = destinationPoint(cell.lat, cell.lon, cell.motionToDeg, speedKmh * 0.5);
-      const pt45 = destinationPoint(cell.lat, cell.lon, cell.motionToDeg, speedKmh * 0.75);
-
-      trackFeatures.push({
-        type: 'Feature',
-        geometry: {
-          type: 'LineString',
-          coordinates: [[cell.lon, cell.lat], pt15, pt30, pt45],
-        },
-        properties: {
-          id: cell.id,
-          severityTier: cell.severityTier,
-          rank,
-          color: cell.color,
-        },
-      });
-
-      const stops: Array<{ pt: [number, number]; label: string }> = [
-        { pt: pt15, label: '+15m' },
-        { pt: pt30, label: '+30m' },
-        { pt: pt45, label: '+45m' },
-      ];
-      for (const st of stops) {
-        waypointFeatures.push({
-          type: 'Feature',
-          geometry: { type: 'Point', coordinates: st.pt },
-          properties: {
-            id: cell.id,
-            label: st.label,
-            severityTier: cell.severityTier,
-            rank,
-            color: cell.color,
-          },
-        });
-      }
-
-      // Render forecast uncertainty motion cones for severe/strong moving storms
-      if (rank >= 2) {
-        const coneCoords = buildMotionConePolygon(
-          cell.lat,
-          cell.lon,
-          cell.motionToDeg,
-          cell.speedKt,
-        );
-        if (coneCoords) {
-          coneFeatures.push({
-            type: 'Feature',
-            geometry: { type: 'Polygon', coordinates: coneCoords },
-            properties: {
-              id: cell.id,
-              severityTier: cell.severityTier,
-              rank,
-              color: cell.color,
-            },
-          });
-        }
-      }
-    }
+    appendCellTrackGeometry({
+      cell,
+      rank,
+      nstTrack: nstBySite.get(cell.nexrad)?.cellsByStormId.get(cell.stormId),
+      trackFeatures,
+      waypointFeatures,
+      coneFeatures,
+    });
   }
 
   return {

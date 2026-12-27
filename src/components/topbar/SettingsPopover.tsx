@@ -961,7 +961,7 @@ function LayersSettingsTab(props: {
             className={`chip-toggle ${stormTracksEnabled ? 'is-on' : ''}`}
             onClick={onToggleStormTracks}
             aria-pressed={stormTracksEnabled}
-            title="Live NEXRAD storm motion cones (+15m–45m), hail size, Mesocyclone & TVS markers (T)"
+            title="Live WSR-88D SCIT storm tracks (observed past trails + variable 15–60m forecast), hail size, Mesocyclone & TVS markers (T)"
           >
             <Compass size={12} aria-hidden="true" style={{ marginRight: 4, verticalAlign: -1 }} />
             {stormTracksEnabled ? 'Active' : 'Off'}

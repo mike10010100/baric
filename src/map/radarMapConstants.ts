@@ -186,6 +186,7 @@ export const STORM_CONES_SOURCE = 'baric-storm-cones-src';
 export const STORM_CONES_FILL = 'baric-storm-cones-fill';
 export const STORM_CONES_LINE = 'baric-storm-cones-line';
 export const STORM_TRACKS_SOURCE = 'baric-storm-tracks-src';
+export const STORM_PAST_LINE = 'baric-storm-past-line';
 export const STORM_TRACKS_CASING = 'baric-storm-tracks-casing';
 export const STORM_TRACKS_LINE = 'baric-storm-tracks-line';
 export const STORM_WAYPOINTS_SOURCE = 'baric-storm-waypoints-src';

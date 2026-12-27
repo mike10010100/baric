@@ -547,7 +547,7 @@ export function OverlayAndCompositeSections(props: OverlayAndCompositeSectionsPr
             className={`overlay-chip ${overlays.stormTracks ? 'is-on' : ''}`}
             onClick={() => onUpdateOverlays({ stormTracks: !overlays.stormTracks })}
             aria-pressed={overlays.stormTracks}
-            title="Live NEXRAD storm cell tracks (+15m–45m), hail cores, Mesocyclones & TVS (T)"
+            title="Live WSR-88D SCIT storm tracks (observed past trails + variable 15–60m forecast), hail cores, Mesocyclones & TVS (T)"
           >
             <Compass size={13} aria-hidden="true" /> Storm Tracks
             {overlays.stormTracks && stormSevereCount > 0 && (

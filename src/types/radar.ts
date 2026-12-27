@@ -765,6 +765,18 @@ export interface StormCellAttribute {
   severityTier: StormSeverityTier;
   color: string;
   badgeLabel: string;
+  /** 'nst' when enriched from live WSR-88D Level III Product 58 (SCIT), 'vector' when estimated from motion vector */
+  trackSource?: 'nst' | 'vector';
+  /** True when WSR-88D SCIT classifies this as a newly detected cell with no forecast track yet */
+  isNewCell?: boolean;
+  /** Published forecast horizon in minutes (0, 15, 30, 45, or 60) */
+  forecastHorizonMin?: number;
+  /** Count of observed past volume-scan centroids in the curved SCIT history trail */
+  pastPointsCount?: number;
+  /** WSR-88D SCIT latest forecast error (nautical miles) */
+  fcstErrNm?: number | null;
+  /** WSR-88D SCIT mean historical forecast error (nautical miles) */
+  meanErrNm?: number | null;
 }
 
 export interface StormTracksBundle {

@@ -57,7 +57,7 @@ Named after the baric pressure systems and isobars that drive wind and storms, B
 - **Browser-Native NEXRAD Level II Engine:** Streams raw binary Archive2 volumes directly from NOAA's public AWS S3 bucket (`unidata-nexrad-level2`), decompresses BZip2 and parses **Message Type 31** radials in a dedicated Web Worker (`level2Worker.ts`), progressively buffering 6–8 scans for 60 FPS animated polar loops.
 - **Moments, Tilt & Beam Telemetry:** Renders `REF`, `VEL`, `SRV`, `RHO` (CC), `ZDR`, `SW`, and `PHI` across elevation tilts with 4/3 Earth-radius cursor beam-height telemetry, plus single-site FAA TDWR (`bref1` / `bvel`) via NOAA OpenGeo WMS.
 - **Dual-Pane Split View & Terrain-Aware RHI:** Synchronized side-by-side panes for comparing two moments (e.g. `REF` | `VEL` or `SRV` | `CC`), plus interactive **Range-Height Indicator (RHI)** vertical cross-sections with one-click Auto-Slice Core and live Mapterhorn DEM mountain-ridge / beam-blockage profiles.
-- **Severe Weather Overlays:** Live IEM **NEXRAD Storm Tracks** (`+15m/+30m/+45m` motion cones, hail size, VIL, Mesocyclone, TVS/ETVS), fused **NOAA GOES-19/18 GLM + EUMETSAT MTG-I1 Lightning Imager** (`L`) across the Americas, Europe, Africa, and the Middle East, **SPC Day 1 Convective Outlooks**, and 24-hour **Local Storm Reports**.
+- **Severe Weather Overlays:** Live WSR-88D **NEXRAD Storm Tracks** fusing IEM cell attributes (hail size, VIL, Mesocyclone, TVS/ETVS) with raw Level III Product 58 (`NST` / SCIT) observed curved past trails, variable `+15m/+30m/+45m/+60m` error-filtered forecast positions, and SCIT error-scaled uncertainty cones, alongside fused **NOAA GOES-19/18 GLM + EUMETSAT MTG-I1 Lightning Imager** (`L`), **SPC Day 1 Convective Outlooks**, and 24-hour **Local Storm Reports**.
 
 ### Granular Per-Metric Units & Accessibility
 - **Independent Unit Controls (`src/utils/units.ts`):** Mix and match **Temperature** (`°F` / `°C`), **Wind** (`mph` / `kt` / `km/h` / `m/s`), **Pressure** (`hPa` / `inHg`), and **Distance / Waves** (`mi · ft` / `km · m`)—plus one-tap **Imperial** and **Metric** presets—persisted in `localStorage` and applied live across the drawer, isobars, telemetry bar, buoys, soundings, and trip planner.
@@ -133,6 +133,7 @@ baric/
 │   │   └── WindParticleLayer.ts# WebGL2 2,400-ribbon multi-altitude & Stacked 3D wind layer
 │   ├── nexrad/
 │   │   ├── s3Client.ts         # Browser-direct AWS S3 XML listing for unidata-nexrad-level2
+│   │   ├── nstParser.ts        # Pure-TS NEXRAD Level III Product 58 (NST / SCIT) past/forecast track parser
 │   │   ├── bzip2.ts            # Pure-TS BZip2 block decompressor for Archive2 chunks
 │   │   ├── level2Parser.ts     # NOAA ICD 2620010 Archive2 & Message Type 31 parser
 │   │   ├── level2Worker.ts     # Dedicated progressive multi-scan Level II loop Web Worker
@@ -153,7 +154,7 @@ baric/
 │   │   ├── satellite.ts        # RealEarth scan catalog, multi-constellation routing & RGB styling
 │   │   ├── satelliteWind.ts    # 6×6 wind grid -> 144-byte GPU cloud-advection texture packer
 │   │   ├── lightning.ts        # GOES-19/18 GLM Flash Extent Density protocol & 3D peak extractor
-│   │   ├── stormTracks.ts      # IEM NEXRAD storm attributes, motion cones & severity classifier
+│   │   ├── stormTracks.ts      # IEM NEXRAD storm attributes fused with live Level III NST (SCIT) past/forecast tracks
 │   │   ├── wind.ts             # Coarse 6×6 Open-Meteo multi-altitude wind & MSLP grid cache
 │   │   ├── isobars.ts          # Bicubic marching-squares isobars & H/L pressure center detector
 │   │   ├── isobarWorker.ts     # Off-thread Web Worker wrapper for isobar generation
@@ -302,7 +303,7 @@ All meteorological and cartographic feeds below are verified directly against `s
 | Provider | Feeds Used | Endpoint(s) |
 | --- | --- | --- |
 | **NOAA / NWS OpenGeo** | US 1 km QC Reflectivity (`*_bref_qcd`), Precip Type (`*_pcpn_typ`), 1 km Enhanced Echo Tops (`*_neet_v18`) for CONUS/AK/HI/PR; single-site FAA TDWR WMS (`bref1`/`bvel`) | `opengeo.ncep.noaa.gov` |
-| **NOAA / NSF Unidata Open Data (AWS S3)** | Raw WSR-88D NEXRAD Level II Archive2 binary volumes | `unidata-nexrad-level2.s3.amazonaws.com` |
+| **NOAA / NSF Unidata Open Data (AWS S3)** | Raw WSR-88D NEXRAD Level II Archive2 binary volumes & Level III Product 58 (`NST`) SCIT storm tracks | `unidata-nexrad-level2.s3.amazonaws.com`, `unidata-nexrad-level3.s3.amazonaws.com` |
 | **Environment and Climate Change Canada (ECCC)** | MSC GeoMet 1 km Rain (`RADAR_1KM_RRAI`) & Dual-Pol Surface Precip Type (`Radar_1km_SfcPrecipType`) WMS; Canada OGC weather warnings & watches | `geo.weather.gc.ca`, `api.weather.gc.ca` |
 | **Iowa Environmental Mesonet (IEM)** | NOAA HRRR 3 km reflectivity/precip-type tiles (`REFP`/`REFD`) & model init metadata, NEXRAD N0Q tiles, live NEXRAD storm attributes (`nexrad_attr.geojson`), 24h Local Storm Reports (`lsr.geojson`) | `mesonet.agron.iastate.edu` |
 | **National Weather Service & NOAA MapServer** | Active US warning polygons, radar station catalog, US point forecasts, SPC Day 1 Convective Outlooks, WPC Surface Weather Fronts, NOHRSC Snow Depth, NHC Tropical Cyclones & 5-Day Cones, NDGD Wildfire Smoke Forecast | `api.weather.gov`, `mapservices.weather.noaa.gov`, `services9.arcgis.com` |
