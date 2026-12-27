@@ -287,6 +287,15 @@ function renderPackedFieldToBitmap(
   return canvas.transferToImageBitmap();
 }
 
+function sanitizeTileUrl(raw: string): string | null {
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === 'https:' ? parsed.href : null;
+  } catch {
+    return null;
+  }
+}
+
 async function fetchTaskPixels(
   task: UpstreamTileTask,
   resPx: number,
@@ -294,7 +303,9 @@ async function fetchTaskPixels(
   signal: AbortSignal,
 ): Promise<{ pixels: Uint8ClampedArray | null; ok: boolean }> {
   try {
-    const res = await fetchWithTimeout(task.url, { mode: 'cors', signal }, WORKER_FETCH_TIMEOUT_MS);
+    const safeUrl = sanitizeTileUrl(task.url);
+    if (!safeUrl) return { pixels: null, ok: false };
+    const res = await fetchWithTimeout(safeUrl, { mode: 'cors', signal }, WORKER_FETCH_TIMEOUT_MS);
     if (!res.ok) return { pixels: null, ok: false };
     const blob = await res.blob();
     if (signal.aborted) return { pixels: null, ok: false };
@@ -413,7 +424,9 @@ async function fetchEchoTopIntoField(
   signal: AbortSignal,
 ): Promise<{ ok: boolean; anyData: boolean }> {
   try {
-    const resp = await fetchWithTimeout(url, { mode: 'cors', signal }, WORKER_FETCH_TIMEOUT_MS);
+    const safeUrl = sanitizeTileUrl(url);
+    if (!safeUrl) return { ok: false, anyData: false };
+    const resp = await fetchWithTimeout(safeUrl, { mode: 'cors', signal }, WORKER_FETCH_TIMEOUT_MS);
     if (!resp.ok) return { ok: false, anyData: false };
     const blob = await resp.blob();
     if (signal.aborted) return { ok: true, anyData: false };
@@ -598,8 +611,13 @@ async function handlePassthroughRender(
 ): Promise<void> {
   let bitmap: ImageBitmap | null = null;
   try {
+    const safeUrl = sanitizeTileUrl(task.url);
+    if (!safeUrl) {
+      postEmpty(id, false);
+      return;
+    }
     const resp = await fetchWithTimeout(
-      task.url,
+      safeUrl,
       { mode: 'cors', signal: controller.signal },
       WORKER_FETCH_TIMEOUT_MS,
     );
@@ -691,6 +709,7 @@ async function handleRenderTasks(
 }
 
 self.addEventListener('message', (ev: MessageEvent<TileWorkerRequest>) => {
+  if (ev.origin && ev.origin !== self.location.origin) return;
   const msg = ev.data;
   if (!msg || typeof msg !== 'object') return;
 

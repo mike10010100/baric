@@ -16,13 +16,16 @@ export interface Level2ScanRef {
 const BUCKET_URL = 'https://unidata-nexrad-level2.s3.amazonaws.com';
 const S3_LIST_TIMEOUT_MS = 15_000;
 
+const XML_ENTITY_MAP: Record<string, string> = {
+  '&amp;': '&',
+  '&lt;': '<',
+  '&gt;': '>',
+  '&quot;': '"',
+  '&apos;': "'",
+};
+
 function decodeXmlEntities(raw: string): string {
-  return raw
-    .replace(/&amp;/g, '&')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'");
+  return raw.replace(/&(amp|lt|gt|quot|apos);/g, (entity) => XML_ENTITY_MAP[entity] ?? entity);
 }
 
 function utcDatePrefix(date: Date, stationId: string): string {

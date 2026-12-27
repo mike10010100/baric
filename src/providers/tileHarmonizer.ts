@@ -381,6 +381,9 @@ class TileWorkerPool {
       );
       return worker;
     } catch {
+      // Permanently mark slot exhausted if Worker construction throws (e.g., strict CSP)
+      // so hasHealthyWorker() flips false and callers immediately fall back to main thread.
+      this.crashCounts[idx] = MAX_WORKER_RESPAWNS + 1;
       return null;
     }
   }

@@ -89,6 +89,55 @@ export function decodeEchoTopByteToKft(byteVal: number): number {
   return (Math.min(255, byteVal) / 255) * ECHO_TOP_MAX_KFT;
 }
 
+// Pass 0 constants: 3x3 outlier despiker (10 kft jump tolerance above 2nd-highest neighbor)
+const SPIKE_TOL = 36; // ~10 kft in 0..255 (0..70 kft) byte space
+const CREST_STEP = 18; // ~5 kft gentle local crest cap above neighborhood
+const SOLO_KILL = 55; // ~15 kft isolated single-pixel clutter cutoff
+
+function despikeEchoTopPixel(
+  raw: Uint8Array,
+  size: number,
+  x: number,
+  y: number,
+  center: number,
+): number {
+  const yMin = y > 0 ? y - 1 : 0;
+  const yMax = y < size - 1 ? y + 1 : size - 1;
+  const xMin = x > 0 ? x - 1 : 0;
+  const xMax = x < size - 1 ? x + 1 : size - 1;
+  let max1 = 0;
+  let max2 = 0;
+  let activeCnt = 0;
+
+  for (let ny = yMin; ny <= yMax; ny++) {
+    const nRow = ny * size;
+    for (let nx = xMin; nx <= xMax; nx++) {
+      if (nx === x && ny === y) continue;
+      const v = raw[nRow + nx];
+      if (v > 0) {
+        activeCnt++;
+        if (v >= max1) {
+          max2 = max1;
+          max1 = v;
+        } else if (v > max2) {
+          max2 = v;
+        }
+      }
+    }
+  }
+
+  if (activeCnt === 0) {
+    return center > SOLO_KILL ? 0 : Math.min(center, 36);
+  }
+  if (activeCnt === 1) {
+    return center > max1 + SPIKE_TOL ? Math.min(center, max1 + CREST_STEP) : center;
+  }
+  if (center > max2 + SPIKE_TOL) {
+    return Math.min(center, max2 + CREST_STEP);
+  }
+  return center;
+}
+
 /**
  * Removes isolated 1-2 pixel NOAA MRMS radar clutter spikes (e.g. solitary 50-70 kft artifacts
  * embedded inside 10-14 kft winter snow) while 100% preserving real multi-pixel thunderstorm
@@ -101,53 +150,12 @@ export function smoothEchoTopField(raw: Uint8Array, size: number): Uint8Array {
   if (raw.length < pixelCount) return new Uint8Array(pixelCount);
   const despiked = new Uint8Array(pixelCount);
 
-  // Pass 0: 3x3 outlier despiker (10 kft jump tolerance above 2nd-highest of 8 neighbors)
-  const SPIKE_TOL = 36; // ~10 kft in 0..255 (0..70 kft) byte space
-  const CREST_STEP = 18; // ~5 kft gentle local crest cap above neighborhood
-  const SOLO_KILL = 55; // ~15 kft isolated single-pixel clutter cutoff
-
   for (let y = 0; y < size; y++) {
     const rowOff = y * size;
-    const yMin = y > 0 ? y - 1 : 0;
-    const yMax = y < size - 1 ? y + 1 : size - 1;
     for (let x = 0; x < size; x++) {
       const center = raw[rowOff + x];
       if (center === 0) continue;
-
-      const xMin = x > 0 ? x - 1 : 0;
-      const xMax = x < size - 1 ? x + 1 : size - 1;
-      let max1 = 0;
-      let max2 = 0;
-      let activeCnt = 0;
-
-      for (let ny = yMin; ny <= yMax; ny++) {
-        const nRow = ny * size;
-        for (let nx = xMin; nx <= xMax; nx++) {
-          if (nx === x && ny === y) continue;
-          const v = raw[nRow + nx];
-          if (v > 0) {
-            activeCnt++;
-            if (v >= max1) {
-              max2 = max1;
-              max1 = v;
-            } else if (v > max2) {
-              max2 = v;
-            }
-          }
-        }
-      }
-
-      if (activeCnt === 0) {
-        // Completely isolated 1-pixel speckle surrounded by clear sky
-        despiked[rowOff + x] = center > SOLO_KILL ? 0 : Math.min(center, 36);
-      } else if (activeCnt === 1 && center > max1 + SPIKE_TOL) {
-        despiked[rowOff + x] = Math.min(center, max1 + CREST_STEP);
-      } else if (center > max2 + SPIKE_TOL) {
-        // At least 6-7 of 8 neighbors are >10 kft lower -> 1-2 px clutter spike
-        despiked[rowOff + x] = Math.min(center, max2 + CREST_STEP);
-      } else {
-        despiked[rowOff + x] = center;
-      }
+      despiked[rowOff + x] = despikeEchoTopPixel(raw, size, x, y, center);
     }
   }
 

@@ -103,6 +103,37 @@ export function computeBeamHeightM(
 /**
  * Binary-searches the nearest radial azimuth and samples the exact polar gate value at (targetLat, targetLon).
  */
+/**
+ * Finds the index of the radial in a sorted circular azimuth array (`[0, 360)`)
+ * nearest to `azimuthDeg`, properly wrapping across 0°/360° in both directions.
+ */
+export function findNearestRadialIndex(az: Float32Array, azimuthDeg: number): number {
+  const n = az.length;
+  let lo = 0;
+  let hi = n - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (az[mid] < azimuthDeg) lo = mid + 1;
+    else hi = mid;
+  }
+
+  // Compare lo against BOTH circular neighbors so azimuthDeg > az[n - 1] wraps to az[0]
+  const prev = (lo - 1 + n) % n;
+  const next = (lo + 1) % n;
+  let bestRadial = lo;
+  let bestDiff = angularDiffDeg(az[lo], azimuthDeg);
+  const diffPrev = angularDiffDeg(az[prev], azimuthDeg);
+  if (diffPrev < bestDiff) {
+    bestRadial = prev;
+    bestDiff = diffPrev;
+  }
+  const diffNext = angularDiffDeg(az[next], azimuthDeg);
+  if (diffNext < bestDiff) {
+    bestRadial = next;
+  }
+  return bestRadial;
+}
+
 export function samplePolarTilt(
   siteLat: number,
   siteLon: number,
@@ -141,19 +172,7 @@ export function samplePolarTilt(
       value: null,
     };
   }
-  let lo = 0;
-  let hi = n - 1;
-  while (lo < hi) {
-    const mid = (lo + hi) >> 1;
-    if (az[mid] < azimuthDeg) lo = mid + 1;
-    else hi = mid;
-  }
-
-  // Compare lo vs prev radial with circular wraparound
-  const prev = (lo - 1 + n) % n;
-  const diffLo = angularDiffDeg(az[lo], azimuthDeg);
-  const diffPrev = angularDiffDeg(az[prev], azimuthDeg);
-  const bestRadial = diffPrev < diffLo ? prev : lo;
+  const bestRadial = findNearestRadialIndex(az, azimuthDeg);
 
   const rawVal = readSliceGate(slice, bestRadial * slice.gateCount + gateIdx);
   const value = Number.isNaN(rawVal) ? null : rawVal;

@@ -362,9 +362,8 @@ export function sampleMarineAt(
   if (!grid || !grid.hasWaterData) return null;
   if (lat < grid.south || lat > grid.north) return null;
 
-  let adjLon = lon;
-  if (adjLon < grid.west - 180) adjLon += 360;
-  else if (adjLon > grid.east + 180) adjLon -= 360;
+  const gridMid = (grid.west + grid.east) * 0.5;
+  const adjLon = lon + Math.round((gridMid - lon) / 360) * 360;
   if (adjLon < grid.west || adjLon > grid.east) return null;
 
   const fx = ((adjLon - grid.west) / Math.max(1e-6, grid.east - grid.west)) * (grid.cols - 1);
