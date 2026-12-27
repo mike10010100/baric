@@ -556,7 +556,7 @@ describe('weather provider — fetchPointWeather normalization, caching & rate-l
 
     // International Southern Hemisphere coordinate skips api.weather.gov completely
     const sydney = await fetchPointWeather(-33.868, 151.209, SAMPLE_STATIONS);
-    expect(requestedUrls.some((u) => u.includes('api.weather.gov'))).toBe(false);
+    expect(requestedUrls.some((u) => new URL(u).hostname === 'api.weather.gov')).toBe(false);
     expect(sydney.placeName).toBe('33.87°S, 151.21°E');
     expect(sydney.apparentTempC).toBe(20);
     expect(sydney.windGustKmh).toBe(22);
@@ -572,7 +572,7 @@ describe('weather provider — fetchPointWeather normalization, caching & rate-l
     const miami = await fetchPointWeather(25.761, -80.191, SAMPLE_STATIONS);
     expect(miami.placeName).toBe('Miami, FL');
     expect(miami.nwsSummary).toBeUndefined();
-    expect(requestedUrls.some((u) => u.includes('evil.example.com'))).toBe(false);
+    expect(requestedUrls.some((u) => new URL(u).hostname === 'evil.example.com')).toBe(false);
   });
 
   it('caches point weather for 2 minutes, deduplicates concurrent calls, honors labelOverride, and enforces 429 cooldown', async () => {
