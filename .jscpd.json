@@ -1,0 +1,13 @@
+{
+  "threshold": 3.5,
+  "minLines": 12,
+  "minTokens": 80,
+  "reporters": ["consoleFull"],
+  "path": ["src", "worker/src"],
+  "ignore": [
+    "**/*.css",
+    "src/data/stations.ts",
+    "src/data/palettes.ts",
+    "worker/dist/**"
+  ]
+}

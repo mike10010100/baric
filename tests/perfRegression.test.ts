@@ -13,6 +13,9 @@ import type { UpstreamTileTask } from '../src/providers/registry';
 import type { HourlyAirColumn, HourlyForecastPoint } from '../src/types/radar';
 import { IMPERIAL_UNIT_PREFS } from '../src/utils/units';
 
+/** V8 bytecode coverage instrumentation adds ~3-4x overhead; keep uninstrumented `npm run test` strict (1x). */
+const BUDGET_SCALE = process.env.BARIC_COVERAGE === '1' ? 4 : 1;
+
 /**
  * Deterministic performance & numerical regression guards for Baric's CPU-hot client engines.
  * Budgets are deliberately generous for shared CI runners while still catching accidental
@@ -55,7 +58,7 @@ describe('hot-path numerical engine performance & regression guards', () => {
 
     expect(bundle.contours.features.length).toBeGreaterThan(4);
     expect(bundle.centers.features.length).toBeGreaterThanOrEqual(2);
-    expect(elapsedMs).toBeLessThan(500);
+    expect(elapsedMs).toBeLessThan(500 * BUDGET_SCALE);
   });
 
   it('estimatePaddedOpticalFlow + advectPaddedNowcastField track a 256x256 translating storm within budget', () => {
@@ -121,7 +124,7 @@ describe('hot-path numerical engine performance & regression guards', () => {
       if (advected[i] !== 0) nonZero++;
     }
     expect(nonZero).toBeGreaterThan(800);
-    expect(elapsedMs).toBeLessThan(1500);
+    expect(elapsedMs).toBeLessThan(1500 * BUDGET_SCALE);
   });
 
   it('mergeUpstreamTaskPixels fuses 256x256 multi-agency RGBA buffers within budget', () => {
@@ -163,7 +166,7 @@ describe('hot-path numerical engine performance & regression guards', () => {
     expect(merged.packedField).not.toBeNull();
     expect(merged.packedField?.length).toBe(resPx * resPx);
     expect(merged.cacheable).toBe(true);
-    expect(elapsedMs).toBeLessThan(500);
+    expect(elapsedMs).toBeLessThan(500 * BUDGET_SCALE);
   });
 
   it('analyzeAirColumn24h solves 24-hour sounding thermodynamics within budget', () => {
@@ -249,6 +252,6 @@ describe('hot-path numerical engine performance & regression guards', () => {
     expect(analysis).not.toBeNull();
     expect(analysis?.hourlyMetrics).toHaveLength(24);
     expect(analysis?.hourlyMetrics[15]?.capeJkg).toBeGreaterThanOrEqual(1800);
-    expect(elapsedMs).toBeLessThan(300);
+    expect(elapsedMs).toBeLessThan(300 * BUDGET_SCALE);
   });
 });
