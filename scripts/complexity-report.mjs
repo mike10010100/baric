@@ -11,8 +11,8 @@ import { resolve } from 'node:path';
  * Ratchet ceilings below reflect the post-hardening ratcheted ceiling (down from
  * 255 max / 221 functions > 15 initially and 94 max / 165 functions > 15 in Phase C).
  */
-const MAX_SINGLE_FUNCTION_SCORE = 72;
-const MAX_FUNCTIONS_OVER_THRESHOLD = 160;
+const MAX_SINGLE_FUNCTION_SCORE = 66;
+const MAX_FUNCTIONS_OVER_THRESHOLD = 157;
 const CHECK_MODE = process.argv.includes('--check');
 
 const biomeBin = resolve(

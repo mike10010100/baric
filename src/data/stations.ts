@@ -528,6 +528,74 @@ function isValidRadarStation(item: unknown): item is RadarStation {
   );
 }
 
+function readCachedStations(): RadarStation[] | null {
+  try {
+    const cached = sessionStorage.getItem(CACHE_KEY);
+    if (!cached) return null;
+    const parsed = JSON.parse(cached) as unknown;
+    if (!Array.isArray(parsed)) return null;
+    const valid = parsed.filter(isValidRadarStation);
+    return valid.length > 80 ? valid : null;
+  } catch {
+    return null;
+  }
+}
+
+function classifyNwsStationType(id: string, rawType: string): 'TDWR' | 'WSR-88D' | null {
+  if (id.length !== 4 || rawType.includes('PROFILER')) return null;
+  if (rawType.includes('TDWR') || (id.startsWith('T') && id !== 'TJUA')) return 'TDWR';
+  if (
+    rawType.includes('WSR') ||
+    id.startsWith('K') ||
+    id.startsWith('P') ||
+    id.startsWith('R') ||
+    id === 'TJUA'
+  ) {
+    return 'WSR-88D';
+  }
+  return null;
+}
+
+function parseNwsStationFeature(f: NwsStationFeature, seen: Set<string>): RadarStation | null {
+  if (!f || typeof f !== 'object') return null;
+  const props = f.properties;
+  const coords = f.geometry?.coordinates;
+  if (!props?.id || !Array.isArray(coords) || coords.length < 2) return null;
+  const [lon, lat] = coords;
+  if (!Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180) {
+    return null;
+  }
+  const id = props.id.trim().toUpperCase();
+  if (!id || seen.has(id)) return null;
+  const stationType = classifyNwsStationType(id, (props.stationType ?? '').toUpperCase());
+  if (!stationType) return null;
+
+  seen.add(id);
+  const rawName = typeof props.name === 'string' ? props.name : id;
+  const parts = rawName.split(',');
+  const elevRaw = props.elevation?.value;
+  return {
+    id,
+    name: parts[0]?.trim() || id,
+    state: parts[1]?.trim().slice(0, 2) || FALLBACK_STATE_BY_ID.get(id) || '',
+    country: 'US',
+    lon,
+    lat,
+    elevationM: typeof elevRaw === 'number' && Number.isFinite(elevRaw) ? Math.round(elevRaw) : 0,
+    stationType,
+    rdaStatus:
+      typeof props.rda?.properties?.status === 'string' ? props.rda.properties.status : undefined,
+  };
+}
+
+function persistCachedStations(stations: RadarStation[]): void {
+  try {
+    sessionStorage.setItem(CACHE_KEY, JSON.stringify(stations));
+  } catch {
+    // Ignore quota errors
+  }
+}
+
 export async function loadRadarStations(): Promise<RadarStation[]> {
   if (stationsPromise) {
     if (stationsLoadedFromRemote || Date.now() < stationsRetryAfterMs) {
@@ -537,20 +605,10 @@ export async function loadRadarStations(): Promise<RadarStation[]> {
   }
 
   const task = (async (): Promise<RadarStation[]> => {
-    try {
-      const cached = sessionStorage.getItem(CACHE_KEY);
-      if (cached) {
-        const parsed = JSON.parse(cached);
-        if (Array.isArray(parsed)) {
-          const valid = parsed.filter(isValidRadarStation);
-          if (valid.length > 80) {
-            stationsLoadedFromRemote = true;
-            return valid;
-          }
-        }
-      }
-    } catch {
-      // Ignore storage failures
+    const cached = readCachedStations();
+    if (cached) {
+      stationsLoadedFromRemote = true;
+      return cached;
     }
 
     try {
@@ -564,70 +622,15 @@ export async function loadRadarStations(): Promise<RadarStation[]> {
       const features = Array.isArray(json?.features) ? json.features : [];
       const seen = new Set<string>();
       const stations: RadarStation[] = [];
-
       for (const f of features) {
-        if (!f || typeof f !== 'object') continue;
-        const props = f.properties;
-        const coords = f.geometry?.coordinates;
-        if (!props?.id || !Array.isArray(coords) || coords.length < 2) continue;
-        const lon = coords[0];
-        const lat = coords[1];
-        if (
-          !Number.isFinite(lat) ||
-          !Number.isFinite(lon) ||
-          Math.abs(lat) > 90 ||
-          Math.abs(lon) > 180
-        ) {
-          continue;
-        }
-        const id = props.id.trim().toUpperCase();
-        if (!id || seen.has(id)) continue;
-
-        const rawType = (props.stationType ?? '').toUpperCase();
-        // Exclude wind profilers / 5-char test-bed IDs (e.g. ROCO2); keep 4-char WSR-88D and TDWR radars
-        if (id.length !== 4 || rawType.includes('PROFILER')) continue;
-        const isTdwr = rawType.includes('TDWR') || (id.startsWith('T') && id !== 'TJUA');
-        const isWsr =
-          rawType.includes('WSR') ||
-          id.startsWith('K') ||
-          id.startsWith('P') ||
-          id.startsWith('R') ||
-          id === 'TJUA';
-        if (!isTdwr && !isWsr) continue;
-
-        seen.add(id);
-        const rawName = typeof props.name === 'string' ? props.name : id;
-        const parts = rawName.split(',');
-        const name = parts[0]?.trim() || id;
-        const state = parts[1]?.trim().slice(0, 2) || FALLBACK_STATE_BY_ID.get(id) || '';
-        const elevRaw = props.elevation?.value;
-        const elevationM =
-          typeof elevRaw === 'number' && Number.isFinite(elevRaw) ? Math.round(elevRaw) : 0;
-
-        stations.push({
-          id,
-          name,
-          state,
-          country: 'US',
-          lon,
-          lat,
-          elevationM,
-          stationType: isTdwr ? 'TDWR' : 'WSR-88D',
-          rdaStatus:
-            typeof props.rda?.properties?.status === 'string'
-              ? props.rda.properties.status
-              : undefined,
-        });
+        const parsed = parseNwsStationFeature(f, seen);
+        if (parsed) stations.push(parsed);
       }
 
       if (stations.length > 80) {
         stations.sort((a, b) => a.id.localeCompare(b.id));
         stationsLoadedFromRemote = true;
-        try {
-          sessionStorage.setItem(CACHE_KEY, JSON.stringify(stations));
-        } catch {
-          // Ignore quota errors
-        }
+        persistCachedStations(stations);
         return stations;
       }
     } catch {

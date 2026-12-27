@@ -350,6 +350,66 @@ interface RawEcccAlertFeature {
   };
 }
 
+function classifyEcccSeverity(
+  event: string,
+  alertType: string,
+  risk: string,
+): WeatherAlertFeature['severity'] {
+  const lower = event.toLowerCase();
+  if (risk === 'red' || lower.includes('tornado') || lower.includes('hurricane')) return 'Extreme';
+  if (alertType === 'warning' || risk === 'orange') return 'Severe';
+  if (alertType === 'watch' || risk === 'yellow') return 'Moderate';
+  return 'Minor';
+}
+
+function isEcccExpired(expIso: string | null | undefined, nowMs: number): boolean {
+  if (!expIso) return false;
+  const expMs = Date.parse(expIso);
+  return Number.isFinite(expMs) && expMs < nowMs;
+}
+
+function parseSingleEcccAlert(
+  raw: RawEcccAlertFeature,
+  seen: Set<string>,
+  nowMs: number,
+): WeatherAlertFeature | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const p = raw.properties;
+  if (!isValidGeoJsonGeometry(raw.geometry) || !p) return null;
+  if (
+    (p.status_en ?? '').toLowerCase() === 'ended' ||
+    isEcccExpired(p.expiration_datetime, nowMs)
+  ) {
+    return null;
+  }
+
+  const event = titleCase(p.alert_name_en || p.alert_short_name_en || 'Weather Alert');
+  const area = p.feature_name_en
+    ? `${p.feature_name_en}${p.province ? `, ${p.province}` : ''}`
+    : (p.province ?? 'Canada');
+  const id = `eccc-${raw.id ?? `${event}-${area}`}`;
+  if (seen.has(id)) return null;
+  seen.add(id);
+
+  const alertType = (p.alert_type ?? '').toLowerCase();
+  return {
+    id,
+    event,
+    severity: classifyEcccSeverity(event, alertType, (p.risk_colour_en ?? '').toLowerCase()),
+    urgency: alertType === 'warning' ? 'Immediate' : 'Expected',
+    certainty: alertType === 'warning' ? 'Observed' : 'Likely',
+    headline: `${event} in effect for ${area}`,
+    description: p.alert_text_en ?? `${event} issued by Environment and Climate Change Canada.`,
+    instruction: null,
+    areaDesc: area,
+    senderName: 'Environment and Climate Change Canada',
+    onset: p.validity_datetime ?? p.publication_datetime ?? null,
+    expires: p.expiration_datetime ?? null,
+    categoryColor: classifyAlertColor(event),
+    geometry: raw.geometry,
+  };
+}
+
 /**
  * Fetches live official Canada weather warnings & watches directly from ECCC OGC API
  * (`api.weather.gc.ca`, `Access-Control-Allow-Origin: *`).
@@ -369,10 +429,6 @@ export async function fetchActiveEcccAlerts(signal?: AbortSignal): Promise<Weath
     ),
   );
 
-  const alerts: WeatherAlertFeature[] = [];
-  const seen = new Set<string>();
-  const nowMs = Date.now();
-
   const okResponses = responses
     .filter((r): r is PromiseFulfilledResult<Response> => r.status === 'fulfilled' && r.value.ok)
     .map((r) => r.value);
@@ -380,55 +436,14 @@ export async function fetchActiveEcccAlerts(signal?: AbortSignal): Promise<Weath
     okResponses.map((res) => safeParseJson<{ features?: RawEcccAlertFeature[] }>(res)),
   );
 
+  const alerts: WeatherAlertFeature[] = [];
+  const seen = new Set<string>();
+  const nowMs = Date.now();
   for (const data of payloads) {
     const rawFeatures = Array.isArray(data?.features) ? data.features : [];
     for (const raw of rawFeatures) {
-      if (!raw || typeof raw !== 'object') continue;
-      const p = raw.properties;
-      if (!isValidGeoJsonGeometry(raw.geometry) || !p) continue;
-      if ((p.status_en ?? '').toLowerCase() === 'ended') continue;
-      if (p.expiration_datetime) {
-        const expMs = Date.parse(p.expiration_datetime);
-        if (Number.isFinite(expMs) && expMs < nowMs) continue;
-      }
-
-      const rawName = p.alert_name_en || p.alert_short_name_en || 'Weather Alert';
-      const event = titleCase(rawName);
-      const area = p.feature_name_en
-        ? `${p.feature_name_en}${p.province ? `, ${p.province}` : ''}`
-        : (p.province ?? 'Canada');
-      const id = `eccc-${raw.id ?? `${event}-${area}`}`;
-      if (seen.has(id)) continue;
-      seen.add(id);
-
-      const lower = event.toLowerCase();
-      const alertType = (p.alert_type ?? '').toLowerCase();
-      const risk = (p.risk_colour_en ?? '').toLowerCase();
-      const severity: WeatherAlertFeature['severity'] =
-        risk === 'red' || lower.includes('tornado') || lower.includes('hurricane')
-          ? 'Extreme'
-          : alertType === 'warning' || risk === 'orange'
-            ? 'Severe'
-            : alertType === 'watch' || risk === 'yellow'
-              ? 'Moderate'
-              : 'Minor';
-
-      alerts.push({
-        id,
-        event,
-        severity,
-        urgency: alertType === 'warning' ? 'Immediate' : 'Expected',
-        certainty: alertType === 'warning' ? 'Observed' : 'Likely',
-        headline: `${event} in effect for ${area}`,
-        description: p.alert_text_en ?? `${event} issued by Environment and Climate Change Canada.`,
-        instruction: null,
-        areaDesc: area,
-        senderName: 'Environment and Climate Change Canada',
-        onset: p.validity_datetime ?? p.publication_datetime ?? null,
-        expires: p.expiration_datetime ?? null,
-        categoryColor: classifyAlertColor(event),
-        geometry: raw.geometry,
-      });
+      const parsed = parseSingleEcccAlert(raw, seen, nowMs);
+      if (parsed) alerts.push(parsed);
     }
   }
   return alerts;

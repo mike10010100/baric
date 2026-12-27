@@ -59,6 +59,165 @@ function formatAccumTelemetry(telemetry: CursorTelemetry, units: UnitPreferences
   return null;
 }
 
+function formatWindTelemetry(telemetry: CursorTelemetry, units: UnitPreferences): string | null {
+  if (telemetry.windSpeedKmh == null || telemetry.windDirectionDeg == null) return null;
+  const kmh = telemetry.windSpeedKmh;
+  const isStacked =
+    telemetry.windAltitude === 'stacked' &&
+    telemetry.windUpperSpeedKmh != null &&
+    telemetry.windUpperDirectionDeg != null;
+  if (isStacked) {
+    const sfcStr = formatWindSpeedKmh(kmh, units);
+    const sfcDir = formatWindCompass(telemetry.windDirectionDeg);
+    const jetKt = Math.round(telemetry.windUpperSpeedKmh! * 0.539957);
+    const jetDir = formatWindCompass(telemetry.windUpperDirectionDeg!);
+    return `SFC ${sfcStr} ${sfcDir} · JET ${jetKt} kt ${jetDir}`;
+  }
+  const speedStr =
+    telemetry.windAltitude === '250hPa' || telemetry.windAltitude === '850hPa'
+      ? `${Math.round(kmh * 0.539957)} kt`
+      : formatWindSpeedKmh(kmh, units);
+  const dir = formatWindCompass(telemetry.windDirectionDeg);
+  const alt = telemetry.windAltitude ? WIND_ALTITUDES[telemetry.windAltitude].shortLabel : 'SFC';
+  return `${speedStr} ${dir} · ${alt}`;
+}
+
+function formatBuoyTelemetry(telemetry: CursorTelemetry, units: UnitPreferences): string | null {
+  if (!telemetry.buoyId) return null;
+  const parts = [`Buoy ${telemetry.buoyId}`];
+  if (telemetry.buoyWaterTempC != null) {
+    parts.push(`Water ${formatTempDeg(telemetry.buoyWaterTempC, units)}`);
+  }
+  return parts.join(' · ');
+}
+
+function formatWaveTelemetry(telemetry: CursorTelemetry, units: UnitPreferences): string | null {
+  if (telemetry.waveHeightM == null) return null;
+  const parts: string[] = [formatWaveHeight(telemetry.waveHeightM, units)];
+  if (telemetry.wavePeriodS != null && telemetry.wavePeriodS > 0) {
+    parts.push(`${telemetry.wavePeriodS.toFixed(1)}s`);
+  }
+  if (telemetry.waveDirDeg != null) {
+    parts.push(formatWindCompass(telemetry.waveDirDeg));
+  }
+  return `Waves ${parts.join(' · ')}`;
+}
+
+function formatEchoTopTelemetry(telemetry: CursorTelemetry, units: UnitPreferences): string | null {
+  if (telemetry.echoTopKft == null || telemetry.echoTopKft < 1.5) return null;
+  const val =
+    units.distance === 'mi'
+      ? `${telemetry.echoTopKft.toFixed(1)} kft`
+      : `${(telemetry.echoTopKft * 0.3048).toFixed(1)} km`;
+  return telemetry.echoTopSource === 'estimated' ? `Est. Top ~${val}` : `Echo Top ${val}`;
+}
+
+interface TelemetryReadouts {
+  windReadout: string | null;
+  shearReadout: string | null;
+  pressureReadout: string | null;
+  tempReadout: string | null;
+  dewpointReadout: string | null;
+  buoyReadout: string | null;
+  waveReadout: string | null;
+  aqReadout: string | null;
+  accumReadout: string | null;
+}
+
+function buildTelemetryReadouts(
+  telemetry: CursorTelemetry,
+  units: UnitPreferences,
+): TelemetryReadouts {
+  return {
+    windReadout: formatWindTelemetry(telemetry, units),
+    shearReadout:
+      telemetry.windAltitude === 'stacked' && telemetry.windShearKt != null
+        ? `Shear ${telemetry.windShearKt} kt`
+        : null,
+    pressureReadout:
+      telemetry.pressureHpa != null ? formatPressure(telemetry.pressureHpa, units) : null,
+    tempReadout:
+      telemetry.tempC != null ? `Temp ${formatTempWithUnit(telemetry.tempC, units)}` : null,
+    dewpointReadout:
+      telemetry.dewpointC != null
+        ? `Dew Pt ${formatTempWithUnit(telemetry.dewpointC, units)} · ${describeDewpointComfort(telemetry.dewpointC).label}`
+        : null,
+    buoyReadout: formatBuoyTelemetry(telemetry, units),
+    waveReadout: formatWaveTelemetry(telemetry, units),
+    aqReadout: formatAqTelemetry(telemetry),
+    accumReadout: formatAccumTelemetry(telemetry, units),
+  };
+}
+
+function hasAnyReadout(r: TelemetryReadouts): boolean {
+  return Boolean(
+    r.windReadout ||
+    r.pressureReadout ||
+    r.tempReadout ||
+    r.dewpointReadout ||
+    r.buoyReadout ||
+    r.waveReadout ||
+    r.aqReadout ||
+    r.accumReadout,
+  );
+}
+
+function SingleSiteTelemetryPill(props: {
+  telemetry: CursorTelemetry;
+  units: UnitPreferences;
+  readouts: TelemetryReadouts;
+  latStr: string;
+  lonStr: string;
+}) {
+  const { telemetry, units, readouts, latStr, lonStr } = props;
+  const m1Label = telemetry.moment === 'RHO' ? 'CC' : telemetry.moment;
+  const valStr = fmtMomentVal(telemetry.moment, telemetry.value, telemetry.unit);
+  const hasSecondary = Boolean(telemetry.secondaryMoment);
+  const m2Label = telemetry.secondaryMoment === 'RHO' ? 'CC' : telemetry.secondaryMoment;
+  const val2Str = hasSecondary
+    ? fmtMomentVal(telemetry.secondaryMoment, telemetry.secondaryValue, telemetry.secondaryUnit)
+    : null;
+  const rangeKm = telemetry.rangeKm ?? 0;
+  const rangeStr =
+    units.distance === 'mi' ? `${(rangeKm * 0.621371).toFixed(1)} mi` : `${rangeKm.toFixed(1)} km`;
+  const beamStr =
+    units.distance === 'mi'
+      ? `${Math.round(telemetry.beamHeightFt ?? 0).toLocaleString()} ft`
+      : `${Math.round(telemetry.beamHeightM ?? 0).toLocaleString()} m`;
+
+  return (
+    <div className="telemetry-pill glass-pill" aria-live="off">
+      <span className="tel-strong">
+        {telemetry.stationId} {telemetry.elevationDeg?.toFixed(1)}°
+      </span>
+      <span className="tel-value">
+        {hasSecondary && m1Label ? `${m1Label} ` : ''}
+        {valStr}
+      </span>
+      {hasSecondary && val2Str && (
+        <span className="tel-value">
+          {m2Label} {val2Str}
+        </span>
+      )}
+      <span>
+        {rangeStr} @ {Math.round(telemetry.azimuthDeg ?? 0)}°
+      </span>
+      <span>Beam {beamStr} AGL</span>
+      {readouts.windReadout && <span className="tel-wind">{readouts.windReadout}</span>}
+      {readouts.tempReadout && <span className="tel-temp">{readouts.tempReadout}</span>}
+      {readouts.dewpointReadout && <span className="tel-buoy">{readouts.dewpointReadout}</span>}
+      {readouts.aqReadout && <span className="tel-aq">{readouts.aqReadout}</span>}
+      {readouts.accumReadout && <span className="tel-waves">{readouts.accumReadout}</span>}
+      {readouts.buoyReadout && <span className="tel-buoy">{readouts.buoyReadout}</span>}
+      {readouts.waveReadout && <span className="tel-waves">{readouts.waveReadout}</span>}
+      {readouts.pressureReadout && <span className="tel-pressure">{readouts.pressureReadout}</span>}
+      <span className="tel-coords">
+        {latStr}, {lonStr}
+      </span>
+    </div>
+  );
+}
+
 export function TelemetryBar({
   telemetry,
   units,
@@ -68,157 +227,40 @@ export function TelemetryBar({
 }: TelemetryBarProps) {
   if (!telemetry) return null;
 
-  const hasWind = telemetry.windSpeedKmh != null && telemetry.windDirectionDeg != null;
-  const hasPressure = telemetry.pressureHpa != null;
-  const hasWaves = telemetry.waveHeightM != null;
-  const hasBuoy = Boolean(telemetry.buoyId);
-  const hasTemp = telemetry.tempC != null;
-  const hasDewpoint = telemetry.dewpointC != null;
-  const aqReadout = formatAqTelemetry(telemetry);
-  const accumReadout = formatAccumTelemetry(telemetry, units);
-
-  // In default mode, show telemetry when hovering active precipitation OR when Wind / Isobars / Temp / Dew Pt / Waves / Buoy / AQI / Accum is active
-  if (
-    !proMode &&
-    telemetry.compositeDbz == null &&
-    !hasWind &&
-    !hasPressure &&
-    !hasWaves &&
-    !hasBuoy &&
-    !hasTemp &&
-    !hasDewpoint &&
-    !aqReadout &&
-    !accumReadout
-  ) {
+  const readouts = buildTelemetryReadouts(telemetry, units);
+  if (!proMode && telemetry.compositeDbz == null && !hasAnyReadout(readouts)) {
     return null;
   }
 
   const latStr = `${Math.abs(telemetry.lat).toFixed(3)}°${telemetry.lat >= 0 ? 'N' : 'S'}`;
   const lonStr = `${Math.abs(telemetry.lon).toFixed(3)}°${telemetry.lon >= 0 ? 'E' : 'W'}`;
 
-  const windReadout = hasWind
-    ? (() => {
-        const kmh = telemetry.windSpeedKmh!;
-        const isStacked =
-          telemetry.windAltitude === 'stacked' &&
-          telemetry.windUpperSpeedKmh != null &&
-          telemetry.windUpperDirectionDeg != null;
-        if (isStacked) {
-          const sfcStr = formatWindSpeedKmh(kmh, units);
-          const sfcDir = formatWindCompass(telemetry.windDirectionDeg!);
-          const jetKt = Math.round(telemetry.windUpperSpeedKmh! * 0.539957);
-          const jetDir = formatWindCompass(telemetry.windUpperDirectionDeg!);
-          return `SFC ${sfcStr} ${sfcDir} · JET ${jetKt} kt ${jetDir}`;
-        }
-        const speedStr =
-          telemetry.windAltitude === '250hPa' || telemetry.windAltitude === '850hPa'
-            ? `${Math.round(kmh * 0.539957)} kt`
-            : formatWindSpeedKmh(kmh, units);
-        const dir = formatWindCompass(telemetry.windDirectionDeg!);
-        const alt = telemetry.windAltitude
-          ? WIND_ALTITUDES[telemetry.windAltitude].shortLabel
-          : 'SFC';
-        return `${speedStr} ${dir} · ${alt}`;
-      })()
-    : null;
-
-  const shearReadout =
-    telemetry.windAltitude === 'stacked' && telemetry.windShearKt != null
-      ? `Shear ${telemetry.windShearKt} kt`
-      : null;
-
-  const pressureReadout = hasPressure ? formatPressure(telemetry.pressureHpa!, units) : null;
-  const tempReadout = hasTemp ? `Temp ${formatTempWithUnit(telemetry.tempC!, units)}` : null;
-  const dewpointReadout = hasDewpoint
-    ? `Dew Pt ${formatTempWithUnit(telemetry.dewpointC!, units)} · ${describeDewpointComfort(telemetry.dewpointC!).label}`
-    : null;
-
-  const buoyReadout = hasBuoy
-    ? (() => {
-        const parts = [`Buoy ${telemetry.buoyId}`];
-        if (telemetry.buoyWaterTempC != null) {
-          parts.push(`Water ${formatTempDeg(telemetry.buoyWaterTempC, units)}`);
-        }
-        return parts.join(' · ');
-      })()
-    : null;
-
-  const waveReadout = hasWaves
-    ? (() => {
-        const parts: string[] = [formatWaveHeight(telemetry.waveHeightM!, units)];
-        if (telemetry.wavePeriodS != null && telemetry.wavePeriodS > 0) {
-          parts.push(`${telemetry.wavePeriodS.toFixed(1)}s`);
-        }
-        if (telemetry.waveDirDeg != null) {
-          parts.push(formatWindCompass(telemetry.waveDirDeg));
-        }
-        return `Waves ${parts.join(' · ')}`;
-      })()
-    : null;
-
-  // Single-site Level II polar readout (supports Dual-Pane side-by-side moments + SRV)
   if (telemetry.stationId && telemetry.rangeKm !== undefined) {
-    const m1Label = telemetry.moment === 'RHO' ? 'CC' : telemetry.moment;
-    const valStr = fmtMomentVal(telemetry.moment, telemetry.value, telemetry.unit);
-    const hasSecondary = Boolean(telemetry.secondaryMoment);
-    const m2Label = telemetry.secondaryMoment === 'RHO' ? 'CC' : telemetry.secondaryMoment;
-    const val2Str = hasSecondary
-      ? fmtMomentVal(telemetry.secondaryMoment, telemetry.secondaryValue, telemetry.secondaryUnit)
-      : null;
-    const rangeStr =
-      units.distance === 'mi'
-        ? `${(telemetry.rangeKm * 0.621371).toFixed(1)} mi`
-        : `${telemetry.rangeKm.toFixed(1)} km`;
-    const beamStr =
-      units.distance === 'mi'
-        ? `${Math.round(telemetry.beamHeightFt ?? 0).toLocaleString()} ft`
-        : `${Math.round(telemetry.beamHeightM ?? 0).toLocaleString()} m`;
-
     return (
-      <div className="telemetry-pill glass-pill" aria-live="off">
-        <span className="tel-strong">
-          {telemetry.stationId} {telemetry.elevationDeg?.toFixed(1)}°
-        </span>
-        <span className="tel-value">
-          {hasSecondary && m1Label ? `${m1Label} ` : ''}
-          {valStr}
-        </span>
-        {hasSecondary && val2Str && (
-          <span className="tel-value">
-            {m2Label} {val2Str}
-          </span>
-        )}
-        <span>
-          {rangeStr} @ {Math.round(telemetry.azimuthDeg ?? 0)}°
-        </span>
-        <span>Beam {beamStr} AGL</span>
-        {windReadout && <span className="tel-wind">{windReadout}</span>}
-        {tempReadout && <span className="tel-temp">{tempReadout}</span>}
-        {dewpointReadout && <span className="tel-buoy">{dewpointReadout}</span>}
-        {aqReadout && <span className="tel-aq">{aqReadout}</span>}
-        {accumReadout && <span className="tel-waves">{accumReadout}</span>}
-        {buoyReadout && <span className="tel-buoy">{buoyReadout}</span>}
-        {waveReadout && <span className="tel-waves">{waveReadout}</span>}
-        {pressureReadout && <span className="tel-pressure">{pressureReadout}</span>}
-        <span className="tel-coords">
-          {latStr}, {lonStr}
-        </span>
-      </div>
+      <SingleSiteTelemetryPill
+        telemetry={telemetry}
+        units={units}
+        readouts={readouts}
+        latStr={latStr}
+        lonStr={lonStr}
+      />
     );
   }
 
+  const {
+    windReadout,
+    shearReadout,
+    pressureReadout,
+    tempReadout,
+    dewpointReadout,
+    buoyReadout,
+    waveReadout,
+    aqReadout,
+    accumReadout,
+  } = readouts;
   const ptype = telemetry.compositePrecipType ?? 'rain';
   const coverage = describeRadarCoverageAt(telemetry.lat, telemetry.lon, compositeMode);
-  const echoTopReadout =
-    telemetry.echoTopKft != null && telemetry.echoTopKft >= 1.5
-      ? (() => {
-          const val =
-            units.distance === 'mi'
-              ? `${telemetry.echoTopKft.toFixed(1)} kft`
-              : `${(telemetry.echoTopKft * 0.3048).toFixed(1)} km`;
-          return telemetry.echoTopSource === 'estimated' ? `Est. Top ~${val}` : `Echo Top ${val}`;
-        })()
-      : null;
+  const echoTopReadout = formatEchoTopTelemetry(telemetry, units);
 
   return (
     <div className="telemetry-pill glass-pill" aria-live="off">
@@ -301,7 +343,7 @@ export function TelemetryBar({
         <span
           className="tel-waves"
           title={
-            hasBuoy
+            buoyReadout
               ? 'Measured NOAA NDBC buoy wave height, period, and direction'
               : 'Significant Wave Height, mean period, and wave FROM direction (Open-Meteo Marine)'
           }
