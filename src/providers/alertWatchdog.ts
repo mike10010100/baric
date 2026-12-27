@@ -1,7 +1,12 @@
 import { fetchWithTimeout, safeParseJson } from '../utils/fetchWithTimeout';
 import { formatTempWithUnit, formatWindSpeedKmh, resolveUnitPreferences } from '../utils/units';
-import { findAlertsAtPoint } from './alerts';
+import { fetchPointNwsAlerts, findAlertsAtPoint, mergeAlertsForPoint } from './alerts';
 import { readCachedGlmFlashes } from './lazyCacheRegistry';
+import {
+  isOpenMeteoCoolingDown,
+  recordOpenMeteoSuccess,
+  recordOpenMeteoThrottle,
+} from './openMeteoCooldown';
 import { computePrecipEta, type PrecipEtaSummary } from './precipEta';
 import { BARIC_API_BASE, reportClientError } from './telemetry';
 import type {
@@ -767,7 +772,10 @@ async function fetchLightweightWeather(
     return cached;
   }
   const backoffUntil = forecastBackoffUntil.get(key);
-  if (backoffUntil !== undefined && now < backoffUntil) {
+  if (
+    (backoffUntil !== undefined && now < backoffUntil) ||
+    isOpenMeteoCoolingDown('forecast', now)
+  ) {
     return cached ?? null;
   }
   const existing = forecastInflight.get(key);
@@ -785,15 +793,18 @@ async function fetchLightweightWeather(
         `&minutely_15=precipitation,rain,snowfall,weather_code&forecast_minutely_15=24&timezone=auto`;
       const res = await fetchWithTimeout(url, { signal }, 9_000);
       if (!res.ok) {
-        if (res.status === 429) {
-          setForecastBackoff(key, Date.now() + 60_000);
-          reportClientError('upstream_error', `Open-Meteo HTTP ${res.status}`, 'open-meteo');
-        } else if (res.status >= 500) {
-          setForecastBackoff(key, Date.now() + 15_000);
+        if (res.status === 429 || res.status >= 500) {
+          const until = recordOpenMeteoThrottle(
+            'forecast',
+            res.status,
+            res.headers.get('Retry-After'),
+          );
+          setForecastBackoff(key, until);
           reportClientError('upstream_error', `Open-Meteo HTTP ${res.status}`, 'open-meteo');
         }
         return cached ?? null;
       }
+      recordOpenMeteoSuccess('forecast');
       const om = await safeParseJson<Record<string, unknown>>(res);
       const rawCur =
         om && typeof om === 'object' && !Array.isArray(om)
@@ -973,14 +984,23 @@ export async function evaluateAllWatchedPlaces(opts: {
   const nowMs = Date.now();
   const mutedSet = new Set(rules.mutedPlaceIds);
 
-  // Fetch compact Open-Meteo 15m snapshots politely for up to the first 4 watched locations
-  const weatherSnapshots = await Promise.all(
-    places.map((p, idx) =>
-      idx < MAX_WATCHED_WEATHER_PLACES
-        ? fetchLightweightWeather(p.lat, p.lon, signal)
-        : Promise.resolve(forecastCache.get(coordKey(p.lat, p.lon)) ?? null),
+  // Fetch compact Open-Meteo 15m snapshots and zone-level NWS alerts in parallel for watched places
+  const [weatherSnapshots, pointNwsSnapshots] = await Promise.all([
+    Promise.all(
+      places.map((p, idx) =>
+        idx < MAX_WATCHED_WEATHER_PLACES
+          ? fetchLightweightWeather(p.lat, p.lon, signal)
+          : Promise.resolve(forecastCache.get(coordKey(p.lat, p.lon)) ?? null),
+      ),
     ),
-  );
+    Promise.all(
+      places.map((p, idx) =>
+        rules.severeWarnings && idx < MAX_WATCHED_WEATHER_PLACES
+          ? fetchPointNwsAlerts(p.lat, p.lon, signal)
+          : Promise.resolve([]),
+      ),
+    ),
+  ]);
 
   const results: WatchedPlaceStatus[] = [];
 
@@ -988,7 +1008,10 @@ export async function evaluateAllWatchedPlaces(opts: {
     const place = places[i];
     const wx = weatherSnapshots[i];
     const isMuted = mutedSet.has(place.id);
-    const officialAlerts = findAlertsAtPoint(place.lat, place.lon, alertsList);
+    const officialAlerts = mergeAlertsForPoint(
+      findAlertsAtPoint(place.lat, place.lon, alertsList),
+      pointNwsSnapshots[i] ?? [],
+    );
 
     // Compute nearest live GLM lightning flash
     let nearestLightningKm: number | null = null;

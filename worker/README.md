@@ -11,13 +11,14 @@ Zero-dependency TypeScript backend powering:
 ## Architecture
 
 - **Production Edge:** Cloudflare Worker `baric-api` on `https://baric-api.mike10010100.com` (`cloudflare.config.ts`, `nodejs_compat`)
-- **Database:** Cloudflare D1 `baric-ops` (`schema.sql`), with four tables:
+- **Database:** Cloudflare D1 `baric-ops` (`schema.sql`), with five tables:
   - `push_subscriptions` — anonymous subscriptions (`sub_id` = truncated SHA-256 of endpoint), bounding box (`min_lat/max_lat/min_lon/max_lon`), watched places JSON (max 6), alert rules JSON, timezone offset, and failure counter.
   - `sent_notifications` — per-subscription alert deduplication keys with expiration timestamps.
+  - `nws_point_zones` — 7-day cache of official NWS `county`, `forecastZone`, and `fireWeatherZone` URIs per ~5.5 km watched cell so zone-only alerts (`geometry: null`, e.g. Winter Storm, Blizzard, Hurricane, Tornado Watch, High Wind) match cleanly in one global NWS fetch.
   - `upstream_health` — latest synthetic probe status, latency, and consecutive failure counts per upstream provider.
   - `client_error_agg` — fingerprint-deduplicated zero-PII client error counts and timestamps (pruned hourly after 30 days).
 - **Schedule (`*/5 * * * *`):**
-  - Runs 5-minute spatially-grouped alert checks (1 global NWS active-alerts fetch + deduplicated `0.1°` / ~10 km Open-Meteo 15-minute grid checks for rain/snow onset, gusts, and freeze).
+  - Runs 5-minute spatially-grouped alert checks (1 global US NWS `alert,update` fetch covering both polygons and county/zone-only warnings with VTEC escalation detection, optional Canada ECCC active warning/watch fetch, plus deduplicated `0.1°` / ~10 km Open-Meteo 15-minute grid checks for rain/snow onset, gusts, and freeze).
   - Runs 15-minute synthetic upstream health probes across 16 feeds (`noaa-opengeo`, `iem-nexrad`, `unidata-level3-nst`, `realearth-ssec`, `eumetsat-mtg-li`, `nws-alerts`, `open-meteo`, `open-meteo-marine`, `open-meteo-aq`, `epa-airnow`, `noaa-wpc-fronts`, `awc-metars`, `noaa-nhc-tropical`, `eox-sentinel2`, `usgs-imagery`, `nasa-gibs`).
   - Prunes `client_error_agg` entries older than 30 days hourly. Each scheduled job runs in its own isolated `try/catch` block so partial failures never stall sibling jobs.
 - **Observability:** Workers Logs (100% structured JSON), Traces (20% sampling), and Real-Time Issues enabled in `cloudflare.config.ts`.

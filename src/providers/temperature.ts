@@ -1,6 +1,11 @@
 import { fetchWithTimeout, safeParseJson } from '../utils/fetchWithTimeout';
 import { formatTempDeg } from '../utils/units';
 import {
+  isOpenMeteoCoolingDown,
+  recordOpenMeteoSuccess,
+  recordOpenMeteoThrottle,
+} from './openMeteoCooldown';
+import {
   describeDewpointComfort,
   DEWPOINT_GRADIENT_CSS,
   DEWPOINT_MAX_C,
@@ -309,7 +314,7 @@ export async function fetchTemperatureGrid(
   const inflight = inflightGrids.get(key);
   if (inflight) return inflight;
 
-  if (Date.now() < rateLimitedUntilMs) {
+  if (Date.now() < rateLimitedUntilMs || isOpenMeteoCoolingDown('forecast')) {
     return cached ?? emptyTempGrid(west, south, east, north, cols, rows);
   }
 
@@ -318,7 +323,11 @@ export async function fetchTemperatureGrid(
     const res = await fetchWithTimeout(url, { signal }, 12_000);
     if (res.status === 429 || res.status >= 500) {
       rateLimitStrikeCount = Math.min(rateLimitStrikeCount + 1, 4);
-      rateLimitedUntilMs = Date.now() + 20_000 * 2 ** (rateLimitStrikeCount - 1);
+      rateLimitedUntilMs = recordOpenMeteoThrottle(
+        'forecast',
+        res.status,
+        res.headers.get('Retry-After'),
+      );
       throw new Error(`Open-Meteo Temperature HTTP ${res.status}`);
     }
     if (!res.ok) {
@@ -326,6 +335,7 @@ export async function fetchTemperatureGrid(
     }
     rateLimitStrikeCount = 0;
     rateLimitedUntilMs = 0;
+    recordOpenMeteoSuccess('forecast');
 
     const raw = await safeParseJson<RawTempPointItem | RawTempPointItem[]>(res);
     if (!raw) throw new Error('Malformed Open-Meteo Temperature payload');

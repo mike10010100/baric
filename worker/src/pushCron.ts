@@ -36,6 +36,19 @@ interface NwsRawAlert {
   event: string;
   severity: string;
   headline: string;
+  messageType: string;
+  vtecEventKey: string | null;
+  isEscalated: boolean;
+  bbox: [number, number, number, number] | null;
+  geometry: GeoGeom | null;
+  affectedZoneSet: Set<string>;
+}
+
+interface EcccRawAlert {
+  id: string;
+  event: string;
+  severity: string;
+  headline: string;
   bbox: [number, number, number, number];
   geometry: GeoGeom;
 }
@@ -66,6 +79,15 @@ interface PendingPush {
   payload: Record<string, unknown>;
 }
 
+const NWS_USER_AGENT = 'BaricWeatherOps/1.0 (https://baric.app, alerts@baric.app)';
+const NWS_ZONES_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const MAX_UNCACHED_NWS_ZONE_LOOKUPS = 8;
+
+const ACTIVE_VTEC_ACTION_RE = /\.(?:NEW|CON|EXT|EXA|EXB|UPG|COR)\./;
+const EXPIRING_VTEC_ACTION_RE = /\.(?:EXP|CAN)\./;
+const VTEC_EVENT_KEY_RE =
+  /\.(?:NEW|CON|EXT|EXA|EXB|UPG|COR)\.([A-Z0-9]{4}\.[A-Z0-9]{2}\.[A-Z]\.\d{4})\./;
+
 export function getVapidConfig(env: BaricWorkerEnv): VapidConfig | null {
   if (!env.VAPID_PUBLIC_KEY || !env.VAPID_PRIVATE_JWK) return null;
   return {
@@ -73,6 +95,93 @@ export function getVapidConfig(env: BaricWorkerEnv): VapidConfig | null {
     privateJwkJson: env.VAPID_PRIVATE_JWK,
     subject: env.VAPID_SUBJECT || 'mailto:alerts@baric.app',
   };
+}
+
+export function isUsNwsCoord(lat: number, lon: number): boolean {
+  if (!Number.isFinite(lat) || !Number.isFinite(lon)) return false;
+  if (lat >= 17 && lat <= 72 && lon >= -180 && lon <= -64) return true;
+  if (lat >= 50 && lat <= 56 && lon >= 170 && lon <= 180) return true;
+  if (lat >= 12 && lat <= 22 && lon >= 143 && lon <= 147) return true;
+  if (lat >= -16 && lat <= -10 && lon >= -172 && lon <= -168) return true;
+  return false;
+}
+
+export function isCanadaCoord(lat: number, lon: number): boolean {
+  return (
+    Number.isFinite(lat) &&
+    Number.isFinite(lon) &&
+    lat >= 41.6 &&
+    lat <= 84 &&
+    lon >= -141 &&
+    lon <= -52
+  );
+}
+
+export function nwsZoneCellKey(lat: number, lon: number): string {
+  const cLat = Math.round(lat * 20) / 20;
+  const cLon = Math.round(lon * 20) / 20;
+  return `${cLat.toFixed(2)},${cLon.toFixed(2)}`;
+}
+
+export function isExpirationOnlyVtec(vtecList: unknown): boolean {
+  if (!Array.isArray(vtecList) || vtecList.length === 0) return false;
+  let hasExpiring = false;
+  for (const raw of vtecList) {
+    if (typeof raw !== 'string') continue;
+    if (ACTIVE_VTEC_ACTION_RE.test(raw)) return false;
+    if (EXPIRING_VTEC_ACTION_RE.test(raw)) hasExpiring = true;
+  }
+  return hasExpiring;
+}
+
+export function extractVtecEventKey(vtecList: unknown): string | null {
+  if (!Array.isArray(vtecList)) return null;
+  for (const raw of vtecList) {
+    if (typeof raw !== 'string') continue;
+    const m = VTEC_EVENT_KEY_RE.exec(raw);
+    if (m?.[1]) return m[1];
+  }
+  return null;
+}
+
+function listHasUpper(arr: unknown, targets: readonly string[]): boolean {
+  if (!Array.isArray(arr)) return false;
+  for (const v of arr) {
+    if (typeof v !== 'string') continue;
+    const upper = v.toUpperCase();
+    if (targets.some((t) => upper.includes(t))) return true;
+  }
+  return false;
+}
+
+export function isNwsEscalation(props: {
+  severity?: string;
+  headline?: string;
+  description?: string;
+  parameters?: {
+    tornadoDetection?: unknown;
+    tornadoDamageThreat?: unknown;
+    thunderstormDamageThreat?: unknown;
+    flashFloodDamageThreat?: unknown;
+  };
+}): boolean {
+  if (props.severity === 'Extreme') return true;
+  const text = `${props.headline ?? ''} ${props.description ?? ''}`.toLowerCase();
+  if (
+    text.includes('tornado emergency') ||
+    text.includes('flash flood emergency') ||
+    text.includes('particularly dangerous situation')
+  ) {
+    return true;
+  }
+  const p = props.parameters;
+  if (!p) return false;
+  return (
+    listHasUpper(p.tornadoDetection, ['OBSERVED']) ||
+    listHasUpper(p.tornadoDamageThreat, ['CONSIDERABLE', 'CATASTROPHIC']) ||
+    listHasUpper(p.thunderstormDamageThreat, ['DESTRUCTIVE']) ||
+    listHasUpper(p.flashFloodDamageThreat, ['CATASTROPHIC'])
+  );
 }
 
 export function classifyWarningLevel(
@@ -109,16 +218,70 @@ export function matchesWarningTier(
   return true;
 }
 
-async function fetchActiveNwsPolygons(): Promise<NwsRawAlert[]> {
+interface RawNwsFeatureJson {
+  id?: string;
+  geometry?: GeoGeom | null;
+  properties?: {
+    id?: string;
+    event?: string;
+    severity?: string;
+    headline?: string;
+    description?: string;
+    messageType?: string;
+    affectedZones?: unknown;
+    parameters?: {
+      VTEC?: unknown;
+      tornadoDetection?: unknown;
+      tornadoDamageThreat?: unknown;
+      thunderstormDamageThreat?: unknown;
+      flashFloodDamageThreat?: unknown;
+    };
+  };
+}
+
+function parseNwsZoneSet(rawZones: unknown): Set<string> {
+  const set = new Set<string>();
+  if (!Array.isArray(rawZones)) return set;
+  for (const z of rawZones) {
+    if (typeof z === 'string' && z.trim()) {
+      set.add(z.trim().toLowerCase());
+    }
+  }
+  return set;
+}
+
+function parseSingleNwsFeature(f: RawNwsFeatureJson): NwsRawAlert | null {
+  const props = f.properties;
+  if (!props?.event) return null;
+  if (isExpirationOnlyVtec(props.parameters?.VTEC)) return null;
+  const geom = f.geometry ?? null;
+  const bbox = geom ? geometryBbox(geom) : null;
+  const affectedZoneSet = parseNwsZoneSet(props.affectedZones);
+  if (!bbox && affectedZoneSet.size === 0) return null;
+  return {
+    id: props.id ?? f.id ?? '',
+    event: props.event,
+    severity: props.severity ?? 'Unknown',
+    headline: props.headline ?? props.event,
+    messageType: props.messageType ?? 'Alert',
+    vtecEventKey: extractVtecEventKey(props.parameters?.VTEC),
+    isEscalated: isNwsEscalation(props),
+    bbox,
+    geometry: bbox ? geom : null,
+    affectedZoneSet,
+  };
+}
+
+async function fetchActiveNwsAlerts(): Promise<NwsRawAlert[]> {
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 7000);
+  const timer = setTimeout(() => ctrl.abort(), 7500);
   try {
     const res = await fetch(
-      'https://api.weather.gov/alerts/active?status=actual&message_type=alert',
+      'https://api.weather.gov/alerts/active?status=actual&message_type=alert,update',
       {
         headers: {
           Accept: 'application/geo+json',
-          'User-Agent': 'BaricWeatherOps/1.0 (https://baric.app, alerts@baric.app)',
+          'User-Agent': NWS_USER_AGENT,
         },
         signal: ctrl.signal,
       },
@@ -127,26 +290,11 @@ async function fetchActiveNwsPolygons(): Promise<NwsRawAlert[]> {
       await res.body?.cancel().catch(() => {});
       return [];
     }
-    const json = (await res.json()) as {
-      features?: Array<{
-        id?: string;
-        geometry?: GeoGeom | null;
-        properties?: { id?: string; event?: string; severity?: string; headline?: string };
-      }>;
-    };
+    const json = (await res.json()) as { features?: RawNwsFeatureJson[] };
     const out: NwsRawAlert[] = [];
     for (const f of json.features ?? []) {
-      if (!f.geometry || !f.properties?.event) continue;
-      const bbox = geometryBbox(f.geometry);
-      if (!bbox) continue;
-      out.push({
-        id: f.properties.id ?? f.id ?? '',
-        event: f.properties.event,
-        severity: f.properties.severity ?? 'Unknown',
-        headline: f.properties.headline ?? f.properties.event,
-        bbox,
-        geometry: f.geometry,
-      });
+      const parsed = parseSingleNwsFeature(f);
+      if (parsed) out.push(parsed);
     }
     return out;
   } catch {
@@ -154,6 +302,224 @@ async function fetchActiveNwsPolygons(): Promise<NwsRawAlert[]> {
   } finally {
     clearTimeout(timer);
   }
+}
+
+interface RawEcccFeatureJson {
+  id?: string;
+  geometry?: GeoGeom | null;
+  properties?: {
+    alert_type?: string;
+    alert_name_en?: string;
+    alert_short_name_en?: string;
+    feature_name_en?: string;
+    province?: string;
+    status_en?: string;
+    risk_colour_en?: string | null;
+    expiration_datetime?: string | null;
+  };
+}
+
+function isEcccFeatureExpired(expIso: string | null | undefined, nowMs: number): boolean {
+  if (!expIso) return false;
+  const expMs = Date.parse(expIso);
+  return Number.isFinite(expMs) && expMs < nowMs;
+}
+
+function classifyEcccSeverity(event: string, alertType: string, risk: string): string {
+  const lower = event.toLowerCase();
+  if (risk === 'red' || lower.includes('tornado') || lower.includes('hurricane')) {
+    return 'Extreme';
+  }
+  if (alertType === 'warning' || risk === 'orange') {
+    return 'Severe';
+  }
+  return 'Moderate';
+}
+
+function parseSingleEcccFeature(f: RawEcccFeatureJson, nowMs: number): EcccRawAlert | null {
+  const p = f.properties;
+  if (!p || !f.geometry || (p.status_en ?? '').toLowerCase() === 'ended') return null;
+  if (isEcccFeatureExpired(p.expiration_datetime, nowMs)) return null;
+  const bbox = geometryBbox(f.geometry);
+  if (!bbox) return null;
+
+  const event = (p.alert_name_en || p.alert_short_name_en || 'Weather Alert').trim();
+  const area = p.feature_name_en
+    ? `${p.feature_name_en}${p.province ? `, ${p.province}` : ''}`
+    : (p.province ?? 'Canada');
+  const severity = classifyEcccSeverity(
+    event,
+    (p.alert_type ?? '').toLowerCase(),
+    (p.risk_colour_en ?? '').toLowerCase(),
+  );
+
+  return {
+    id: f.id ?? `${event}-${area}`,
+    event,
+    severity,
+    headline: `${event} in effect for ${area}`,
+    bbox,
+    geometry: f.geometry,
+  };
+}
+
+async function fetchSingleEcccFeed(url: string): Promise<RawEcccFeatureJson[]> {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 7000);
+  try {
+    const res = await fetch(url, {
+      headers: { Accept: 'application/geo+json, application/json', 'User-Agent': NWS_USER_AGENT },
+      signal: ctrl.signal,
+    });
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
+      return [];
+    }
+    const json = (await res.json()) as { features?: RawEcccFeatureJson[] };
+    return Array.isArray(json.features) ? json.features : [];
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchActiveEcccAlerts(nowMs: number): Promise<EcccRawAlert[]> {
+  const [warnRaw, watchRaw] = await Promise.all([
+    fetchSingleEcccFeed(
+      'https://api.weather.gc.ca/collections/weather-alerts/items?f=json&limit=250&alert_type=warning',
+    ),
+    fetchSingleEcccFeed(
+      'https://api.weather.gc.ca/collections/weather-alerts/items?f=json&limit=60&alert_type=watch',
+    ),
+  ]);
+  const out: EcccRawAlert[] = [];
+  const seen = new Set<string>();
+  for (const f of [...warnRaw, ...watchRaw]) {
+    const parsed = parseSingleEcccFeature(f, nowMs);
+    if (!parsed || seen.has(parsed.id)) continue;
+    seen.add(parsed.id);
+    out.push(parsed);
+  }
+  return out;
+}
+
+async function fetchNwsZonesForPoint(lat: number, lon: number): Promise<string[] | null> {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 5000);
+  try {
+    const res = await fetch(`https://api.weather.gov/points/${lat.toFixed(3)},${lon.toFixed(3)}`, {
+      headers: { Accept: 'application/geo+json', 'User-Agent': NWS_USER_AGENT },
+      signal: ctrl.signal,
+    });
+    if (res.status === 404) {
+      // Definitively outside NWS US zone coverage (e.g. southern Canada); cache empty list
+      await res.body?.cancel().catch(() => {});
+      return [];
+    }
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
+      return null;
+    }
+    const json = (await res.json()) as {
+      properties?: { county?: unknown; forecastZone?: unknown; fireWeatherZone?: unknown };
+    };
+    const p = json.properties;
+    if (!p) return null;
+    const zones: string[] = [];
+    for (const raw of [p.county, p.forecastZone, p.fireWeatherZone]) {
+      if (typeof raw === 'string' && raw.trim()) {
+        zones.push(raw.trim().toLowerCase());
+      }
+    }
+    return zones;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function loadCachedNwsZones(
+  env: BaricWorkerEnv,
+  cellKey: string,
+  nowMs: number,
+): Promise<string[] | null> {
+  try {
+    const row = await env.DB.prepare(
+      'SELECT zones_json, updated_at FROM nws_point_zones WHERE cell_key = ?',
+    )
+      .bind(cellKey)
+      .first<{ zones_json: string; updated_at: number }>();
+    if (!row || nowMs - row.updated_at > NWS_ZONES_TTL_MS) return null;
+    const parsed = JSON.parse(row.zones_json) as unknown;
+    return Array.isArray(parsed) ? parsed.filter((z): z is string => typeof z === 'string') : null;
+  } catch {
+    return null;
+  }
+}
+
+async function persistNwsZones(
+  env: BaricWorkerEnv,
+  cellKey: string,
+  zones: string[],
+  nowMs: number,
+): Promise<void> {
+  try {
+    await env.DB.prepare(
+      `INSERT INTO nws_point_zones (cell_key, zones_json, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(cell_key) DO UPDATE SET
+         zones_json = excluded.zones_json,
+         updated_at = excluded.updated_at`,
+    )
+      .bind(cellKey, JSON.stringify(zones), nowMs)
+      .run();
+  } catch {
+    // Non-fatal if table migration hasn't run yet
+  }
+}
+
+async function resolveNwsZonesForPlaces(
+  env: BaricWorkerEnv,
+  usCells: Map<string, { lat: number; lon: number }>,
+  nowMs: number,
+): Promise<Map<string, string[]>> {
+  const zoneMap = new Map<string, string[]>();
+  if (usCells.size === 0) return zoneMap;
+
+  const entries = Array.from(usCells.entries());
+  const cachedResults = await Promise.all(
+    entries.map(async ([key]) => [key, await loadCachedNwsZones(env, key, nowMs)] as const),
+  );
+
+  const missing: Array<[string, { lat: number; lon: number }]> = [];
+  for (let i = 0; i < entries.length; i++) {
+    const [key, pt] = entries[i];
+    const hit = cachedResults[i][1];
+    if (hit) {
+      zoneMap.set(key, hit);
+    } else if (missing.length < MAX_UNCACHED_NWS_ZONE_LOOKUPS) {
+      missing.push([key, pt]);
+    }
+  }
+
+  if (missing.length > 0) {
+    const fetched = await Promise.all(
+      missing.map(async ([key, pt]) => {
+        const zones = await fetchNwsZonesForPoint(pt.lat, pt.lon);
+        if (zones) {
+          await persistNwsZones(env, key, zones, nowMs);
+        }
+        return [key, zones] as const;
+      }),
+    );
+    for (const [key, zones] of fetched) {
+      if (zones) zoneMap.set(key, zones);
+    }
+  }
+
+  return zoneMap;
 }
 
 function classifyPrecipWord(code: number, snowfallMm: number): string {
@@ -275,16 +641,41 @@ function parseSingleSubscriber(row: SubscriptionRow): ParsedSubscriber | null {
   }
 }
 
+function collectRegionalCells(
+  places: WatchedPlacePayload[],
+  usZoneCells: Map<string, { lat: number; lon: number }>,
+): { hasUs: boolean; hasCanada: boolean } {
+  let hasUs = false;
+  let hasCanada = false;
+  for (const p of places) {
+    if (isUsNwsCoord(p.lat, p.lon)) {
+      hasUs = true;
+      const zKey = nwsZoneCellKey(p.lat, p.lon);
+      if (!usZoneCells.has(zKey)) {
+        usZoneCells.set(zKey, { lat: p.lat, lon: p.lon });
+      }
+    }
+    if (isCanadaCoord(p.lat, p.lon)) {
+      hasCanada = true;
+    }
+  }
+  return { hasUs, hasCanada };
+}
+
 function parseActiveSubscribers(
   subs: SubscriptionRow[],
   maxWeatherCells: number,
 ): {
   parsedSubs: ParsedSubscriber[];
   anyNeedNws: boolean;
+  anyNeedCanada: boolean;
+  usZoneCells: Map<string, { lat: number; lon: number }>;
   gridCells: Map<string, { lat: number; lon: number }>;
 } {
   const parsedSubs: ParsedSubscriber[] = [];
   let anyNeedNws = false;
+  let anyNeedCanada = false;
+  const usZoneCells = new Map<string, { lat: number; lon: number }>();
   const gridCells = new Map<string, { lat: number; lon: number }>();
 
   for (const row of subs) {
@@ -293,15 +684,17 @@ function parseActiveSubscribers(
     parsedSubs.push(parsed);
 
     const { places, rules, quiet } = parsed;
-    if (rules.severeWarnings && row.max_lat >= 17 && row.min_lat <= 72 && row.min_lon <= -64) {
-      anyNeedNws = true;
+    if (rules.severeWarnings) {
+      const reg = collectRegionalCells(places, usZoneCells);
+      if (reg.hasUs) anyNeedNws = true;
+      if (reg.hasCanada) anyNeedCanada = true;
     }
     if (!quiet && (rules.rainOnset || rules.highWindThresholdKmh !== null || rules.freezeAlert)) {
       collectSubscriberGridCells(places, gridCells, maxWeatherCells);
     }
   }
 
-  return { parsedSubs, anyNeedNws, gridCells };
+  return { parsedSubs, anyNeedNws, anyNeedCanada, usZoneCells, gridCells };
 }
 
 function bboxOverlaps(
@@ -314,47 +707,143 @@ function bboxOverlaps(
   return !(maxLat < bbox[0] || minLat > bbox[1] || maxLon < bbox[2] || minLon > bbox[3]);
 }
 
+function placeMatchesNwsAlert(
+  place: WatchedPlacePayload,
+  a: NwsRawAlert,
+  zoneMap: Map<string, string[]>,
+): boolean {
+  if (a.geometry && a.bbox) {
+    return (
+      bboxOverlaps(place.lat, place.lat, place.lon, place.lon, a.bbox) &&
+      pointInGeometry(place.lon, place.lat, a.geometry)
+    );
+  }
+  if (a.affectedZoneSet.size === 0) return false;
+  const placeZones = zoneMap.get(nwsZoneCellKey(place.lat, place.lon));
+  if (!placeZones || placeZones.length === 0) return false;
+  return placeZones.some((z) => a.affectedZoneSet.has(z));
+}
+
+function buildNwsDedupeKey(a: NwsRawAlert, placeId: string): string {
+  const baseKey = a.vtecEventKey ? `vtec:${a.vtecEventKey}` : a.id;
+  if (a.messageType === 'Update' && a.isEscalated) {
+    return `nws:${baseKey}:escalated:${placeId}`;
+  }
+  return `nws:${baseKey}:${placeId}`;
+}
+
+function resolveAlertEligibility(
+  sub: ParsedSubscriber,
+  event: string,
+  severity: string,
+): 'extreme' | 'warning' | 'advisory' | null {
+  const level = classifyWarningLevel(event, severity);
+  if (!matchesWarningTier(level, sub.rules.warningTier)) return null;
+  if (sub.quiet && !(level === 'extreme' && sub.rules.quietBypassExtreme)) return null;
+  return level;
+}
+
+function buildOfficialAlertPush(opts: {
+  row: SubscriptionRow;
+  place: WatchedPlacePayload;
+  level: 'extreme' | 'warning' | 'advisory';
+  dedupeKey: string;
+  tag: string;
+  event: string;
+  headline: string;
+}): PendingPush {
+  const { row, place, level, dedupeKey, tag, event, headline } = opts;
+  return {
+    priority: level === 'extreme' ? 0 : level === 'warning' ? 1 : 3,
+    sub: row,
+    dedupeKey,
+    ttlDedupMs: 6 * 60 * 60 * 1000,
+    urgency: level === 'extreme' || level === 'warning' ? 'high' : 'normal',
+    payload: {
+      title: `${event} · ${place.name}`,
+      body: headline,
+      tag,
+      lat: place.lat,
+      lon: place.lon,
+      url: `./#map=8.50/${place.lat.toFixed(3)}/${place.lon.toFixed(3)}`,
+    },
+  };
+}
+
 function collectNwsCandidatesForAlert(
   sub: ParsedSubscriber,
   a: NwsRawAlert,
+  zoneMap: Map<string, string[]>,
   candidates: PendingPush[],
 ): void {
-  const { row, places, rules, quiet } = sub;
-  if (!bboxOverlaps(row.min_lat, row.max_lat, row.min_lon, row.max_lon, a.bbox)) return;
+  const { row, places } = sub;
+  if (a.bbox && !bboxOverlaps(row.min_lat, row.max_lat, row.min_lon, row.max_lon, a.bbox)) return;
+  const level = resolveAlertEligibility(sub, a.event, a.severity);
+  if (!level) return;
 
-  const level = classifyWarningLevel(a.event, a.severity);
-  if (!matchesWarningTier(level, rules.warningTier)) return;
-  if (quiet && !(level === 'extreme' && rules.quietBypassExtreme)) return;
+  for (const place of places) {
+    if (!placeMatchesNwsAlert(place, a, zoneMap)) continue;
+    candidates.push(
+      buildOfficialAlertPush({
+        row,
+        place,
+        level,
+        dedupeKey: buildNwsDedupeKey(a, place.id),
+        tag: `nws:${a.vtecEventKey ?? a.id}`,
+        event: a.event,
+        headline: a.headline,
+      }),
+    );
+  }
+}
+
+function collectEcccCandidatesForAlert(
+  sub: ParsedSubscriber,
+  a: EcccRawAlert,
+  candidates: PendingPush[],
+): void {
+  const { row, places } = sub;
+  if (!bboxOverlaps(row.min_lat, row.max_lat, row.min_lon, row.max_lon, a.bbox)) return;
+  const level = resolveAlertEligibility(sub, a.event, a.severity);
+  if (!level) return;
 
   for (const place of places) {
     if (!bboxOverlaps(place.lat, place.lat, place.lon, place.lon, a.bbox)) continue;
     if (!pointInGeometry(place.lon, place.lat, a.geometry)) continue;
-    candidates.push({
-      priority: level === 'extreme' ? 0 : level === 'warning' ? 1 : 3,
-      sub: row,
-      dedupeKey: `nws:${a.id}:${place.id}`,
-      ttlDedupMs: 6 * 60 * 60 * 1000,
-      urgency: level === 'extreme' || level === 'warning' ? 'high' : 'normal',
-      payload: {
-        title: `${a.event} · ${place.name}`,
-        body: a.headline,
-        tag: `nws:${a.id}`,
-        lat: place.lat,
-        lon: place.lon,
-        url: `./#map=8.50/${place.lat.toFixed(3)}/${place.lon.toFixed(3)}`,
-      },
-    });
+    candidates.push(
+      buildOfficialAlertPush({
+        row,
+        place,
+        level,
+        dedupeKey: `eccc:${a.id}:${place.id}`,
+        tag: `eccc:${a.id}`,
+        event: a.event,
+        headline: a.headline,
+      }),
+    );
+  }
+}
+
+function collectEcccCandidatesForSub(
+  sub: ParsedSubscriber,
+  ecccAlerts: EcccRawAlert[],
+  candidates: PendingPush[],
+): void {
+  if (!sub.rules.severeWarnings || ecccAlerts.length === 0) return;
+  for (const a of ecccAlerts) {
+    collectEcccCandidatesForAlert(sub, a, candidates);
   }
 }
 
 function collectNwsCandidatesForSub(
   sub: ParsedSubscriber,
   nwsAlerts: NwsRawAlert[],
+  zoneMap: Map<string, string[]>,
   candidates: PendingPush[],
 ): void {
   if (!sub.rules.severeWarnings || nwsAlerts.length === 0) return;
   for (const a of nwsAlerts) {
-    collectNwsCandidatesForAlert(sub, a, candidates);
+    collectNwsCandidatesForAlert(sub, a, zoneMap, candidates);
   }
 }
 
@@ -467,11 +956,14 @@ function collectGridCandidatesForPlace(
 function buildPushCandidates(
   parsedSubs: ParsedSubscriber[],
   nwsAlerts: NwsRawAlert[],
+  ecccAlerts: EcccRawAlert[],
+  zoneMap: Map<string, string[]>,
   gridMap: Map<string, GridForecastSnapshot>,
 ): PendingPush[] {
   const candidates: PendingPush[] = [];
   for (const sub of parsedSubs) {
-    collectNwsCandidatesForSub(sub, nwsAlerts, candidates);
+    collectNwsCandidatesForSub(sub, nwsAlerts, zoneMap, candidates);
+    collectEcccCandidatesForSub(sub, ecccAlerts, candidates);
     if (sub.quiet) continue;
     const units = sub.row.units === 'metric' ? 'metric' : 'imperial';
     for (const place of sub.places) {
@@ -630,11 +1122,19 @@ export async function runPushCronTick(env: BaricWorkerEnv): Promise<void> {
 
   const maxPush = clampEnvInt(env.MAX_PUSH_PER_TICK, 24, 5, 5000);
   const maxWeatherCells = clampEnvInt(env.MAX_WEATHER_CELLS_PER_TICK, 8, 2, 250);
-  const { parsedSubs, anyNeedNws, gridCells } = parseActiveSubscribers(subs, maxWeatherCells);
+  const { parsedSubs, anyNeedNws, anyNeedCanada, usZoneCells, gridCells } = parseActiveSubscribers(
+    subs,
+    maxWeatherCells,
+  );
 
-  // 1 global NWS fetch + spatially deduplicated 10 km Open-Meteo grid checks
-  const [nwsAlerts, gridSnapshots] = await Promise.all([
-    anyNeedNws ? fetchActiveNwsPolygons() : Promise.resolve([]),
+  // 1 global US NWS fetch (alerts + active updates, polygons + zones), optional Canada ECCC fetch,
+  // cached NWS zone resolution for US watched cells, and spatially deduplicated Open-Meteo checks
+  const [nwsAlerts, ecccAlerts, zoneMap, gridSnapshots] = await Promise.all([
+    anyNeedNws ? fetchActiveNwsAlerts() : Promise.resolve([]),
+    anyNeedCanada ? fetchActiveEcccAlerts(now) : Promise.resolve([]),
+    anyNeedNws
+      ? resolveNwsZonesForPlaces(env, usZoneCells, now)
+      : Promise.resolve(new Map<string, string[]>()),
     Promise.all(
       Array.from(gridCells.entries()).map(
         async ([key, pt]) => [key, await fetchGridForecast(pt.lat, pt.lon)] as const,
@@ -647,7 +1147,7 @@ export async function runPushCronTick(env: BaricWorkerEnv): Promise<void> {
     if (snap) gridMap.set(key, snap);
   }
 
-  const candidates = buildPushCandidates(parsedSubs, nwsAlerts, gridMap);
+  const candidates = buildPushCandidates(parsedSubs, nwsAlerts, ecccAlerts, zoneMap, gridMap);
   const stats = await deliverCandidates(env, vapid, candidates, maxPush, now);
 
   console.log(
@@ -655,6 +1155,8 @@ export async function runPushCronTick(env: BaricWorkerEnv): Promise<void> {
       event: 'cron_push_tick',
       subscribers: parsedSubs.length,
       nwsAlerts: nwsAlerts.length,
+      ecccAlerts: ecccAlerts.length,
+      usZoneCells: zoneMap.size,
       gridCellsChecked: gridMap.size,
       candidates: candidates.length,
       sent: stats.sent,

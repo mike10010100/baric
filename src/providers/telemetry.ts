@@ -73,7 +73,10 @@ function shouldIgnoreMessage(msg: string): boolean {
     lower.includes('load failed') ||
     lower.includes('script error.') ||
     lower.includes('chrome-extension://') ||
-    lower.includes('moz-extension://')
+    lower.includes('moz-extension://') ||
+    lower.includes('gpuinitializationerror') ||
+    lower.includes('webgl2 is required') ||
+    lower.includes('failed to initialize webgl')
   );
 }
 
