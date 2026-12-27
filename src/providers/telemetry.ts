@@ -13,7 +13,8 @@ import { fetchWithTimeout, safeParseJson } from '../utils/fetchWithTimeout';
 export const BARIC_API_BASE = 'https://baric-api.mike10010100.com';
 
 const OPTOUT_KEY = 'baric:telemetry-optout';
-const APP_VERSION = '1.0.0';
+export const APP_VERSION =
+  typeof BARIC_BUILD_ID === 'string' && BARIC_BUILD_ID.trim() ? BARIC_BUILD_ID.trim() : '1.0.0';
 const MAX_BEACONS_PER_SESSION = 8;
 
 const sentFingerprints = new Set<string>();

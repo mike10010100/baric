@@ -1,5 +1,5 @@
 import { handleBuoysRoute, parseNdbcLatestObs, type NdbcBuoyWire } from './buoys';
-import { runUpstreamHealthProbes } from './healthProbes';
+import { runUpstreamHealthProbes, UPSTREAM_PROBES } from './healthProbes';
 import {
   corsHeaders,
   isOriginAllowed,
@@ -66,7 +66,7 @@ export interface WorkerCtxLike {
   waitUntil(promise: Promise<unknown>): void;
 }
 
-const WORKER_VERSION = '1.2.0';
+const WORKER_VERSION = '1.3.0';
 const MAX_SUBSCRIBE_BODY_BYTES = 16_384;
 const MAX_UNSUBSCRIBE_BODY_BYTES = 2_048;
 const MAX_TEST_BODY_BYTES = 4_096;
@@ -466,9 +466,12 @@ async function runScheduledJobs(now: number, env: BaricWorkerEnv): Promise<void>
   }
 
   try {
-    // Run synthetic upstream health probes every 15 minutes (or on first boot when table is empty)
-    const hasProbe = await env.DB.prepare('SELECT 1 AS ok FROM upstream_health LIMIT 1').first();
-    if (!hasProbe || minute % 15 < 5) {
+    // Run synthetic upstream health probes every 15 minutes (or immediately when new probes are missing)
+    const probeRow = await env.DB.prepare('SELECT COUNT(*) AS n FROM upstream_health').first<{
+      n: number;
+    }>();
+    const probeCount = probeRow?.n ?? 0;
+    if (probeCount < UPSTREAM_PROBES.length || minute % 15 < 5) {
       await runUpstreamHealthProbes(env);
     }
   } catch (err) {

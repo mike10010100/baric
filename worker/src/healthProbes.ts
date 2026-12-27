@@ -23,7 +23,7 @@ interface DegradedProbe {
   consecutiveFails: number;
 }
 
-const UPSTREAM_PROBES: ProbeTarget[] = [
+export const UPSTREAM_PROBES: readonly ProbeTarget[] = [
   {
     id: 'noaa-opengeo',
     url: 'https://opengeo.ncep.noaa.gov/geoserver/conus/conus_bref_qcd/ows?service=WMS&version=1.3.0&request=GetCapabilities',
@@ -35,9 +35,19 @@ const UPSTREAM_PROBES: ProbeTarget[] = [
     method: 'HEAD',
   },
   {
+    id: 'unidata-level3-nst',
+    url: 'https://unidata-nexrad-level3.s3.amazonaws.com/?list-type=2&prefix=TLX_NST_&max-keys=1',
+    method: 'GET',
+  },
+  {
     id: 'realearth-ssec',
     url: 'https://realearth.ssec.wisc.edu/api/times?products=globalir,G19-ABI-CONUS-geo-color',
     method: 'GET',
+  },
+  {
+    id: 'eumetsat-mtg-li',
+    url: 'https://view.eumetsat.int/geoserver/mtg_fd/li_afa/ows?service=WMS&version=1.3.0&request=GetCapabilities',
+    method: 'HEAD',
   },
   {
     id: 'nws-alerts',
