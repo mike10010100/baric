@@ -10,10 +10,14 @@ import {
 } from '../providers/alerts';
 import {
   buildWatchedPlaces,
+  dismissWatchdogAlerts,
   dispatchNewWatchdogAlerts,
   evaluateAllWatchedPlaces,
+  filterEffectiveWatchedStatuses,
+  loadDismissedWatchdogAlerts,
   loadWatchdogLog,
   loadWatchdogRules,
+  persistDismissedWatchdogAlerts,
   persistWatchdogLog,
   persistWatchdogRules,
   pickHeadlineAlert,
@@ -200,7 +204,9 @@ export function useLocationAndWatchdog({
   const [watchedStatuses, setWatchedStatuses] = useState<WatchedPlaceStatus[]>([]);
   const [watchdogChecking, setWatchdogChecking] = useState(false);
   const [alertLog, setAlertLog] = useState<WatchdogLogEntry[]>(loadWatchdogLog);
-  const [dismissedBannerKey, setDismissedBannerKey] = useState<string | null>(null);
+  const [dismissedAlerts, setDismissedAlerts] = useState<Record<string, number>>(
+    loadDismissedWatchdogAlerts,
+  );
 
   const mountedRef = useRef(true);
   const pointWeatherReqIdRef = useRef(0);
@@ -568,10 +574,45 @@ export function useLocationAndWatchdog({
     });
   }, []);
 
+  const handleDismissWatchdogAlert = useCallback(
+    (alert: { dedupeKey: string; officialAlert?: WeatherAlertFeature }) => {
+      setDismissedAlerts((prev) => {
+        const next = dismissWatchdogAlerts(prev, [
+          { dedupeKey: alert.dedupeKey, isOfficial: Boolean(alert.officialAlert) },
+        ]);
+        persistDismissedWatchdogAlerts(next);
+        return next;
+      });
+    },
+    [],
+  );
+
   const handleClearAlertLog = useCallback(() => {
+    const itemsToDismiss: Array<{ dedupeKey: string; isOfficial?: boolean }> = [];
+    for (const st of watchedStatuses) {
+      for (const item of st.activeAlerts) {
+        itemsToDismiss.push({
+          dedupeKey: item.dedupeKey,
+          isOfficial: Boolean(item.officialAlert),
+        });
+      }
+    }
+    for (const entry of alertLog) {
+      itemsToDismiss.push({
+        dedupeKey: entry.dedupeKey,
+        isOfficial: entry.dedupeKey.startsWith('official:'),
+      });
+    }
+    if (itemsToDismiss.length > 0) {
+      setDismissedAlerts((prev) => {
+        const next = dismissWatchdogAlerts(prev, itemsToDismiss);
+        persistDismissedWatchdogAlerts(next);
+        return next;
+      });
+    }
     setAlertLog([]);
     persistWatchdogLog([]);
-  }, []);
+  }, [alertLog, watchedStatuses]);
 
   const watchedPlaces = useMemo(
     () => buildWatchedPlaces(userLocation, savedLocations),
@@ -675,8 +716,9 @@ export function useLocationAndWatchdog({
   ]);
 
   const effectiveWatchedStatuses = useMemo(
-    () => (watchedPlaces.length === 0 ? [] : watchedStatuses),
-    [watchedPlaces.length, watchedStatuses],
+    () =>
+      filterEffectiveWatchedStatuses(watchedStatuses, watchedPlaces, alertRules, dismissedAlerts),
+    [watchedStatuses, watchedPlaces, alertRules, dismissedAlerts],
   );
 
   const personalAlertsCount = useMemo(
@@ -736,8 +778,6 @@ export function useLocationAndWatchdog({
     watchedStatuses: effectiveWatchedStatuses,
     watchdogChecking,
     alertLog,
-    dismissedBannerKey,
-    setDismissedBannerKey,
     pointAlerts,
     pointPrecipEta,
     isCurrentPinSaved,
@@ -757,6 +797,7 @@ export function useLocationAndWatchdog({
     handleAddWatchedPlace,
     handleUpdateAlertRules,
     handleToggleMutePlace,
+    handleDismissWatchdogAlert,
     handleClearAlertLog,
     handleCloseAlertCenter,
     handleRefreshWatchdogNow,

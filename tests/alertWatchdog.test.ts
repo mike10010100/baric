@@ -20,14 +20,18 @@ import {
   buildWatchedPlaces,
   DEFAULT_WATCHDOG_RULES,
   detectAlertPreset,
+  dismissWatchdogAlerts,
   dispatchNewWatchdogAlerts,
   evaluateAllWatchedPlaces,
+  filterEffectiveWatchedStatuses,
   formatHourLabel,
   getBackgroundPushCapability,
   getNotificationSupportState,
   isInQuietHours,
+  loadDismissedWatchdogAlerts,
   loadWatchdogLog,
   loadWatchdogRules,
+  persistDismissedWatchdogAlerts,
   persistWatchdogLog,
   persistWatchdogRules,
   pickHeadlineAlert,
@@ -1590,6 +1594,191 @@ describe('alertWatchdog — headlines, cooldown dispatch, native notifications &
     });
     expect(cachePut).toHaveBeenCalledTimes(2);
     expect(periodicRegister).not.toHaveBeenCalled();
+  });
+
+  it('persists dismissed watchdog alerts with TTLs and synchronously updates effective watched statuses', () => {
+    const now = Date.now();
+    // Corrupt / non-object / expired storage safely degrades
+    localStorage.setItem('baric:alert-dismissed', '{corrupt');
+    expect(loadDismissedWatchdogAlerts(now)).toEqual({});
+    localStorage.setItem('baric:alert-dismissed', JSON.stringify(['not-an-object']));
+    expect(loadDismissedWatchdogAlerts(now)).toEqual({});
+
+    const officialAlert = makeAlert({ id: 'nws-wsw-1', event: 'Winter Storm Warning' });
+    const statuses: WatchedPlaceStatus[] = [
+      {
+        id: 'truckee',
+        name: 'Truckee, CA',
+        lat: 39.328,
+        lon: -120.183,
+        isCurrentLocation: false,
+        isMuted: false,
+        precipEta: null,
+        officialAlerts: [officialAlert],
+        nearestLightningKm: 10,
+        tempC: -1,
+        apparentTempC: -5,
+        gustKmh: 72,
+        activeAlerts: [
+          {
+            id: 'official:truckee:nws-wsw-1',
+            dedupeKey: 'official:nws-wsw-1',
+            placeId: 'truckee',
+            placeName: 'Truckee, CA',
+            lat: 39.328,
+            lon: -120.183,
+            category: 'severe',
+            title: 'Winter Storm Warning · Truckee, CA',
+            body: 'Heavy snow',
+            timestampMs: now,
+            officialAlert,
+          },
+          {
+            id: 'precip:truckee:incoming:snow',
+            dedupeKey: 'precip:truckee:incoming:snow',
+            placeId: 'truckee',
+            placeName: 'Truckee, CA',
+            lat: 39.328,
+            lon: -120.183,
+            category: 'precip',
+            title: 'Snow starting in 10 min · Truckee, CA',
+            body: 'Snow expected',
+            timestampMs: now,
+          },
+          {
+            id: 'lightning:truckee',
+            dedupeKey: 'lightning:truckee',
+            placeId: 'truckee',
+            placeName: 'Truckee, CA',
+            lat: 39.328,
+            lon: -120.183,
+            category: 'lightning',
+            title: 'Lightning 6 mi from Truckee, CA',
+            body: 'Nearby flash',
+            timestampMs: now,
+          },
+          {
+            id: 'wind:truckee:64',
+            dedupeKey: 'wind:truckee:64',
+            placeId: 'truckee',
+            placeName: 'Truckee, CA',
+            lat: 39.328,
+            lon: -120.183,
+            category: 'advisory',
+            title: 'Gusts 45 mph · Truckee, CA',
+            body: 'High wind',
+            timestampMs: now,
+          },
+          {
+            id: 'freeze:truckee',
+            dedupeKey: 'freeze:truckee',
+            placeId: 'truckee',
+            placeName: 'Truckee, CA',
+            lat: 39.328,
+            lon: -120.183,
+            category: 'advisory',
+            title: 'Freezing (30°F) · Truckee, CA',
+            body: 'Black ice',
+            timestampMs: now,
+          },
+        ],
+        updatedAtMs: now,
+      },
+    ];
+    const places: WatchedPlaceInput[] = [
+      { id: 'truckee', name: 'Truckee, CA', lat: 39.328, lon: -120.183, isCurrentLocation: false },
+    ];
+    const allEnabledRules: AlertWatchdogRules = {
+      ...DEFAULT_WATCHDOG_RULES,
+      freezeAlert: true,
+    };
+
+    // Baseline: all 5 alerts active
+    expect(
+      filterEffectiveWatchedStatuses(statuses, places, allEnabledRules, {}, now)[0].activeAlerts,
+    ).toHaveLength(5);
+
+    // Dismissing official + precip alerts persists 6h vs 45m TTLs and hides them immediately
+    const dismissed = dismissWatchdogAlerts(
+      { 'expired:key': now - 1000 },
+      [
+        { dedupeKey: 'official:nws-wsw-1', isOfficial: true },
+        { dedupeKey: 'precip:truckee:incoming:snow', isOfficial: false },
+        { dedupeKey: '' },
+      ],
+      now,
+    );
+    expect(dismissed['expired:key']).toBeUndefined();
+    expect(dismissed['official:nws-wsw-1']).toBe(now + 6 * 60 * 60 * 1000);
+    expect(dismissed['precip:truckee:incoming:snow']).toBe(now + 45 * 60 * 1000);
+    persistDismissedWatchdogAlerts(dismissed);
+    expect(loadDismissedWatchdogAlerts(now)).toEqual(dismissed);
+
+    const afterDismiss = filterEffectiveWatchedStatuses(
+      statuses,
+      places,
+      allEnabledRules,
+      dismissed,
+      now + 1000,
+    );
+    expect(afterDismiss[0].activeAlerts.map((a) => a.dedupeKey)).toEqual([
+      'lightning:truckee',
+      'wind:truckee:64',
+      'freeze:truckee',
+    ]);
+    // Live official warning pill on the place card stays visible for safety
+    expect(afterDismiss[0].officialAlerts).toHaveLength(1);
+
+    // After 46 min, dynamic precip alert expires back in while 6h official warning stays dismissed
+    const after46m = filterEffectiveWatchedStatuses(
+      statuses,
+      places,
+      allEnabledRules,
+      dismissed,
+      now + 46 * 60 * 1000,
+    );
+    expect(
+      after46m[0].activeAlerts.some((a) => a.dedupeKey === 'precip:truckee:incoming:snow'),
+    ).toBe(true);
+    expect(after46m[0].activeAlerts.some((a) => a.dedupeKey === 'official:nws-wsw-1')).toBe(false);
+
+    // Toggling individual rules synchronously filters matching alert types
+    const filteredByRules = filterEffectiveWatchedStatuses(
+      statuses,
+      places,
+      {
+        ...allEnabledRules,
+        warningTier: 'extreme',
+        rainOnset: false,
+        lightningProximity: false,
+        highWindThresholdKmh: null,
+        freezeAlert: false,
+      },
+      {},
+      now,
+    );
+    expect(filteredByRules[0].activeAlerts).toEqual([]);
+
+    // Muting a place, pausing triggers, or removing the watched place clears active alerts synchronously
+    expect(
+      filterEffectiveWatchedStatuses(
+        statuses,
+        places,
+        { ...allEnabledRules, mutedPlaceIds: ['truckee'] },
+        {},
+        now,
+      )[0],
+    ).toMatchObject({ isMuted: true, activeAlerts: [] });
+    expect(
+      filterEffectiveWatchedStatuses(
+        statuses,
+        places,
+        { ...allEnabledRules, enabled: false },
+        {},
+        now,
+      )[0].activeAlerts,
+    ).toEqual([]);
+    expect(filterEffectiveWatchedStatuses(statuses, [], allEnabledRules, {}, now)).toEqual([]);
   });
 });
 

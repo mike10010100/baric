@@ -110,6 +110,17 @@ function AlertCenterContent(
           </div>
         </div>
         <div className="alert-center-header-actions">
+          {totalActiveAlerts > 0 && (
+            <button
+              type="button"
+              className="alert-inline-btn"
+              onClick={onClearLog}
+              aria-label="Dismiss active weather notifications"
+              title="Dismiss active notification badge"
+            >
+              <span>Dismiss</span>
+            </button>
+          )}
           <button
             type="button"
             className="alert-inline-btn"
