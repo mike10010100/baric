@@ -817,9 +817,10 @@ test.describe('Mobile, Search & Settings journeys', () => {
     await expect(drawer.getByText(/14 km\/h/)).toBeVisible();
     await expect(drawer.getByText('1018.4 hPa')).toBeVisible();
 
-    // Confirm Settings popover reflects persisted Light + Metric after reload
+    // Confirm Settings popover reflects persisted Light + Metric after reload without clearing #pin
     await page.getByRole('button', { name: 'Appearance and radar settings' }).click();
     await expect(settingsDialog).toBeVisible();
+    await expect(drawer).toBeHidden();
     await expect(
       settingsDialog
         .getByRole('radiogroup', { name: 'Color theme' })
@@ -830,6 +831,15 @@ test.describe('Mobile, Search & Settings journeys', () => {
         .getByRole('radiogroup', { name: 'Measurement unit preset' })
         .getByRole('radio', { name: 'Metric', exact: true }),
     ).toHaveAttribute('aria-checked', 'true');
+
+    // Closing Settings preserves #pin in URL hash and restores the inspected LocationDrawer cleanly
+    await settingsDialog.getByRole('button', { name: 'Close settings' }).click();
+    await expect(settingsDialog).toBeHidden();
+    await expect(drawer).toBeVisible();
+    await expect(drawer.getByRole('heading', { name: 'Truckee, CA' })).toBeVisible();
+    await expect
+      .poll(() => page.evaluate(() => window.location.hash))
+      .toMatch(/pin=39\.3280?,-120\.1830?/);
 
     await errors.assertZeroErrors();
   });

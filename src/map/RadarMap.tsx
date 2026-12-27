@@ -3068,6 +3068,9 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
       isMobile && cameraCommand.bottomSheetPadding
         ? Math.min(340, Math.round(window.innerHeight * 0.42))
         : 0;
+    const reduced =
+      typeof window !== 'undefined' &&
+      Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
     map.flyTo({
       center: cameraCommand.center,
       zoom: cameraCommand.zoom,
@@ -3075,7 +3078,7 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
         padBottom > 0
           ? { top: 112, bottom: padBottom, left: 0, right: 0 }
           : { top: 0, bottom: 0, left: 0, right: 0 },
-      duration: 950,
+      duration: reduced ? 0 : 950,
       essential: true,
     });
   }, [cameraCommand]);

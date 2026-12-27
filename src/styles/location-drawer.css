@@ -17,6 +17,13 @@
   overscroll-behavior: contain;
 }
 
+/* Visually suspend LocationDrawer while Settings popover is open without clearing #pin state */
+.baric-settings-open .location-drawer {
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+}
+
 .drawer-header {
   position: sticky;
   top: 0;
