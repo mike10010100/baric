@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Bell, BellOff, BellRing, CheckCircle2, Radio, Send } from 'lucide-react';
+import { Bell, BellOff, BellRing, CheckCircle2, Radio, Send, ShieldAlert } from 'lucide-react';
 import {
   getBackgroundPushCapability,
   getNotificationSupportState,
@@ -52,9 +52,9 @@ function getPushMetaText(
   }
   if (!pushCap.supported) return 'Push API unavailable in this browser.';
   if (backgroundPush && permState === 'granted') {
-    return 'Encrypted Web Push active · checks NWS/ECCC warnings & rain onset every 5 min while closed.';
+    return 'Encrypted Web Push active · checks US NWS (polygon + county/zone), Canada ECCC, rain, wind & freeze every 5 min while closed.';
   }
-  return 'Closed-app NWS/ECCC warnings & rain onset (zero account). Lightning, wind & freeze run while Baric is open.';
+  return 'Closed-app US NWS, Canada ECCC, rain, wind & freeze push (zero account). Lightning proximity runs while Baric is open.';
 }
 
 function getPushButtonAriaLabel(
@@ -369,6 +369,15 @@ export function DeliverySettingsCard(props: DeliverySettingsCardProps) {
           }}
         />
       )}
+
+      <p className="alert-safety-note" role="note">
+        <ShieldAlert size={13} className="alert-safety-icon" aria-hidden="true" />
+        <span>
+          Supplemental alerts only: closed-app push checks every 5 min and depends on OS push
+          delivery and quiet hours. Keep phone Wireless Emergency Alerts (WEA) or a NOAA Weather
+          Radio on for life-threatening weather.
+        </span>
+      </p>
     </section>
   );
 }

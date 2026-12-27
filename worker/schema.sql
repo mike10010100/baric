@@ -48,3 +48,9 @@ CREATE TABLE IF NOT EXISTS client_error_agg (
   last_seen INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_err_last_seen ON client_error_agg(last_seen);
+
+CREATE TABLE IF NOT EXISTS nws_point_zones (
+  cell_key TEXT PRIMARY KEY,
+  zones_json TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);

@@ -3,8 +3,10 @@ import type { CameraCommand } from '../map/RadarMap';
 import {
   fetchAllActiveAlerts,
   fetchLocalStormReports,
+  fetchPointNwsAlerts,
   fetchSpcDay1Outlook,
   findAlertsAtPoint,
+  mergeAlertsForPoint,
 } from '../providers/alerts';
 import {
   buildWatchedPlaces,
@@ -442,10 +444,42 @@ export function useLocationAndWatchdog({
     );
   }, [inspectPoint, onFlyToCamera, onMarkUrlDirty, onUserInteractedCamera, userLocation]);
 
+  const [selectedPinZoneState, setSelectedPinZoneState] = useState<{
+    key: string;
+    alerts: WeatherAlertFeature[];
+  }>({ key: '', alerts: [] });
+
+  const selectedPinLat = selectedPin?.lat ?? null;
+  const selectedPinLon = selectedPin?.lon ?? null;
+  const selectedPinKey =
+    selectedPinLat !== null && selectedPinLon !== null
+      ? `${selectedPinLat.toFixed(3)},${selectedPinLon.toFixed(3)}`
+      : '';
+
+  useEffect(() => {
+    if (selectedPinLat === null || selectedPinLon === null) return undefined;
+    const key = `${selectedPinLat.toFixed(3)},${selectedPinLon.toFixed(3)}`;
+    let cancelled = false;
+    void fetchPointNwsAlerts(selectedPinLat, selectedPinLon)
+      .then((zoneAlerts) => {
+        if (!cancelled) setSelectedPinZoneState({ key, alerts: zoneAlerts });
+      })
+      .catch(() => {
+        if (!cancelled) setSelectedPinZoneState({ key, alerts: [] });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedPinLat, selectedPinLon]);
+
   const pointAlerts = useMemo(() => {
-    if (!selectedPin || alertsList.length === 0) return [];
-    return findAlertsAtPoint(selectedPin.lat, selectedPin.lon, alertsList);
-  }, [selectedPin, alertsList]);
+    if (!selectedPin) return [];
+    const polyMatches =
+      alertsList.length > 0 ? findAlertsAtPoint(selectedPin.lat, selectedPin.lon, alertsList) : [];
+    const zoneMatches =
+      selectedPinZoneState.key === selectedPinKey ? selectedPinZoneState.alerts : [];
+    return mergeAlertsForPoint(polyMatches, zoneMatches);
+  }, [selectedPin, selectedPinKey, alertsList, selectedPinZoneState]);
 
   // Refresh Precip ETA reactively if radar/nowcast tiles or steering winds update while drawer is open
   useEffect(() => {

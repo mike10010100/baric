@@ -90,6 +90,74 @@ interface RawNwsAlertFeature {
     senderName?: string;
     onset?: string | null;
     expires?: string | null;
+    parameters?: {
+      VTEC?: string[];
+    };
+  };
+}
+
+const ACTIVE_VTEC_ACTION_RE = /\.(?:NEW|CON|EXT|EXA|EXB|UPG|COR)\./;
+const EXPIRING_VTEC_ACTION_RE = /\.(?:EXP|CAN)\./;
+
+/**
+ * Returns true when an NWS alert's VTEC list contains ONLY expiration/cancellation codes
+ * (`EXP`/`CAN`) and no active action (`NEW`/`CON`/`EXT`/`UPG`), avoiding ghost alerts.
+ */
+export function isNwsExpirationOnly(vtecList: unknown): boolean {
+  if (!Array.isArray(vtecList) || vtecList.length === 0) return false;
+  let hasExpiring = false;
+  for (const raw of vtecList) {
+    if (typeof raw !== 'string') continue;
+    if (ACTIVE_VTEC_ACTION_RE.test(raw)) return false;
+    if (EXPIRING_VTEC_ACTION_RE.test(raw)) hasExpiring = true;
+  }
+  return hasExpiring;
+}
+
+/**
+ * Checks whether a coordinate falls inside US states or territories served by api.weather.gov
+ * (CONUS, Alaska incl. western Aleutians, Hawaii, PR/USVI, Guam/Marianas, American Samoa).
+ */
+export function isUsNwsTerritory(lat: number, lon: number): boolean {
+  if (!Number.isFinite(lat) || !Number.isFinite(lon)) return false;
+  if (lat >= 17 && lat <= 72 && lon >= -180 && lon <= -64) return true;
+  if (lat >= 50 && lat <= 56 && lon >= 170 && lon <= 180) return true; // Western Aleutians
+  if (lat >= 12 && lat <= 22 && lon >= 143 && lon <= 147) return true; // Guam & Marianas
+  if (lat >= -16 && lat <= -10 && lon >= -172 && lon <= -168) return true; // American Samoa
+  return false;
+}
+
+function normalizeNwsSeverity(raw: unknown): WeatherAlertFeature['severity'] {
+  return typeof raw === 'string' && VALID_SEVERITIES.has(raw as WeatherAlertFeature['severity'])
+    ? (raw as WeatherAlertFeature['severity'])
+    : 'Unknown';
+}
+
+function parseNwsAlertFeature(
+  raw: RawNwsAlertFeature,
+  fallbackGeom?: GeoJSON.Geometry,
+): WeatherAlertFeature | null {
+  if (!raw || typeof raw !== 'object' || !raw.properties?.event) return null;
+  if (isNwsExpirationOnly(raw.properties.parameters?.VTEC)) return null;
+  const geom = isValidGeoJsonGeometry(raw.geometry) ? raw.geometry : fallbackGeom;
+  if (!geom) return null;
+  const p = raw.properties;
+  const event = String(p.event);
+  return {
+    id: p.id ?? raw.id ?? safeRandomId('nws'),
+    event,
+    severity: normalizeNwsSeverity(p.severity),
+    urgency: p.urgency ?? 'Unknown',
+    certainty: p.certainty ?? 'Unknown',
+    headline: p.headline ?? event,
+    description: p.description ?? '',
+    instruction: p.instruction ?? null,
+    areaDesc: p.areaDesc ?? '',
+    senderName: p.senderName ?? 'National Weather Service',
+    onset: p.onset ?? null,
+    expires: p.expires ?? null,
+    categoryColor: classifyAlertColor(event),
+    geometry: geom,
   };
 }
 
@@ -99,11 +167,12 @@ export interface AlertsBundle {
 }
 
 /**
- * Fetches active official NWS alerts with map geometries directly from api.weather.gov.
+ * Fetches active official NWS alerts (both initial Alerts and active Updates such as
+ * Tornado Emergency upgrades or extended warnings) with map geometries from api.weather.gov.
  */
 export async function fetchActiveNwsAlerts(signal?: AbortSignal): Promise<AlertsBundle> {
   const res = await fetchWithTimeout(
-    'https://api.weather.gov/alerts/active?status=actual&message_type=alert',
+    'https://api.weather.gov/alerts/active?status=actual&message_type=alert,update',
     { headers: { Accept: 'application/geo+json' }, signal },
     10_000,
   );
@@ -119,33 +188,12 @@ export async function fetchActiveNwsAlerts(signal?: AbortSignal): Promise<Alerts
   const geoFeatures: GeoJSON.Feature[] = [];
 
   for (const raw of rawFeatures) {
-    if (!raw || typeof raw !== 'object') continue;
-    if (!isValidGeoJsonGeometry(raw.geometry) || !raw.properties?.event) continue;
-    const p = raw.properties;
-    const event = String(p.event);
-    const color = classifyAlertColor(event);
-    const severity: WeatherAlertFeature['severity'] =
-      p.severity && VALID_SEVERITIES.has(p.severity) ? p.severity : 'Unknown';
-    const alert: WeatherAlertFeature = {
-      id: p.id ?? raw.id ?? safeRandomId('nws'),
-      event,
-      severity,
-      urgency: p.urgency ?? 'Unknown',
-      certainty: p.certainty ?? 'Unknown',
-      headline: p.headline ?? event,
-      description: p.description ?? '',
-      instruction: p.instruction ?? null,
-      areaDesc: p.areaDesc ?? '',
-      senderName: p.senderName ?? 'National Weather Service',
-      onset: p.onset ?? null,
-      expires: p.expires ?? null,
-      categoryColor: color,
-      geometry: raw.geometry,
-    };
+    const alert = parseNwsAlertFeature(raw);
+    if (!alert) continue;
     alerts.push(alert);
     geoFeatures.push({
       type: 'Feature',
-      geometry: raw.geometry,
+      geometry: alert.geometry,
       properties: {
         id: alert.id,
         event: alert.event,
@@ -163,6 +211,117 @@ export async function fetchActiveNwsAlerts(signal?: AbortSignal): Promise<Alerts
       features: geoFeatures,
     },
   };
+}
+
+const POINT_ALERTS_TTL_MS = 3 * 60 * 1000;
+const MAX_POINT_ALERTS_CACHE = 32;
+const pointNwsCache = new Map<string, { alerts: WeatherAlertFeature[]; fetchedAtMs: number }>();
+const pointNwsInflight = new Map<
+  string,
+  { token: object; promise: Promise<WeatherAlertFeature[]> }
+>();
+
+function storePointNwsCache(key: string, alerts: WeatherAlertFeature[]): void {
+  if (pointNwsCache.has(key)) pointNwsCache.delete(key);
+  pointNwsCache.set(key, { alerts, fetchedAtMs: Date.now() });
+  while (pointNwsCache.size > MAX_POINT_ALERTS_CACHE) {
+    const oldest = pointNwsCache.keys().next().value;
+    if (!oldest) break;
+    pointNwsCache.delete(oldest);
+  }
+}
+
+function parsePointNwsPayload(
+  data: { features?: RawNwsAlertFeature[] } | null,
+  lon: number,
+  lat: number,
+): WeatherAlertFeature[] {
+  const rawFeatures = Array.isArray(data?.features) ? data.features : [];
+  const fallbackPoint: GeoJSON.Point = { type: 'Point', coordinates: [lon, lat] };
+  const alerts: WeatherAlertFeature[] = [];
+  for (const raw of rawFeatures) {
+    const parsed = parseNwsAlertFeature(raw, fallbackPoint);
+    if (parsed) alerts.push(parsed);
+  }
+  return alerts;
+}
+
+/**
+ * Fetches active NWS alerts for a specific US coordinate using NWS server-side county/zone
+ * resolution (`?point=lat,lon`), capturing zone-only warnings (Winter Storm, Blizzard,
+ * Hurricane, High Wind, Tornado Watch, Red Flag) whose GeoJSON `geometry` is `null`.
+ */
+export async function fetchPointNwsAlerts(
+  lat: number,
+  lon: number,
+  signal?: AbortSignal,
+): Promise<WeatherAlertFeature[]> {
+  if (!isUsNwsTerritory(lat, lon)) return [];
+  if (signal?.aborted) return [];
+  const key = `${lat.toFixed(2)},${lon.toFixed(2)}`;
+  const cached = pointNwsCache.get(key);
+  if (cached && Date.now() - cached.fetchedAtMs < POINT_ALERTS_TTL_MS) {
+    return cached.alerts;
+  }
+  const existing = pointNwsInflight.get(key);
+  if (existing) return existing.promise;
+
+  const token = {};
+  const task = (async (): Promise<WeatherAlertFeature[]> => {
+    try {
+      const url = `https://api.weather.gov/alerts/active?status=actual&message_type=alert,update&point=${lat.toFixed(3)},${lon.toFixed(3)}`;
+      // Do not pass individual caller AbortSignal into the shared in-flight request so
+      // one component unmount cannot abort a concurrent caller's deduplicated lookup.
+      const res = await fetchWithTimeout(
+        url,
+        { headers: { Accept: 'application/geo+json' } },
+        8_000,
+      );
+      if (!res.ok) return cached?.alerts ?? [];
+      const data = await safeParseJson<{ features?: RawNwsAlertFeature[] }>(res);
+      const alerts = parsePointNwsPayload(data, lon, lat);
+      storePointNwsCache(key, alerts);
+      return alerts;
+    } catch {
+      return cached?.alerts ?? [];
+    } finally {
+      if (pointNwsInflight.get(key)?.token === token) {
+        pointNwsInflight.delete(key);
+      }
+    }
+  })();
+
+  pointNwsInflight.set(key, { token, promise: task });
+  return task;
+}
+
+export function clearPointNwsAlertsCache(): void {
+  pointNwsCache.clear();
+  pointNwsInflight.clear();
+}
+
+/**
+ * Merges polygon-matched map alerts with point-resolved NWS zone alerts, deduplicating by ID.
+ */
+export function mergeAlertsForPoint(
+  polygonAlerts: WeatherAlertFeature[],
+  pointAlerts: WeatherAlertFeature[],
+): WeatherAlertFeature[] {
+  if (pointAlerts.length === 0) return polygonAlerts;
+  if (polygonAlerts.length === 0) return pointAlerts;
+  const seen = new Set<string>();
+  const merged: WeatherAlertFeature[] = [];
+  for (const a of polygonAlerts) {
+    seen.add(a.id);
+    merged.push(a);
+  }
+  for (const a of pointAlerts) {
+    if (!seen.has(a.id)) {
+      seen.add(a.id);
+      merged.push(a);
+    }
+  }
+  return merged;
 }
 
 function titleCase(s: string): string {

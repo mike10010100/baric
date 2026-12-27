@@ -1,5 +1,10 @@
 import { fetchWithTimeout, safeParseJson } from '../utils/fetchWithTimeout';
 import { formatPressureHpa } from '../utils/units';
+import {
+  isOpenMeteoCoolingDown,
+  recordOpenMeteoSuccess,
+  recordOpenMeteoThrottle,
+} from './openMeteoCooldown';
 import type { UnitPreferences, UnitsSystem, WindAltitude, WindGrid } from '../types/radar';
 
 export interface WindAltitudeMeta {
@@ -421,7 +426,7 @@ export async function fetchWindGrid(
     return exactHit;
   }
 
-  if (Date.now() < windBackoffUntilMs) {
+  if (Date.now() < windBackoffUntilMs || isOpenMeteoCoolingDown('forecast')) {
     if (exactHit) return exactHit;
     throw new Error('Open-Meteo wind grid temporarily backing off');
   }
@@ -444,10 +449,16 @@ export async function fetchWindGrid(
         12_000,
       );
       if (!res.ok) {
-        if (res.status === 429) windBackoffUntilMs = Date.now() + 45_000;
-        else if (res.status >= 500) windBackoffUntilMs = Date.now() + 12_000;
+        if (res.status === 429 || res.status >= 500) {
+          windBackoffUntilMs = recordOpenMeteoThrottle(
+            'forecast',
+            res.status,
+            res.headers.get('Retry-After'),
+          );
+        }
         throw new Error(`Open-Meteo wind grid HTTP ${res.status}`);
       }
+      recordOpenMeteoSuccess('forecast');
 
       const raw = await safeParseJson<OpenMeteoWindPoint | OpenMeteoWindPoint[]>(res);
       if (!raw || typeof raw !== 'object') {

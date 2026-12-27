@@ -1,5 +1,10 @@
 import { findNearestStation } from '../data/stations';
 import { fetchWithTimeout, safeParseJson } from '../utils/fetchWithTimeout';
+import {
+  isOpenMeteoCoolingDown,
+  recordOpenMeteoSuccess,
+  recordOpenMeteoThrottle,
+} from './openMeteoCooldown';
 import type {
   DailyForecastPoint,
   NwsForecastPeriod,
@@ -110,6 +115,33 @@ export function describeWmoCode(code: number): string {
   return 'Active Weather';
 }
 
+const POINT_WEATHER_TTL_MS = 2 * 60 * 1000;
+const MAX_POINT_WEATHER_CACHE = 24;
+const pointWeatherCache = new Map<string, { data: PointWeather; fetchedAtMs: number }>();
+const pointWeatherInflight = new Map<string, Promise<PointWeather>>();
+
+function getCachedPointWeather(key: string): PointWeather | null {
+  const entry = pointWeatherCache.get(key);
+  if (!entry) return null;
+  if (Date.now() - entry.fetchedAtMs > POINT_WEATHER_TTL_MS) {
+    pointWeatherCache.delete(key);
+    return null;
+  }
+  pointWeatherCache.delete(key);
+  pointWeatherCache.set(key, entry);
+  return entry.data;
+}
+
+function storeCachedPointWeather(key: string, data: PointWeather): void {
+  if (pointWeatherCache.has(key)) pointWeatherCache.delete(key);
+  pointWeatherCache.set(key, { data, fetchedAtMs: Date.now() });
+  while (pointWeatherCache.size > MAX_POINT_WEATHER_CACHE) {
+    const oldest = pointWeatherCache.keys().next().value;
+    if (!oldest) break;
+    pointWeatherCache.delete(oldest);
+  }
+}
+
 export async function fetchPointWeather(
   lat: number,
   lon: number,
@@ -120,6 +152,41 @@ export async function fetchPointWeather(
   if (!Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180) {
     throw new Error('Invalid coordinates for weather lookup');
   }
+  const cacheKey = `${lat.toFixed(3)},${lon.toFixed(3)}`;
+  const cached = getCachedPointWeather(cacheKey);
+  if (cached) {
+    return labelOverride ? { ...cached, placeName: labelOverride } : cached;
+  }
+  if (isOpenMeteoCoolingDown('forecast')) {
+    throw new Error('Weather service temporarily rate-limited — try again in a few seconds');
+  }
+  const existing = pointWeatherInflight.get(cacheKey);
+  if (existing) {
+    const res = await existing;
+    return labelOverride ? { ...res, placeName: labelOverride } : res;
+  }
+
+  const work = fetchPointWeatherUncached(lat, lon, stations, labelOverride, signal).then((wx) => {
+    storeCachedPointWeather(cacheKey, wx);
+    return wx;
+  });
+  pointWeatherInflight.set(cacheKey, work);
+  try {
+    return await work;
+  } finally {
+    if (pointWeatherInflight.get(cacheKey) === work) {
+      pointWeatherInflight.delete(cacheKey);
+    }
+  }
+}
+
+async function fetchPointWeatherUncached(
+  lat: number,
+  lon: number,
+  stations: RadarStation[],
+  labelOverride?: string,
+  signal?: AbortSignal,
+): Promise<PointWeather> {
   const omUrl =
     `https://api.open-meteo.com/v1/forecast?latitude=${lat.toFixed(4)}&longitude=${lon.toFixed(4)}` +
     `&current=temperature_2m,relative_humidity_2m,dew_point_2m,apparent_temperature,is_day,precipitation,pressure_msl,weather_code,wind_speed_10m,wind_direction_10m,wind_gusts_10m` +
@@ -129,7 +196,15 @@ export async function fetchPointWeather(
 
   const [omRes, nwsPoint, marinePoint] = await Promise.all([
     fetchWithTimeout(omUrl, { signal }, 10_000)
-      .then((r) => (r.ok ? safeParseJson<Record<string, unknown>>(r) : null))
+      .then((r) => {
+        if (r.status === 429 || r.status >= 500) {
+          recordOpenMeteoThrottle('forecast', r.status, r.headers.get('Retry-After'));
+          return null;
+        }
+        if (!r.ok) return null;
+        recordOpenMeteoSuccess('forecast');
+        return safeParseJson<Record<string, unknown>>(r);
+      })
       .catch(() => null),
     fetchNwsPointSummary(lat, lon, signal),
     import('./marine').then((m) => m.fetchPointMarine(lat, lon, signal)).catch(() => null),

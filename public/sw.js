@@ -350,7 +350,7 @@ async function runBackgroundWatchdogCheck() {
       const timer = setTimeout(() => ctrl.abort(), 7000);
       try {
         const res = await fetch(
-          `https://api.weather.gov/alerts/active?point=${p.lat.toFixed(3)},${p.lon.toFixed(3)}`,
+          `https://api.weather.gov/alerts/active?status=actual&message_type=alert,update&point=${p.lat.toFixed(3)},${p.lon.toFixed(3)}`,
           { headers: { Accept: 'application/geo+json' }, signal: ctrl.signal },
         );
         if (!res.ok) {
@@ -360,6 +360,14 @@ async function runBackgroundWatchdogCheck() {
         const data = await res.json();
         for (const f of data.features || []) {
           const props = f?.properties || {};
+          const vtecList = Array.isArray(props.parameters?.VTEC) ? props.parameters.VTEC : [];
+          if (
+            vtecList.length > 0 &&
+            vtecList.some((v) => /\.(?:EXP|CAN)\./.test(String(v))) &&
+            !vtecList.some((v) => /\.(?:NEW|CON|EXT|EXA|EXB|UPG|COR)\./.test(String(v)))
+          ) {
+            continue;
+          }
           const id = props.id || f?.id;
           if (!id || seen[id]) continue;
           const severity = String(props.severity || '');

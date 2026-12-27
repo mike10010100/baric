@@ -640,7 +640,10 @@ export default function FallbackRadarMap(props: FallbackRadarMapProps) {
     if (!drag || drag.pointerId !== e.pointerId) return;
     dragRef.current = null;
     try {
-      stageRef.current?.releasePointerCapture?.(e.pointerId);
+      const el = stageRef.current;
+      if (el?.hasPointerCapture?.(e.pointerId)) {
+        el.releasePointerCapture(e.pointerId);
+      }
     } catch {
       // Ignore if capture was not active
     }
@@ -662,6 +665,20 @@ export default function FallbackRadarMap(props: FallbackRadarMapProps) {
       onTripMapPick?.(pt.lat, pt.lon);
     } else {
       onMapClick(pt.lat, pt.lon);
+    }
+  };
+
+  const handlePointerCancel = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    dragRef.current = null;
+    try {
+      const el = stageRef.current;
+      if (el?.hasPointerCapture?.(e.pointerId)) {
+        el.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // Ignore if capture was already released
     }
   };
 
@@ -708,9 +725,7 @@ export default function FallbackRadarMap(props: FallbackRadarMapProps) {
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
-        onPointerCancel={() => {
-          dragRef.current = null;
-        }}
+        onPointerCancel={handlePointerCancel}
         onWheel={handleWheel}
         onDoubleClick={handleDoubleClick}
       >
