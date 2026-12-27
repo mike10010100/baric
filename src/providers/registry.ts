@@ -857,6 +857,322 @@ export function tileFullyInsideHrrrCore(z: number, x: number, y: number): boolea
   );
 }
 
+function resolveHrrrTasks(
+  geo: GeoBounds,
+  z: number,
+  x: number,
+  y: number,
+  timeIso: string,
+  winterPrecip: boolean,
+): UpstreamTileTask[] {
+  const fCode = timeIso.slice(5);
+  if (!intersects(geo, HRRR_BOUNDS)) return [];
+  if (winterPrecip) {
+    return [
+      {
+        id: `hrrr-refp-${fCode}`,
+        agency: 'NOAA HRRR',
+        url: `https://mesonet.agron.iastate.edu/cache/tile.py/1.0.0/hrrr::REFP-${fCode}-0/${z}/${x}/${y}.png`,
+        decoder: 'hrrr-refp',
+        isMultiClass: true,
+      },
+    ];
+  }
+  return [
+    {
+      id: `hrrr-${fCode}`,
+      agency: 'NOAA HRRR',
+      url: `https://mesonet.agron.iastate.edu/cache/tile.py/1.0.0/hrrr::REFD-${fCode}-0/${z}/${x}/${y}.png`,
+      decoder: 'opengeo-bref',
+    },
+  ];
+}
+
+function appendNoaaRadarTasks(
+  tasks: UpstreamTileTask[],
+  geo: GeoBounds,
+  bbox: [number, number, number, number],
+  timeParams: Record<string, string>,
+  regionalTimeParams: Record<string, string>,
+  resPx: number,
+  fuseWinterMask: boolean,
+): void {
+  const maskResPx = Math.min(resPx, 256);
+  if (intersects(geo, BOUNDS.usConus)) {
+    tasks.push({
+      id: 'noaa-conus',
+      agency: 'NOAA',
+      url: buildWmsUrl(
+        'https://opengeo.ncep.noaa.gov/geoserver/conus/conus_bref_qcd/ows',
+        'conus_bref_qcd',
+        bbox,
+        timeParams,
+        resPx,
+      ),
+      decoder: 'opengeo-bref',
+    });
+    if (fuseWinterMask) {
+      tasks.push({
+        id: 'noaa-conus-ptype-mask',
+        agency: 'NOAA',
+        url: buildWmsUrl(
+          'https://opengeo.ncep.noaa.gov/geoserver/conus/conus_pcpn_typ/ows',
+          'conus_pcpn_typ',
+          bbox,
+          regionalTimeParams,
+          maskResPx,
+        ),
+        decoder: 'noaa-ptype-mask',
+        isPrecipMask: true,
+      });
+    }
+  }
+  if (intersects(geo, BOUNDS.alaska)) {
+    tasks.push({
+      id: 'noaa-ak',
+      agency: 'NOAA',
+      url: buildWmsUrl(
+        'https://opengeo.ncep.noaa.gov/geoserver/alaska/alaska_bref_qcd/ows',
+        'alaska_bref_qcd',
+        bbox,
+        regionalTimeParams,
+        resPx,
+      ),
+      decoder: 'opengeo-bref',
+    });
+    if (fuseWinterMask) {
+      tasks.push({
+        id: 'noaa-ak-ptype-mask',
+        agency: 'NOAA',
+        url: buildWmsUrl(
+          'https://opengeo.ncep.noaa.gov/geoserver/alaska/alaska_pcpn_typ/ows',
+          'alaska_pcpn_typ',
+          bbox,
+          regionalTimeParams,
+          maskResPx,
+        ),
+        decoder: 'noaa-ptype-mask',
+        isPrecipMask: true,
+      });
+    }
+  }
+  if (intersects(geo, BOUNDS.hawaii)) {
+    tasks.push({
+      id: 'noaa-hi',
+      agency: 'NOAA',
+      url: buildWmsUrl(
+        'https://opengeo.ncep.noaa.gov/geoserver/hawaii/hawaii_bref_qcd/ows',
+        'hawaii_bref_qcd',
+        bbox,
+        regionalTimeParams,
+        resPx,
+      ),
+      decoder: 'opengeo-bref',
+    });
+  }
+  if (intersects(geo, BOUNDS.carib)) {
+    tasks.push({
+      id: 'noaa-pr',
+      agency: 'NOAA',
+      url: buildWmsUrl(
+        'https://opengeo.ncep.noaa.gov/geoserver/carib/carib_bref_qcd/ows',
+        'carib_bref_qcd',
+        bbox,
+        regionalTimeParams,
+        resPx,
+      ),
+      decoder: 'opengeo-bref',
+    });
+  }
+}
+
+function appendEuropeanRadarTasks(
+  tasks: UpstreamTileTask[],
+  geo: GeoBounds,
+  bbox: [number, number, number, number],
+  resPx: number,
+): void {
+  if (intersects(geo, BOUNDS.dwd)) {
+    tasks.push({
+      id: 'dwd-wn',
+      agency: 'DWD',
+      url: buildWmsUrl('https://maps.dwd.de/geoserver/dwd/wms', 'dwd:WN-Produkt', bbox, {}, resPx),
+      decoder: 'europe',
+    });
+  }
+  if (intersects(geo, BOUNDS.knmi)) {
+    tasks.push({
+      id: 'knmi-radar',
+      agency: 'KNMI',
+      url: buildWmsUrl(
+        'https://geoservices.knmi.nl/wms',
+        'RAD_NL25_PCP_CM',
+        bbox,
+        { DATASET: 'RADAR', STYLES: 'precip-rainbow' },
+        Math.min(resPx, 384),
+      ),
+      decoder: 'europe',
+    });
+  }
+  if (intersects(geo, BOUNDS.fmi)) {
+    tasks.push({
+      id: 'fmi-radar',
+      agency: 'FMI',
+      url: buildWmsUrl(
+        'https://openwms.fmi.fi/geoserver/Radar/wms',
+        'Radar:suomi_rr_eureffin',
+        bbox,
+        {},
+        resPx,
+      ),
+      decoder: 'europe',
+    });
+  }
+}
+
+function appendCanadaCompanionTasks(
+  tasks: UpstreamTileTask[],
+  geo: GeoBounds,
+  bbox: [number, number, number, number],
+  timeIso: string,
+  resPx: number,
+  winterPrecip: boolean,
+): void {
+  if (!intersects(geo, BOUNDS.canadaOnly)) return;
+  const snappedTime = timeIso ? snapIsoToStepMinutes(timeIso, 6) : '';
+  const rainParams: Record<string, string> = { STYLES: 'Radar-Rain_14colors' };
+  if (snappedTime) rainParams.TIME = snappedTime;
+  tasks.push({
+    id: 'eccc-canada',
+    agency: 'ECCC',
+    url: buildWmsUrl(
+      'https://geo.weather.gc.ca/geomet',
+      'RADAR_1KM_RRAI',
+      bbox,
+      rainParams,
+      Math.min(resPx, 384),
+    ),
+    decoder: 'eccc-rain',
+    clipToCanada: true,
+  });
+  if (!winterPrecip) return;
+  const ptypeParams: Record<string, string> = { STYLES: 'SfcPrecipType_Dis' };
+  if (snappedTime) ptypeParams.TIME = snappedTime;
+  tasks.push({
+    id: 'eccc-canada-sfcptype',
+    agency: 'ECCC',
+    url: buildWmsUrl(
+      'https://geo.weather.gc.ca/geomet',
+      'Radar_1km_SfcPrecipType',
+      bbox,
+      ptypeParams,
+      Math.min(resPx, 384),
+    ),
+    decoder: 'eccc-sfcptype-mask',
+    isPrecipMask: true,
+    clipToCanada: true,
+  });
+}
+
+function appendUsPtypeTasks(
+  tasks: UpstreamTileTask[],
+  geo: GeoBounds,
+  bbox: [number, number, number, number],
+  timeIso: string,
+  resPx: number,
+): void {
+  const ptypeTimeParams: Record<string, string> = timeIso
+    ? { TIME: buildIsoWindow(timeIso, 150 * 1000) }
+    : {};
+  if (intersects(geo, BOUNDS.usConus)) {
+    tasks.push({
+      id: 'noaa-ptype',
+      agency: 'NOAA',
+      url: buildWmsUrl(
+        'https://opengeo.ncep.noaa.gov/geoserver/conus/conus_pcpn_typ/ows',
+        'conus_pcpn_typ',
+        bbox,
+        ptypeTimeParams,
+        resPx,
+      ),
+      decoder: 'opengeo-bref',
+      passthrough: true,
+    });
+  }
+  if (intersects(geo, BOUNDS.alaska)) {
+    tasks.push({
+      id: 'noaa-ak-ptype',
+      agency: 'NOAA',
+      url: buildWmsUrl(
+        'https://opengeo.ncep.noaa.gov/geoserver/alaska/alaska_pcpn_typ/ows',
+        'alaska_pcpn_typ',
+        bbox,
+        ptypeTimeParams,
+        resPx,
+      ),
+      decoder: 'opengeo-bref',
+      passthrough: true,
+    });
+  }
+}
+
+function appendNaEcccTasks(
+  tasks: UpstreamTileTask[],
+  geo: GeoBounds,
+  bbox: [number, number, number, number],
+  timeIso: string,
+  resPx: number,
+): void {
+  if (!intersects(geo, BOUNDS.ecccNA)) return;
+  const rainParams: Record<string, string> = { STYLES: 'Radar-Rain_14colors' };
+  if (timeIso) rainParams.TIME = snapIsoToStepMinutes(timeIso, 6);
+  tasks.push({
+    id: 'eccc-rain',
+    agency: 'ECCC',
+    url: buildWmsUrl(
+      'https://geo.weather.gc.ca/geomet',
+      'RADAR_1KM_RRAI',
+      bbox,
+      rainParams,
+      Math.min(resPx, 384),
+    ),
+    decoder: 'eccc-rain',
+  });
+}
+
+function appendUnifiedOrUsNoaaTasks(
+  tasks: UpstreamTileTask[],
+  mode: 'unified' | 'us-noaa',
+  geo: GeoBounds,
+  bbox: [number, number, number, number],
+  z: number,
+  x: number,
+  y: number,
+  timeIso: string,
+  resPx: number,
+  winterPrecip: boolean,
+): void {
+  const timeParams: Record<string, string> = timeIso ? { TIME: timeIso } : {};
+  const regionalTimeParams: Record<string, string> = timeIso
+    ? { TIME: buildIsoWindow(timeIso, 150 * 1000) }
+    : {};
+  appendNoaaRadarTasks(
+    tasks,
+    geo,
+    bbox,
+    timeParams,
+    regionalTimeParams,
+    resPx,
+    mode === 'unified' && winterPrecip,
+  );
+  if (mode !== 'unified') return;
+  appendEuropeanRadarTasks(tasks, geo, bbox, resPx);
+  if (z >= 4 && intersects(geo, BOUNDS.jma)) {
+    tasks.push(buildJmaTask(z, x, y, timeIso));
+  }
+  appendRainViewerAndGlobalTasks(tasks, geo, z, x, y, timeIso, resPx, winterPrecip);
+}
+
 export function resolveUpstreamTasks(
   mode: CompositeMode,
   z: number,
@@ -868,358 +1184,50 @@ export function resolveUpstreamTasks(
   winterPrecip = true,
 ): UpstreamTileTask[] {
   const geo = tileToGeoBounds(z, x, y);
-  const bbox = tileToMercatorBbox(z, x, y);
-  const tasks: UpstreamTileTask[] = [];
-  const timeParams: Record<string, string> = timeIso ? { TIME: timeIso } : {};
-
-  // NOAA HRRR 3km physics-model simulated reflectivity forecast (via IEM CORS-open TMS)
-  // When Winter Precip Type is enabled, use IEM's REFP layer (Rain / Snow / Sleet / Freezing Rain)
-  // in the exact same single TMS tile request (zero extra upstream load!).
   if (timeIso.startsWith('hrrr:')) {
-    const fCode = timeIso.slice(5); // e.g. 'F0180'
-    if (intersects(geo, HRRR_BOUNDS)) {
-      if (winterPrecip) {
-        tasks.push({
-          id: `hrrr-refp-${fCode}`,
-          agency: 'NOAA HRRR',
-          url: `https://mesonet.agron.iastate.edu/cache/tile.py/1.0.0/hrrr::REFP-${fCode}-0/${z}/${x}/${y}.png`,
-          decoder: 'hrrr-refp',
-          isMultiClass: true,
-        });
-      } else {
-        tasks.push({
-          id: `hrrr-${fCode}`,
-          agency: 'NOAA HRRR',
-          url: `https://mesonet.agron.iastate.edu/cache/tile.py/1.0.0/hrrr::REFD-${fCode}-0/${z}/${x}/${y}.png`,
-          decoder: 'opengeo-bref',
-        });
-      }
-    }
-    return tasks;
+    return resolveHrrrTasks(geo, z, x, y, timeIso, winterPrecip);
   }
 
-  if (mode === 'unified' || mode === 'us-noaa') {
-    // Use exact timestamp for CONUS (matched directly to GetCapabilities) and a +/-2.5 min
-    // ISO interval window for Alaska/Hawaii/PR & precip-type masks whose scan seconds differ slightly.
-    const regionalTimeParams: Record<string, string> = timeIso
-      ? { TIME: buildIsoWindow(timeIso, 150 * 1000) }
-      : {};
-    const fuseWinterMask = mode === 'unified' && winterPrecip;
-    const maskResPx = Math.min(resPx, 256);
+  const bbox = tileToMercatorBbox(z, x, y);
+  const tasks: UpstreamTileTask[] = [];
 
-    if (intersects(geo, BOUNDS.usConus)) {
-      tasks.push({
-        id: 'noaa-conus',
-        agency: 'NOAA',
-        url: buildWmsUrl(
-          'https://opengeo.ncep.noaa.gov/geoserver/conus/conus_bref_qcd/ows',
-          'conus_bref_qcd',
-          bbox,
-          timeParams,
-          resPx,
-        ),
-        decoder: 'opengeo-bref',
-      });
-      if (fuseWinterMask) {
+  switch (mode) {
+    case 'unified':
+    case 'us-noaa':
+      appendUnifiedOrUsNoaaTasks(tasks, mode, geo, bbox, z, x, y, timeIso, resPx, winterPrecip);
+      return tasks;
+    case 'canada-eccc':
+      appendCanadaCompanionTasks(tasks, geo, bbox, timeIso, resPx, winterPrecip);
+      return tasks;
+    case 'na-eccc':
+      appendNaEcccTasks(tasks, geo, bbox, timeIso, resPx);
+      return tasks;
+    case 'us-ptype':
+      appendUsPtypeTasks(tasks, geo, bbox, timeIso, resPx);
+      return tasks;
+    case 'us-iem':
+      if (intersects(geo, BOUNDS.usConus)) {
+        const layer = `nexrad-n0q-900913${iemOffset}`;
         tasks.push({
-          id: 'noaa-conus-ptype-mask',
-          agency: 'NOAA',
-          url: buildWmsUrl(
-            'https://opengeo.ncep.noaa.gov/geoserver/conus/conus_pcpn_typ/ows',
-            'conus_pcpn_typ',
-            bbox,
-            regionalTimeParams,
-            maskResPx,
-          ),
-          decoder: 'noaa-ptype-mask',
-          isPrecipMask: true,
+          id: 'iem-n0q',
+          agency: 'IEM',
+          url: `https://mesonet.agron.iastate.edu/cache/tile.py/1.0.0/${layer}/${z}/${x}/${y}.png`,
+          decoder: 'nws-bref',
         });
       }
-    }
-    if (intersects(geo, BOUNDS.alaska)) {
-      tasks.push({
-        id: 'noaa-ak',
-        agency: 'NOAA',
-        url: buildWmsUrl(
-          'https://opengeo.ncep.noaa.gov/geoserver/alaska/alaska_bref_qcd/ows',
-          'alaska_bref_qcd',
-          bbox,
-          regionalTimeParams,
-          resPx,
-        ),
-        decoder: 'opengeo-bref',
-      });
-      if (fuseWinterMask) {
-        tasks.push({
-          id: 'noaa-ak-ptype-mask',
-          agency: 'NOAA',
-          url: buildWmsUrl(
-            'https://opengeo.ncep.noaa.gov/geoserver/alaska/alaska_pcpn_typ/ows',
-            'alaska_pcpn_typ',
-            bbox,
-            regionalTimeParams,
-            maskResPx,
-          ),
-          decoder: 'noaa-ptype-mask',
-          isPrecipMask: true,
-        });
-      }
-    }
-    if (intersects(geo, BOUNDS.hawaii)) {
-      tasks.push({
-        id: 'noaa-hi',
-        agency: 'NOAA',
-        url: buildWmsUrl(
-          'https://opengeo.ncep.noaa.gov/geoserver/hawaii/hawaii_bref_qcd/ows',
-          'hawaii_bref_qcd',
-          bbox,
-          regionalTimeParams,
-          resPx,
-        ),
-        decoder: 'opengeo-bref',
-      });
-    }
-    if (intersects(geo, BOUNDS.carib)) {
-      tasks.push({
-        id: 'noaa-pr',
-        agency: 'NOAA',
-        url: buildWmsUrl(
-          'https://opengeo.ncep.noaa.gov/geoserver/carib/carib_bref_qcd/ows',
-          'carib_bref_qcd',
-          bbox,
-          regionalTimeParams,
-          resPx,
-        ),
-        decoder: 'opengeo-bref',
-      });
-    }
-
-    if (mode === 'unified') {
-      // Europe: DWD Germany + KNMI Netherlands/Benelux + FMI Finland
-      if (intersects(geo, BOUNDS.dwd)) {
-        tasks.push({
-          id: 'dwd-wn',
-          agency: 'DWD',
-          url: buildWmsUrl(
-            'https://maps.dwd.de/geoserver/dwd/wms',
-            'dwd:WN-Produkt',
-            bbox,
-            {},
-            resPx,
-          ),
-          decoder: 'europe',
-        });
-      }
-      if (intersects(geo, BOUNDS.knmi)) {
-        tasks.push({
-          id: 'knmi-radar',
-          agency: 'KNMI',
-          url: buildWmsUrl(
-            'https://geoservices.knmi.nl/wms',
-            'RAD_NL25_PCP_CM',
-            bbox,
-            { DATASET: 'RADAR', STYLES: 'precip-rainbow' },
-            Math.min(resPx, 384),
-          ),
-          decoder: 'europe',
-        });
-      }
-      if (intersects(geo, BOUNDS.fmi)) {
-        tasks.push({
-          id: 'fmi-radar',
-          agency: 'FMI',
-          url: buildWmsUrl(
-            'https://openwms.fmi.fi/geoserver/Radar/wms',
-            'Radar:suomi_rr_eureffin',
-            bbox,
-            {},
-            resPx,
-          ),
-          decoder: 'europe',
-        });
-      }
-
-      // Japan / East Asia: JMA 250 m High-Resolution Precipitation Nowcast (5-min observed loop)
-      // Uses even-zoom snapping (4, 6, 8, 10) because JMA returns blank transparent PNGs on odd zooms
+      return tasks;
+    case 'europe-beta':
+      appendEuropeanRadarTasks(tasks, geo, bbox, resPx);
+      appendRainViewerAndGlobalTasks(tasks, geo, z, x, y, timeIso, resPx, winterPrecip);
+      return tasks;
+    case 'japan-jma':
       if (z >= 4 && intersects(geo, BOUNDS.jma)) {
         tasks.push(buildJmaTask(z, x, y, timeIso));
       }
-
-      // Pan-European & Global Ground Radar (RainViewer) + Ocean/Gap Satellite Fallback (CMORPH2)
-      // Automatically interleaved ONLY outside US/CA/JP direct national feeds!
-      appendRainViewerAndGlobalTasks(tasks, geo, z, x, y, timeIso, resPx, winterPrecip);
-    }
-    return tasks;
+      return tasks;
+    default:
+      return tasks;
   }
-
-  // Non-blocking Canada companion layer (clipped cleanly to Canada's side of the border)
-  if (mode === 'canada-eccc') {
-    if (intersects(geo, BOUNDS.canadaOnly)) {
-      const snappedTime = timeIso ? snapIsoToStepMinutes(timeIso, 6) : '';
-      const rainParams: Record<string, string> = { STYLES: 'Radar-Rain_14colors' };
-      if (snappedTime) rainParams.TIME = snappedTime;
-      tasks.push({
-        id: 'eccc-canada',
-        agency: 'ECCC',
-        url: buildWmsUrl(
-          'https://geo.weather.gc.ca/geomet',
-          'RADAR_1KM_RRAI',
-          bbox,
-          rainParams,
-          Math.min(resPx, 384),
-        ),
-        decoder: 'eccc-rain',
-        clipToCanada: true,
-      });
-      if (winterPrecip) {
-        const ptypeParams: Record<string, string> = { STYLES: 'SfcPrecipType_Dis' };
-        if (snappedTime) ptypeParams.TIME = snappedTime;
-        tasks.push({
-          id: 'eccc-canada-sfcptype',
-          agency: 'ECCC',
-          url: buildWmsUrl(
-            'https://geo.weather.gc.ca/geomet',
-            'Radar_1km_SfcPrecipType',
-            bbox,
-            ptypeParams,
-            Math.min(resPx, 384),
-          ),
-          decoder: 'eccc-sfcptype-mask',
-          isPrecipMask: true,
-          clipToCanada: true,
-        });
-      }
-    }
-    return tasks;
-  }
-
-  if (mode === 'na-eccc') {
-    if (intersects(geo, BOUNDS.ecccNA)) {
-      const rainParams: Record<string, string> = { STYLES: 'Radar-Rain_14colors' };
-      if (timeIso) {
-        rainParams.TIME = snapIsoToStepMinutes(timeIso, 6);
-      }
-      tasks.push({
-        id: 'eccc-rain',
-        agency: 'ECCC',
-        url: buildWmsUrl(
-          'https://geo.weather.gc.ca/geomet',
-          'RADAR_1KM_RRAI',
-          bbox,
-          rainParams,
-          Math.min(resPx, 384),
-        ),
-        decoder: 'eccc-rain',
-      });
-    }
-    return tasks;
-  }
-
-  if (mode === 'us-ptype') {
-    const ptypeTimeParams: Record<string, string> = timeIso
-      ? { TIME: buildIsoWindow(timeIso, 150 * 1000) }
-      : {};
-    if (intersects(geo, BOUNDS.usConus)) {
-      tasks.push({
-        id: 'noaa-ptype',
-        agency: 'NOAA',
-        url: buildWmsUrl(
-          'https://opengeo.ncep.noaa.gov/geoserver/conus/conus_pcpn_typ/ows',
-          'conus_pcpn_typ',
-          bbox,
-          ptypeTimeParams,
-          resPx,
-        ),
-        decoder: 'opengeo-bref',
-        passthrough: true,
-      });
-    }
-    if (intersects(geo, BOUNDS.alaska)) {
-      tasks.push({
-        id: 'noaa-ak-ptype',
-        agency: 'NOAA',
-        url: buildWmsUrl(
-          'https://opengeo.ncep.noaa.gov/geoserver/alaska/alaska_pcpn_typ/ows',
-          'alaska_pcpn_typ',
-          bbox,
-          ptypeTimeParams,
-          resPx,
-        ),
-        decoder: 'opengeo-bref',
-        passthrough: true,
-      });
-    }
-    return tasks;
-  }
-
-  if (mode === 'us-iem') {
-    if (intersects(geo, BOUNDS.usConus)) {
-      const layer = `nexrad-n0q-900913${iemOffset}`;
-      tasks.push({
-        id: 'iem-n0q',
-        agency: 'IEM',
-        url: `https://mesonet.agron.iastate.edu/cache/tile.py/1.0.0/${layer}/${z}/${x}/${y}.png`,
-        decoder: 'nws-bref',
-      });
-    }
-    return tasks;
-  }
-
-  if (mode === 'europe-beta') {
-    if (intersects(geo, BOUNDS.dwd)) {
-      tasks.push({
-        id: 'dwd-wn',
-        agency: 'DWD',
-        url: buildWmsUrl(
-          'https://maps.dwd.de/geoserver/dwd/wms',
-          'dwd:WN-Produkt',
-          bbox,
-          {},
-          resPx,
-        ),
-        decoder: 'europe',
-      });
-    }
-    if (intersects(geo, BOUNDS.knmi)) {
-      tasks.push({
-        id: 'knmi-radar',
-        agency: 'KNMI',
-        url: buildWmsUrl(
-          'https://geoservices.knmi.nl/wms',
-          'RAD_NL25_PCP_CM',
-          bbox,
-          { DATASET: 'RADAR', STYLES: 'precip-rainbow' },
-          Math.min(resPx, 384),
-        ),
-        decoder: 'europe',
-      });
-    }
-    if (intersects(geo, BOUNDS.fmi)) {
-      tasks.push({
-        id: 'fmi-radar',
-        agency: 'FMI',
-        url: buildWmsUrl(
-          'https://openwms.fmi.fi/geoserver/Radar/wms',
-          'Radar:suomi_rr_eureffin',
-          bbox,
-          {},
-          resPx,
-        ),
-        decoder: 'europe',
-      });
-    }
-    appendRainViewerAndGlobalTasks(tasks, geo, z, x, y, timeIso, resPx, winterPrecip);
-    return tasks;
-  }
-
-  if (mode === 'japan-jma') {
-    if (z >= 4 && intersects(geo, BOUNDS.jma)) {
-      tasks.push(buildJmaTask(z, x, y, timeIso));
-    }
-    return tasks;
-  }
-
-  return tasks;
 }
 
 function buildIsoWindow(iso: string, halfWindowMs: number): string {

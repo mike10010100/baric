@@ -35,14 +35,15 @@ import { useThemeAndPreferences } from './hooks/useThemeAndPreferences';
 import { useTripAndClip } from './hooks/useTripAndClip';
 import { resolveInitialCamera, useUrlHashSync } from './hooks/useUrlHashSync';
 import { RadarMap, type CameraCommand } from './map/RadarMap';
-import { WAVE_GRADIENT_CSS } from './providers/marine';
-import { DEWPOINT_GRADIENT_CSS, TEMP_GRADIENT_CSS } from './providers/temperature';
-import { fetchJmaTargetTimes, fetchRainViewerFrames } from './providers/registry';
 import {
+  DEWPOINT_GRADIENT_CSS,
   SATELLITE_MODE_ORDER,
   SATELLITE_PRO_MODES,
+  TEMP_GRADIENT_CSS,
+  WAVE_GRADIENT_CSS,
   type ActiveSatelliteMode,
-} from './providers/satellite';
+} from './providers/overlayMeta';
+import { fetchJmaTargetTimes, fetchRainViewerFrames } from './providers/registry';
 import { setSharedStormTracks } from './providers/steeringFlow';
 import type {
   AirQualityMode,

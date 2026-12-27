@@ -1,7 +1,23 @@
 import * as maplibregl from 'maplibre-gl';
-import type { ResolvedTheme, SatelliteMode } from '../types/radar';
+import type { ResolvedTheme } from '../types/radar';
 import { fetchWithTimeout, safeParseJson } from '../utils/fetchWithTimeout';
+import { registerLazyCacheClearer } from './lazyCacheRegistry';
+import {
+  SATELLITE_LAYERS,
+  SATELLITE_MODE_ORDER,
+  SATELLITE_PRO_MODES,
+  type ActiveSatelliteMode,
+  type SatelliteLayerSpec,
+} from './overlayMeta';
 import { tileToGeoBounds, type GeoBounds } from './registry';
+
+export {
+  SATELLITE_LAYERS,
+  SATELLITE_MODE_ORDER,
+  SATELLITE_PRO_MODES,
+  type ActiveSatelliteMode,
+  type SatelliteLayerSpec,
+};
 
 const REALEARTH_BASE = 'https://realearth.ssec.wisc.edu/tiles';
 const TILE_PX = 256;
@@ -67,141 +83,6 @@ const CATALOG_PRODUCTS = [
 ] as const;
 
 const REALEARTH_TIMES_URL = `https://realearth.ssec.wisc.edu/api/times?products=${CATALOG_PRODUCTS.join(',')}`;
-
-export type ActiveSatelliteMode = Exclude<SatelliteMode, 'off'>;
-
-export interface SatelliteLayerSpec {
-  mode: ActiveSatelliteMode;
-  label: string;
-  shortLabel: string;
-  chipLabel: string;
-  description: string;
-  attribution: string;
-  opacity: number;
-  maxzoom: number;
-  proOnly?: boolean;
-}
-
-export const SATELLITE_MODE_ORDER: ActiveSatelliteMode[] = [
-  'clouds',
-  'ir',
-  'geocolor',
-  'vis',
-  'wv',
-];
-
-export const SATELLITE_PRO_MODES: ActiveSatelliteMode[] = [
-  'night-fog',
-  'convection',
-  'fire',
-  'airmass',
-];
-
-export const SATELLITE_LAYERS: Record<ActiveSatelliteMode, SatelliteLayerSpec> = {
-  clouds: {
-    mode: 'clouds',
-    label: 'Global Cloud Cover (IR)',
-    shortLabel: 'Clouds',
-    chipLabel: 'IR',
-    description:
-      'Timeline-synced 24/7 clear-sky-transparent clouds (GOES-19/18 5m · Himawari-9 · Global IR)',
-    attribution: 'UW-Madison SSEC / NOAA GOES / JMA Himawari',
-    opacity: 0.8,
-    maxzoom: 7,
-  },
-  ir: {
-    mode: 'ir',
-    label: 'Enhanced IR (Cloud Tops)',
-    shortLabel: 'Enh IR',
-    chipLabel: 'Enh',
-    description:
-      'Animated IR cloud-top temperatures (−30°C to −80°C) synced to timeline (GOES · Himawari · Global)',
-    attribution: 'UW-Madison SSEC / NOAA GOES / JMA Himawari',
-    opacity: 0.82,
-    maxzoom: 7,
-  },
-  geocolor: {
-    mode: 'geocolor',
-    label: 'Global GeoColor (Day/Night)',
-    shortLabel: 'GeoColor',
-    chipLabel: 'Geo',
-    description:
-      'Animated daytime true-color & nighttime clouds (GOES-19/18 5m · Himawari-9 True Color · Meteosat)',
-    attribution: 'NOAA GOES-19/18 · JMA Himawari-9 · EUMETSAT · CIRA/SSEC',
-    opacity: 0.84,
-    maxzoom: 7,
-  },
-  vis: {
-    mode: 'vis',
-    label: 'Visible (Daytime)',
-    shortLabel: 'Visible',
-    chipLabel: 'Vis',
-    description:
-      'Animated sunlit cloud texture (GOES 5m CONUS · Himawari 10m · Meteosat · transparent at night)',
-    attribution: 'UW-Madison SSEC / NOAA GOES / JMA Himawari',
-    opacity: 0.84,
-    maxzoom: 7,
-  },
-  wv: {
-    mode: 'wv',
-    label: 'Water Vapor (6.2 µm)',
-    shortLabel: 'Water Vapor',
-    chipLabel: 'WV',
-    description:
-      'Animated upper-tropospheric moisture plumes, jet-stream troughs & dry slots (GOES · Himawari · Global)',
-    attribution: 'UW-Madison SSEC / NOAA GOES / JMA Himawari',
-    opacity: 0.74,
-    maxzoom: 7,
-  },
-  'night-fog': {
-    mode: 'night-fog',
-    label: 'Night Microphysics (Fog)',
-    shortLabel: 'Night Fog',
-    chipLabel: 'Fog',
-    description:
-      'Meteorologist RGB separating low stratus & valley fog (aqua-teal) from mid clouds (green) and high ice (red-magenta)',
-    attribution: 'NOAA GOES-19/18 · JMA Himawari-9 · SSEC',
-    opacity: 0.82,
-    maxzoom: 7,
-    proOnly: true,
-  },
-  convection: {
-    mode: 'convection',
-    label: 'Day Convection RGB',
-    shortLabel: 'Convection',
-    chipLabel: 'Conv',
-    description:
-      'Daytime RGB lighting up severe updrafts and small-ice overshooting tops in vivid yellow-orange',
-    attribution: 'NOAA GOES-19/18 · JMA Himawari-9 · SSEC',
-    opacity: 0.84,
-    maxzoom: 7,
-    proOnly: true,
-  },
-  fire: {
-    mode: 'fire',
-    label: 'Fire & Hotspots RGB',
-    shortLabel: 'Fire/Smoke',
-    chipLabel: 'Fire',
-    description:
-      'Shortwave-IR RGB highlighting active wildfire & thermal hotspots in glowing red-yellow through smoke',
-    attribution: 'NOAA GOES-19/18 · JMA Himawari-9 · SSEC',
-    opacity: 0.88,
-    maxzoom: 7,
-    proOnly: true,
-  },
-  airmass: {
-    mode: 'airmass',
-    label: 'Air Mass RGB',
-    shortLabel: 'Air Mass',
-    chipLabel: 'Air',
-    description:
-      'Synoptic RGB revealing jet streaks, stratospheric PV intrusions (orange-red) & polar vs tropical air',
-    attribution: 'NOAA GOES-19/18 · JMA Himawari-9 · SSEC',
-    opacity: 0.76,
-    maxzoom: 7,
-    proOnly: true,
-  },
-};
 
 export interface SatelliteCatalogEntry {
   stamp: string; // YYYYMMDD/HHMMSS
@@ -1683,3 +1564,5 @@ export function clearBaricSatCache(): void {
   queuedJobs.length = 0;
   queueGeneration++;
 }
+
+registerLazyCacheClearer(clearBaricSatCache);

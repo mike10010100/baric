@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Crosshair, Layers, Scissors, Sparkles, X } from 'lucide-react';
 import { buildLut, getMomentColorSpec } from '../data/palettes';
-import { computeCrossSection } from '../nexrad/crossSection';
+import { computeCrossSection, type CrossSectionResult } from '../nexrad/crossSection';
 import {
   fetchTerrainProfileAlongCoords,
   type TerrainProfileResult,
@@ -43,6 +43,273 @@ const PAD_L = 42;
 const PAD_R = 34;
 const PAD_T = 10;
 const PAD_B = 22;
+
+interface CrossSectionHover {
+  col: number;
+  row: number;
+  altKm: number;
+  distKm: number;
+  value: number | null;
+}
+
+interface PlotMetrics {
+  plotW: number;
+  plotH: number;
+  cols: number;
+  colDenom: number;
+  safeMaxAlt: number;
+}
+
+function drawBlindZoneOverlay(
+  ctx: CanvasRenderingContext2D,
+  lowestBeamKm: Float32Array,
+  m: PlotMetrics,
+): void {
+  ctx.save();
+  ctx.beginPath();
+  ctx.moveTo(PAD_L, PAD_T + m.plotH);
+  for (let x = 0; x < m.cols; x++) {
+    const pxX = PAD_L + (x / m.colDenom) * m.plotW;
+    const hFrac = Math.max(0, Math.min(1, lowestBeamKm[x] / m.safeMaxAlt));
+    ctx.lineTo(pxX, PAD_T + m.plotH * (1 - hFrac));
+  }
+  ctx.lineTo(PAD_L + m.plotW, PAD_T + m.plotH);
+  ctx.closePath();
+  ctx.fillStyle = 'rgba(15, 23, 42, 0.52)';
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(148, 163, 184, 0.35)';
+  ctx.lineWidth = 1;
+  ctx.setLineDash([3, 3]);
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawTerrainProfileOverlay(
+  ctx: CanvasRenderingContext2D,
+  terrainProfile: TerrainProfileResult | null,
+  m: PlotMetrics,
+): void {
+  if (!terrainProfile || terrainProfile.elevationsKm.length !== m.cols) return;
+  const elev = terrainProfile.elevationsKm;
+  ctx.save();
+  ctx.beginPath();
+  ctx.moveTo(PAD_L, PAD_T + m.plotH);
+  for (let x = 0; x < m.cols; x++) {
+    const pxX = PAD_L + (x / m.colDenom) * m.plotW;
+    const tFrac = Math.max(0, Math.min(1, elev[x] / m.safeMaxAlt));
+    ctx.lineTo(pxX, PAD_T + m.plotH * (1 - tFrac));
+  }
+  ctx.lineTo(PAD_L + m.plotW, PAD_T + m.plotH);
+  ctx.closePath();
+
+  const terrGrad = ctx.createLinearGradient(0, PAD_T + m.plotH * 0.72, 0, PAD_T + m.plotH);
+  terrGrad.addColorStop(0, 'rgba(120, 82, 48, 0.88)');
+  terrGrad.addColorStop(0.55, 'rgba(51, 43, 42, 0.94)');
+  terrGrad.addColorStop(1, 'rgba(15, 23, 38, 0.98)');
+  ctx.fillStyle = terrGrad;
+  ctx.fill();
+
+  ctx.beginPath();
+  for (let x = 0; x < m.cols; x++) {
+    const pxX = PAD_L + (x / m.colDenom) * m.plotW;
+    const tFrac = Math.max(0, Math.min(1, elev[x] / m.safeMaxAlt));
+    const pxY = PAD_T + m.plotH * (1 - tFrac);
+    if (x === 0) ctx.moveTo(pxX, pxY);
+    else ctx.lineTo(pxX, pxY);
+  }
+  ctx.strokeStyle = 'rgba(245, 158, 11, 0.82)';
+  ctx.lineWidth = 1.4;
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawElevationBeamsAndLabels(
+  ctx: CanvasRenderingContext2D,
+  beamCurves: CrossSectionResult['beamCurves'],
+  m: PlotMetrics,
+): void {
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(PAD_L, PAD_T, m.plotW, m.plotH);
+  ctx.clip();
+  ctx.strokeStyle = 'rgba(226, 232, 240, 0.14)';
+  ctx.lineWidth = 0.8;
+
+  const labelTargets: Array<{ y: number; text: string }> = [];
+  for (const curve of beamCurves) {
+    ctx.beginPath();
+    for (let x = 0; x < m.cols; x += 2) {
+      const pxX = PAD_L + (x / m.colDenom) * m.plotW;
+      const pxY = PAD_T + m.plotH * (1 - curve.heightsKm[x] / m.safeMaxAlt);
+      if (x === 0) ctx.moveTo(pxX, pxY);
+      else ctx.lineTo(pxX, pxY);
+    }
+    ctx.stroke();
+
+    const endH = curve.heightsKm[m.cols - 1];
+    if (endH >= 0.4 && endH <= m.safeMaxAlt - 0.5) {
+      labelTargets.push({
+        y: PAD_T + m.plotH * (1 - endH / m.safeMaxAlt),
+        text: `${curve.elevationDeg.toFixed(1)}°`,
+      });
+    }
+  }
+  ctx.restore();
+
+  ctx.font = '500 9px "JetBrains Mono", monospace';
+  ctx.fillStyle = 'rgba(148, 163, 184, 0.78)';
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  let lastLblY = Infinity;
+  for (const lbl of labelTargets) {
+    if (Math.abs(lastLblY - lbl.y) >= 13) {
+      ctx.fillText(lbl.text, PAD_L + m.plotW + 4, lbl.y);
+      lastLblY = lbl.y;
+    }
+  }
+}
+
+function selectAltitudeStepsKm(safeMaxAlt: number, isImpDist: boolean): number[] {
+  if (safeMaxAlt <= 10) {
+    return isImpDist ? [0, 1.524, 3.048, 4.572, 6.096, 7.62] : [0, 2, 4, 6, 8];
+  }
+  return isImpDist ? [0, 3.048, 6.096, 9.144, 12.192, 15.24, 18.288] : [0, 3, 6, 9, 12, 15, 18];
+}
+
+function drawAltitudeGridLines(
+  ctx: CanvasRenderingContext2D,
+  isImpDist: boolean,
+  m: PlotMetrics,
+): void {
+  const altStepsKm = selectAltitudeStepsKm(m.safeMaxAlt, isImpDist);
+  ctx.font = '500 9.5px "JetBrains Mono", monospace';
+  ctx.textAlign = 'right';
+  ctx.textBaseline = 'middle';
+  for (const aKm of altStepsKm) {
+    if (aKm > m.safeMaxAlt + 0.35) continue;
+    const yPx = PAD_T + m.plotH * (1 - Math.min(m.safeMaxAlt, aKm) / m.safeMaxAlt);
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.18)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(PAD_L, yPx);
+    ctx.lineTo(PAD_L + m.plotW, yPx);
+    ctx.stroke();
+
+    ctx.fillStyle = '#94a3b8';
+    ctx.fillText(
+      isImpDist ? `${Math.round(aKm * KM_TO_KFT)}k` : `${Math.round(aKm)}km`,
+      PAD_L - 6,
+      yPx,
+    );
+  }
+}
+
+function formatDistanceTickLabel(frac: number, distVal: number, unitStr: string): string {
+  if (frac === 0) return `A · 0 ${unitStr}`;
+  if (frac === 1) return `${distVal.toFixed(0)} ${unitStr} · B`;
+  return `${distVal.toFixed(0)} ${unitStr}`;
+}
+
+function drawPlotAxesAndTicks(
+  ctx: CanvasRenderingContext2D,
+  lengthKm: number,
+  units: UnitPreferences,
+  m: PlotMetrics,
+): void {
+  const isImpDist = units.distance === 'mi';
+  drawAltitudeGridLines(ctx, isImpDist, m);
+
+  ctx.strokeStyle = 'rgba(148, 163, 184, 0.32)';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(PAD_L, PAD_T, m.plotW, m.plotH);
+
+  ctx.textBaseline = 'top';
+  const unitStr = isImpDist ? 'mi' : 'km';
+  for (const frac of [0, 0.25, 0.5, 0.75, 1]) {
+    const xPx = PAD_L + frac * m.plotW;
+    const distVal = isImpDist ? lengthKm * frac * KM_TO_MI : lengthKm * frac;
+    ctx.textAlign = frac === 0 ? 'left' : frac === 1 ? 'right' : 'center';
+    ctx.fillStyle = frac === 0 || frac === 1 ? '#f59e0b' : '#94a3b8';
+    ctx.fillText(formatDistanceTickLabel(frac, distVal, unitStr), xPx, PAD_T + m.plotH + 5);
+  }
+}
+
+function drawHoverCrosshairs(
+  ctx: CanvasRenderingContext2D,
+  activeHover: CrossSectionHover | null,
+  m: PlotMetrics,
+): void {
+  if (!activeHover) return;
+  const hx = PAD_L + (activeHover.col / m.colDenom) * m.plotW;
+  const hy = PAD_T + m.plotH * (1 - activeHover.altKm / m.safeMaxAlt);
+  ctx.save();
+  ctx.strokeStyle = 'rgba(56, 189, 248, 0.85)';
+  ctx.lineWidth = 1;
+  ctx.setLineDash([3, 3]);
+  ctx.beginPath();
+  ctx.moveTo(hx, PAD_T);
+  ctx.lineTo(hx, PAD_T + m.plotH);
+  ctx.moveTo(PAD_L, hy);
+  ctx.lineTo(PAD_L + m.plotW, hy);
+  ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.fillStyle = '#38bdf8';
+  ctx.beginPath();
+  ctx.arc(hx, hy, 3.2, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+}
+
+function renderCrossSectionCanvas(params: {
+  canvas: HTMLCanvasElement;
+  sliceData: CrossSectionResult;
+  rasterCanvas: HTMLCanvasElement | null;
+  terrainProfile: TerrainProfileResult | null;
+  units: UnitPreferences;
+  activeHover: CrossSectionHover | null;
+  canvasBox: { w: number; h: number };
+}): void {
+  const { canvas, sliceData, rasterCanvas, terrainProfile, units, activeHover, canvasBox } = params;
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const rect = canvas.getBoundingClientRect();
+  const cssW = Math.max(260, Math.round(canvasBox.w || rect.width));
+  const cssH = Math.max(150, Math.round(canvasBox.h || rect.height));
+
+  if (canvas.width !== Math.round(cssW * dpr) || canvas.height !== Math.round(cssH * dpr)) {
+    canvas.width = Math.round(cssW * dpr);
+    canvas.height = Math.round(cssH * dpr);
+  }
+
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+
+  ctx.save();
+  ctx.scale(dpr, dpr);
+  ctx.fillStyle = '#070f1d';
+  ctx.fillRect(0, 0, cssW, cssH);
+
+  const metrics: PlotMetrics = {
+    plotW: Math.max(60, cssW - PAD_L - PAD_R),
+    plotH: Math.max(60, cssH - PAD_T - PAD_B),
+    cols: sliceData.cols,
+    colDenom: Math.max(1, sliceData.cols - 1),
+    safeMaxAlt: sliceData.maxAltitudeKm > 0 ? sliceData.maxAltitudeKm : 1,
+  };
+
+  ctx.fillStyle = '#050b16';
+  ctx.fillRect(PAD_L, PAD_T, metrics.plotW, metrics.plotH);
+  if (rasterCanvas) {
+    ctx.imageSmoothingEnabled = true;
+    ctx.drawImage(rasterCanvas, PAD_L, PAD_T, metrics.plotW, metrics.plotH);
+  }
+
+  drawBlindZoneOverlay(ctx, sliceData.lowestBeamKm, metrics);
+  drawTerrainProfileOverlay(ctx, terrainProfile, metrics);
+  drawElevationBeamsAndLabels(ctx, sliceData.beamCurves, metrics);
+  drawPlotAxesAndTicks(ctx, sliceData.lengthKm, units, metrics);
+  drawHoverCrosshairs(ctx, activeHover, metrics);
+  ctx.restore();
+}
 
 export function CrossSectionPanel(props: CrossSectionPanelProps) {
   const {
@@ -203,216 +470,15 @@ export function CrossSectionPanel(props: CrossSectionPanelProps) {
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas || !sliceData) return;
-
-    const dpr = Math.min(2, window.devicePixelRatio || 1);
-    const rect = canvas.getBoundingClientRect();
-    const cssW = Math.max(260, Math.round(canvasBox.w || rect.width));
-    const cssH = Math.max(150, Math.round(canvasBox.h || rect.height));
-
-    if (canvas.width !== Math.round(cssW * dpr) || canvas.height !== Math.round(cssH * dpr)) {
-      canvas.width = Math.round(cssW * dpr);
-      canvas.height = Math.round(cssH * dpr);
-    }
-
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
-    ctx.save();
-    ctx.scale(dpr, dpr);
-
-    // Scientific dark plot backdrop ensures high-contrast radar colors in both Light & Dark UI themes
-    ctx.fillStyle = '#070f1d';
-    ctx.fillRect(0, 0, cssW, cssH);
-
-    const plotW = Math.max(60, cssW - PAD_L - PAD_R);
-    const plotH = Math.max(60, cssH - PAD_T - PAD_B);
-
-    // Plot interior background
-    ctx.fillStyle = '#050b16';
-    ctx.fillRect(PAD_L, PAD_T, plotW, plotH);
-
-    // Draw memoized offscreen RHI raster texture
-    const { cols, maxAltitudeKm, lowestBeamKm, beamCurves } = sliceData;
-    const colDenom = Math.max(1, cols - 1);
-    const safeMaxAlt = maxAltitudeKm > 0 ? maxAltitudeKm : 1;
-
-    if (rasterCanvas) {
-      ctx.imageSmoothingEnabled = true;
-      ctx.drawImage(rasterCanvas, PAD_L, PAD_T, plotW, plotH);
-    }
-
-    // Subtle Earth-curvature blind zone below the lowest elevation beam (0.5°)
-    ctx.save();
-    ctx.beginPath();
-    ctx.moveTo(PAD_L, PAD_T + plotH);
-    for (let x = 0; x < cols; x++) {
-      const pxX = PAD_L + (x / colDenom) * plotW;
-      const hFrac = Math.max(0, Math.min(1, lowestBeamKm[x] / safeMaxAlt));
-      const pxY = PAD_T + plotH * (1 - hFrac);
-      ctx.lineTo(pxX, pxY);
-    }
-    ctx.lineTo(PAD_L + plotW, PAD_T + plotH);
-    ctx.closePath();
-    ctx.fillStyle = 'rgba(15, 23, 42, 0.52)';
-    ctx.fill();
-    ctx.strokeStyle = 'rgba(148, 163, 184, 0.35)';
-    ctx.lineWidth = 1;
-    ctx.setLineDash([3, 3]);
-    ctx.stroke();
-    ctx.restore();
-
-    // Real Mapterhorn DEM mountain/terrain ridge profile underneath the radar beams
-    if (terrainProfile && terrainProfile.elevationsKm.length === cols) {
-      const elev = terrainProfile.elevationsKm;
-      ctx.save();
-      ctx.beginPath();
-      ctx.moveTo(PAD_L, PAD_T + plotH);
-      for (let x = 0; x < cols; x++) {
-        const pxX = PAD_L + (x / colDenom) * plotW;
-        const tFrac = Math.max(0, Math.min(1, elev[x] / safeMaxAlt));
-        const pxY = PAD_T + plotH * (1 - tFrac);
-        ctx.lineTo(pxX, pxY);
-      }
-      ctx.lineTo(PAD_L + plotW, PAD_T + plotH);
-      ctx.closePath();
-
-      const terrGrad = ctx.createLinearGradient(0, PAD_T + plotH * 0.72, 0, PAD_T + plotH);
-      terrGrad.addColorStop(0, 'rgba(120, 82, 48, 0.88)');
-      terrGrad.addColorStop(0.55, 'rgba(51, 43, 42, 0.94)');
-      terrGrad.addColorStop(1, 'rgba(15, 23, 38, 0.98)');
-      ctx.fillStyle = terrGrad;
-      ctx.fill();
-
-      // Crisp warm ridge crest highlight so Appalachian/Rocky peaks stand out against dark sky
-      ctx.beginPath();
-      for (let x = 0; x < cols; x++) {
-        const pxX = PAD_L + (x / colDenom) * plotW;
-        const tFrac = Math.max(0, Math.min(1, elev[x] / safeMaxAlt));
-        const pxY = PAD_T + plotH * (1 - tFrac);
-        if (x === 0) ctx.moveTo(pxX, pxY);
-        else ctx.lineTo(pxX, pxY);
-      }
-      ctx.strokeStyle = 'rgba(245, 158, 11, 0.82)';
-      ctx.lineWidth = 1.4;
-      ctx.stroke();
-      ctx.restore();
-    }
-
-    // Subtle elevation beam center guides + right-edge tilt angle labels
-    ctx.save();
-    ctx.beginPath();
-    ctx.rect(PAD_L, PAD_T, plotW, plotH);
-    ctx.clip();
-    ctx.strokeStyle = 'rgba(226, 232, 240, 0.14)';
-    ctx.lineWidth = 0.8;
-    const labelTargets: Array<{ y: number; text: string }> = [];
-    for (let k = 0; k < beamCurves.length; k++) {
-      const curve = beamCurves[k];
-      ctx.beginPath();
-      for (let x = 0; x < cols; x += 2) {
-        const pxX = PAD_L + (x / colDenom) * plotW;
-        const hFrac = curve.heightsKm[x] / safeMaxAlt;
-        const pxY = PAD_T + plotH * (1 - hFrac);
-        if (x === 0) ctx.moveTo(pxX, pxY);
-        else ctx.lineTo(pxX, pxY);
-      }
-      ctx.stroke();
-
-      const endH = curve.heightsKm[cols - 1];
-      if (endH >= 0.4 && endH <= safeMaxAlt - 0.5) {
-        const yPx = PAD_T + plotH * (1 - endH / safeMaxAlt);
-        labelTargets.push({ y: yPx, text: `${curve.elevationDeg.toFixed(1)}°` });
-      }
-    }
-    ctx.restore();
-
-    // Draw non-overlapping tilt labels along right edge
-    ctx.font = '500 9px "JetBrains Mono", monospace';
-    ctx.fillStyle = 'rgba(148, 163, 184, 0.78)';
-    ctx.textAlign = 'left';
-    ctx.textBaseline = 'middle';
-    let lastLblY = Infinity;
-    for (const lbl of labelTargets) {
-      if (Math.abs(lastLblY - lbl.y) >= 13) {
-        ctx.fillText(lbl.text, PAD_L + plotW + 4, lbl.y);
-        lastLblY = lbl.y;
-      }
-    }
-
-    // Horizontal altitude gridlines & left Y-axis labels (adaptive for 8 km shallow vs 18 km deep VCPs)
-    const isImpDist = units.distance === 'mi';
-    const altStepsKm =
-      safeMaxAlt <= 10
-        ? isImpDist
-          ? [0, 1.524, 3.048, 4.572, 6.096, 7.62] // 0..25 kft in 5k steps
-          : [0, 2, 4, 6, 8]
-        : isImpDist
-          ? [0, 3.048, 6.096, 9.144, 12.192, 15.24, 18.288] // 0..60 kft
-          : [0, 3, 6, 9, 12, 15, 18];
-    ctx.font = '500 9.5px "JetBrains Mono", monospace';
-    ctx.textAlign = 'right';
-    ctx.textBaseline = 'middle';
-    for (const aKm of altStepsKm) {
-      if (aKm > safeMaxAlt + 0.35) continue;
-      const clamped = Math.min(safeMaxAlt, aKm);
-      const yPx = PAD_T + plotH * (1 - clamped / safeMaxAlt);
-      ctx.strokeStyle = 'rgba(148, 163, 184, 0.18)';
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.moveTo(PAD_L, yPx);
-      ctx.lineTo(PAD_L + plotW, yPx);
-      ctx.stroke();
-
-      ctx.fillStyle = '#94a3b8';
-      const label = isImpDist ? `${Math.round(aKm * KM_TO_KFT)}k` : `${Math.round(aKm)}km`;
-      ctx.fillText(label, PAD_L - 6, yPx);
-    }
-
-    // Plot border + X-axis A -> B distance ticks
-    ctx.strokeStyle = 'rgba(148, 163, 184, 0.32)';
-    ctx.lineWidth = 1;
-    ctx.strokeRect(PAD_L, PAD_T, plotW, plotH);
-
-    ctx.textBaseline = 'top';
-    const xTicks = [0, 0.25, 0.5, 0.75, 1];
-    for (const frac of xTicks) {
-      const xPx = PAD_L + frac * plotW;
-      const distVal = isImpDist ? sliceData.lengthKm * frac * KM_TO_MI : sliceData.lengthKm * frac;
-      const unitStr = isImpDist ? 'mi' : 'km';
-      ctx.textAlign = frac === 0 ? 'left' : frac === 1 ? 'right' : 'center';
-      ctx.fillStyle = frac === 0 || frac === 1 ? '#f59e0b' : '#94a3b8';
-      const text =
-        frac === 0
-          ? `A · 0 ${unitStr}`
-          : frac === 1
-            ? `${distVal.toFixed(0)} ${unitStr} · B`
-            : `${distVal.toFixed(0)} ${unitStr}`;
-      ctx.fillText(text, xPx, PAD_T + plotH + 5);
-    }
-
-    // Interactive hover crosshairs
-    if (activeHover) {
-      const hx = PAD_L + (activeHover.col / colDenom) * plotW;
-      const hy = PAD_T + plotH * (1 - activeHover.altKm / safeMaxAlt);
-      ctx.save();
-      ctx.strokeStyle = 'rgba(56, 189, 248, 0.85)';
-      ctx.lineWidth = 1;
-      ctx.setLineDash([3, 3]);
-      ctx.beginPath();
-      ctx.moveTo(hx, PAD_T);
-      ctx.lineTo(hx, PAD_T + plotH);
-      ctx.moveTo(PAD_L, hy);
-      ctx.lineTo(PAD_L + plotW, hy);
-      ctx.stroke();
-      ctx.setLineDash([]);
-      ctx.fillStyle = '#38bdf8';
-      ctx.beginPath();
-      ctx.arc(hx, hy, 3.2, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.restore();
-    }
-
-    ctx.restore();
+    renderCrossSectionCanvas({
+      canvas,
+      sliceData,
+      rasterCanvas,
+      terrainProfile,
+      units,
+      activeHover,
+      canvasBox,
+    });
   }, [sliceData, rasterCanvas, terrainProfile, units, activeHover, canvasBox]);
 
   if (!active || !station) return null;

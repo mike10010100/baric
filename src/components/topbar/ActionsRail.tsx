@@ -19,7 +19,7 @@ import {
   Wind,
 } from 'lucide-react';
 import { BASEMAP_SPECS } from '../../map/basemap';
-import { SATELLITE_LAYERS } from '../../providers/satellite';
+import { SATELLITE_LAYERS } from '../../providers/overlayMeta';
 import { WIND_ALTITUDES } from '../../providers/wind';
 import type { BasemapStyle, SatelliteMode, WindAltitude } from '../../types/radar';
 

@@ -1,5 +1,26 @@
 import { fetchWithTimeout, safeParseJson } from '../utils/fetchWithTimeout';
 import { formatTempDeg } from '../utils/units';
+import {
+  describeDewpointComfort,
+  DEWPOINT_GRADIENT_CSS,
+  DEWPOINT_MAX_C,
+  DEWPOINT_MIN_C,
+  TEMP_GRADIENT_CSS,
+  TEMP_MAX_C,
+  TEMP_MIN_C,
+  type DewpointComfort,
+} from './overlayMeta';
+
+export {
+  describeDewpointComfort,
+  DEWPOINT_GRADIENT_CSS,
+  DEWPOINT_MAX_C,
+  DEWPOINT_MIN_C,
+  TEMP_GRADIENT_CSS,
+  TEMP_MAX_C,
+  TEMP_MIN_C,
+  type DewpointComfort,
+};
 import type {
   TempOverlayField,
   TemperatureGrid,
@@ -18,47 +39,6 @@ const FORECAST_API_BASE = 'https://api.open-meteo.com/v1/forecast';
 const CACHE_TTL_MS = 30 * 60 * 1000;
 const MAX_CACHE_ENTRIES = 16;
 const FORECAST_HOURS = 7; // Live + 6h synced to Baric's Future timeline
-
-/** Temperature colormap range mapped to [0, 1] in `TemperatureLayer.ts` (-35°C .. +45°C / -31°F .. +113°F) */
-export const TEMP_MIN_C = -35;
-export const TEMP_MAX_C = 45;
-
-/** Dew point colormap range mapped to [0, 1] in `TemperatureLayer.ts` (-10°C .. +30°C / 14°F .. 86°F) */
-export const DEWPOINT_MIN_C = -10;
-export const DEWPOINT_MAX_C = 30;
-
-/**
- * Exact CSS linear-gradient matching `TemperatureLayer.ts`'s WebGL2 thermal shader ramp:
- * -35°C deep violet -> -20°C indigo -> -10°C blue -> 0°C freezing cyan -> 10°C emerald
- * -> 18°C lime -> 24°C gold -> 30°C orange -> 37°C crimson -> 45°C+ magenta.
- */
-export const TEMP_GRADIENT_CSS =
-  'linear-gradient(to right, #4c1d95 0%, #4338ca 19%, #2563eb 31%, #06b6d4 44%, #10b981 56%, #84cc16 66%, #facc15 74%, #f97316 81%, #ef4444 90%, #d946ef 100%)';
-
-/**
- * Exact CSS linear-gradient matching `TemperatureLayer.ts`'s WebGL2 dew point comfort ramp:
- * -10°C dry slate -> 0°C dry sand -> 8°C crisp sky -> 14°C comfortable teal
- * -> 18°C noticeable green -> 21°C muggy gold -> 25°C oppressive orange -> 30°C+ sweltering magenta.
- */
-export const DEWPOINT_GRADIENT_CSS =
-  'linear-gradient(to right, #64748b 0%, #a8a29e 25%, #38bdf8 45%, #14b8a6 60%, #22c55e 70%, #eab308 78%, #f97316 88%, #d946ef 100%)';
-
-export interface DewpointComfort {
-  label: string;
-  color: string;
-}
-
-/**
- * Maps 2 m surface dew point (°C) to plain-English human comfort tiers widely used by meteorologists.
- */
-export function describeDewpointComfort(dewpointC: number): DewpointComfort {
-  if (dewpointC < 10) return { label: 'Dry', color: '#38bdf8' };
-  if (dewpointC < 15.6) return { label: 'Comfortable', color: '#14b8a6' };
-  if (dewpointC < 18.3) return { label: 'Noticeable', color: '#22c55e' };
-  if (dewpointC < 21.1) return { label: 'Muggy', color: '#eab308' };
-  if (dewpointC < 23.9) return { label: 'Oppressive', color: '#f97316' };
-  return { label: 'Sweltering', color: '#ef4444' };
-}
 
 const gridCache = new Map<string, TemperatureGrid>();
 const inflightGrids = new Map<string, Promise<TemperatureGrid>>();

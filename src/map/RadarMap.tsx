@@ -8,18 +8,13 @@ maplibregl.setWorkerUrl(maplibreWorkerUrl);
 
 import type { PolarRadarLayer } from '../nexrad/PolarRadarLayer';
 import type { VolumetricRadarLayer } from '../nexrad/VolumetricRadarLayer';
+import type * as EchoTopsModule from '../providers/echoTops';
 import type { IsobarGeoJsonBundle } from '../providers/isobars';
 import type { IsobarWorkerRequest, IsobarWorkerResponse } from '../providers/isobarWorker';
-import {
-  getCachedGlmFlashes,
-  onGlmFlashesUpdated,
-  registerBaricGlmProtocol,
-} from '../providers/lightning';
-import { onEchoTopsCached } from '../providers/echoTops';
-import { fetchLiveBuoys, fetchMarineGrid, marineGridCoversViewport } from '../providers/marine';
-import { registerBaricSatProtocol } from '../providers/satellite';
+import type * as LightningModule from '../providers/lightning';
+import type * as MarineModule from '../providers/marine';
 import { sampleSteeringVectorAt, setSharedWindGrid } from '../providers/steeringFlow';
-import { fetchTemperatureGrid, tempGridCoversViewport } from '../providers/temperature';
+import type * as TemperatureModule from '../providers/temperature';
 import { onTileFieldCached, registerBaricTileProtocol } from '../providers/tileHarmonizer';
 import { fetchWindGrid, windGridCoversViewport } from '../providers/wind';
 import type { DualPaneSyncBus } from '../utils/dualPaneSync';
@@ -46,7 +41,7 @@ import type {
 } from '../types/radar';
 import type { AirQualityLayer } from './AirQualityLayer';
 import { GpuRadarLayer } from './GpuRadarLayer';
-import { GpuSatelliteLayer } from './GpuSatelliteLayer';
+import type { GpuSatelliteLayer } from './GpuSatelliteLayer';
 import type { PrecipAccumLayer } from './PrecipAccumLayer';
 import type { StormColumns3DLayer } from './StormColumns3DLayer';
 import type { StormReliefLayer } from './StormReliefLayer';
@@ -241,6 +236,7 @@ interface PrecipAccumRefreshInput {
 function syncStormColumnsLayer(
   colLayer: StormColumns3DLayer | null,
   input: StormColumnsSyncInput,
+  lightningMod: typeof LightningModule | null,
 ): void {
   if (!colLayer) return;
   const af = input.frames[input.activeFrameIndex];
@@ -252,7 +248,10 @@ function syncStormColumnsLayer(
     cells: input.stormTracksBundle?.cells ?? [],
     selectedCellId: input.selectedStormCellId,
     lightningEnabled: input.overlays.lightning,
-    flashes: input.overlays.lightning ? getCachedGlmFlashes(input.lightningBucket) : [],
+    flashes:
+      input.overlays.lightning && lightningMod
+        ? lightningMod.getCachedGlmFlashes(input.lightningBucket)
+        : [],
     activeTimeIso: af?.isoTime ?? '',
   });
 }
@@ -567,6 +566,7 @@ function createMarineRefreshController(deps: {
   map: maplibregl.Map;
   waveLayerRef: { current: WaveHeightLayer | null };
   ensureWaveLayer: () => void;
+  marineModRef: { current: typeof MarineModule | null };
   marineGridRef: { current: MarineGrid | null };
   marineAbortRef: { current: AbortController | null };
   buoysRef: { current: BuoyObservation[] };
@@ -574,15 +574,37 @@ function createMarineRefreshController(deps: {
   buoysAbortRef: { current: AbortController | null };
   getLatest: () => RadarMapProps;
 }) {
-  const ensureBuoysLoaded = (units: UnitPreferences) => {
+  const applySwell = (
+    mod: typeof MarineModule | null,
+    grid: MarineGrid | null,
+    hourFloat: number,
+    visible: boolean,
+  ) => {
+    const fc =
+      visible && grid?.hasWaterData && mod ? mod.buildSwellArrowsGeoJson(grid, hourFloat) : null;
+    applySwellArrowsToMap(deps.map, fc, visible);
+  };
+
+  const applyBuoys = (
+    mod: typeof MarineModule | null,
+    buoys: BuoyObservation[],
+    units: UnitPreferences,
+    visible: boolean,
+  ) => {
+    const fc = visible && buoys.length > 0 && mod ? mod.buildBuoysGeoJson(buoys, units) : null;
+    applyBuoysToMap(deps.map, fc, visible);
+  };
+
+  const ensureBuoysLoaded = (mod: typeof MarineModule, units: UnitPreferences) => {
     if (deps.buoysRef.current.length > 0) {
-      applyBuoysToMap(deps.map, deps.buoysRef.current, units, true);
+      applyBuoys(mod, deps.buoysRef.current, units, true);
     }
     if (deps.buoysAbortRef.current) return;
 
     const buoyCtrl = new AbortController();
     deps.buoysAbortRef.current = buoyCtrl;
-    fetchLiveBuoys(buoyCtrl.signal)
+    mod
+      .fetchLiveBuoys(buoyCtrl.signal)
       .then((buoys) => {
         if (deps.buoysAbortRef.current === buoyCtrl) deps.buoysAbortRef.current = null;
         if (buoyCtrl.signal.aborted) return;
@@ -591,10 +613,76 @@ function createMarineRefreshController(deps: {
         for (const b of buoys) byId.set(b.id, b);
         deps.buoysByIdRef.current = byId;
         const latest = deps.getLatest();
-        applyBuoysToMap(deps.map, buoys, latest.units, latest.wavesEnabled);
+        applyBuoys(mod, buoys, latest.units, latest.wavesEnabled);
       })
       .catch(() => {
         if (deps.buoysAbortRef.current === buoyCtrl) deps.buoysAbortRef.current = null;
+      });
+  };
+
+  const runWithModule = (mod: typeof MarineModule, cur: MarineRefreshInput) => {
+    const activeFrame = cur.frames[cur.activeFrameIndex];
+    const forecastHour = Math.max(0, (activeFrame?.forecastMinutes ?? 0) / 60);
+    const mapTheme: ResolvedTheme = cur.basemap === 'vector' ? cur.theme : 'dark';
+
+    if (!deps.waveLayerRef.current) {
+      deps.ensureWaveLayer();
+    }
+    ensureBuoysLoaded(mod, cur.units);
+
+    const b = deps.map.getBounds();
+    const vp = {
+      west: b.getWest(),
+      south: b.getSouth(),
+      east: b.getEast(),
+      north: b.getNorth(),
+    };
+
+    if (mod.marineGridCoversViewport(deps.marineGridRef.current, vp)) {
+      deps.waveLayerRef.current?.setConfig({
+        enabled: true,
+        theme: mapTheme,
+        grid: deps.marineGridRef.current,
+        hourFloat: forecastHour,
+      });
+      applySwell(mod, deps.marineGridRef.current, forecastHour, true);
+      return;
+    }
+
+    if (deps.marineGridRef.current?.hasWaterData) {
+      deps.waveLayerRef.current?.setConfig({
+        enabled: true,
+        theme: mapTheme,
+        grid: deps.marineGridRef.current,
+        hourFloat: forecastHour,
+      });
+      applySwell(mod, deps.marineGridRef.current, forecastHour, true);
+    }
+
+    deps.marineAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    deps.marineAbortRef.current = ctrl;
+
+    mod
+      .fetchMarineGrid(vp, ctrl.signal)
+      .then((grid) => {
+        if (ctrl.signal.aborted) return;
+        deps.marineGridRef.current = grid;
+        const latest = deps.getLatest();
+        const af = latest.frames[latest.activeFrameIndex];
+        const hr = Math.max(0, (af?.forecastMinutes ?? 0) / 60);
+        const latestTheme: ResolvedTheme = latest.basemap === 'vector' ? latest.theme : 'dark';
+        deps.waveLayerRef.current?.setConfig({
+          enabled: latest.wavesEnabled,
+          theme: latestTheme,
+          grid,
+          hourFloat: hr,
+        });
+        applySwell(mod, grid, hr, latest.wavesEnabled);
+        deps.map.triggerRepaint();
+      })
+      .catch(() => {
+        // Ignore abort or transient network error
       });
   };
 
@@ -614,69 +702,21 @@ function createMarineRefreshController(deps: {
         grid: deps.marineGridRef.current,
         hourFloat: forecastHour,
       });
-      applySwellArrowsToMap(deps.map, null, forecastHour, false);
-      applyBuoysToMap(deps.map, [], cur.units, false);
+      applySwellArrowsToMap(deps.map, null, false);
+      applyBuoysToMap(deps.map, null, false);
       return;
     }
 
-    if (!deps.waveLayerRef.current) {
-      deps.ensureWaveLayer();
-    }
-    ensureBuoysLoaded(cur.units);
-
-    const b = deps.map.getBounds();
-    const vp = {
-      west: b.getWest(),
-      south: b.getSouth(),
-      east: b.getEast(),
-      north: b.getNorth(),
-    };
-
-    if (marineGridCoversViewport(deps.marineGridRef.current, vp)) {
-      deps.waveLayerRef.current?.setConfig({
-        enabled: true,
-        theme: mapTheme,
-        grid: deps.marineGridRef.current,
-        hourFloat: forecastHour,
-      });
-      applySwellArrowsToMap(deps.map, deps.marineGridRef.current, forecastHour, true);
+    if (deps.marineModRef.current) {
+      runWithModule(deps.marineModRef.current, cur);
       return;
     }
 
-    if (deps.marineGridRef.current?.hasWaterData) {
-      deps.waveLayerRef.current?.setConfig({
-        enabled: true,
-        theme: mapTheme,
-        grid: deps.marineGridRef.current,
-        hourFloat: forecastHour,
-      });
-      applySwellArrowsToMap(deps.map, deps.marineGridRef.current, forecastHour, true);
-    }
-
-    deps.marineAbortRef.current?.abort();
-    const ctrl = new AbortController();
-    deps.marineAbortRef.current = ctrl;
-
-    fetchMarineGrid(vp, ctrl.signal)
-      .then((grid) => {
-        if (ctrl.signal.aborted) return;
-        deps.marineGridRef.current = grid;
-        const latest = deps.getLatest();
-        const af = latest.frames[latest.activeFrameIndex];
-        const hr = Math.max(0, (af?.forecastMinutes ?? 0) / 60);
-        const latestTheme: ResolvedTheme = latest.basemap === 'vector' ? latest.theme : 'dark';
-        deps.waveLayerRef.current?.setConfig({
-          enabled: latest.wavesEnabled,
-          theme: latestTheme,
-          grid,
-          hourFloat: hr,
-        });
-        applySwellArrowsToMap(deps.map, grid, hr, latest.wavesEnabled);
-        deps.map.triggerRepaint();
-      })
-      .catch(() => {
-        // Ignore abort or transient network error
-      });
+    void import('../providers/marine').then((mod) => {
+      deps.marineModRef.current = mod;
+      const latest = deps.getLatest();
+      if (latest.wavesEnabled) runWithModule(mod, latest);
+    });
   };
 }
 
@@ -684,11 +724,13 @@ function createTempRefreshController(deps: {
   map: maplibregl.Map;
   tempLayerRef: { current: TemperatureLayer | null };
   ensureTempLayer: () => void;
+  tempModRef: { current: typeof TemperatureModule | null };
   tempGridRef: { current: TemperatureGrid | null };
   tempAbortRef: { current: AbortController | null };
   getLatest: () => RadarMapProps;
 }) {
   const applyTempVisuals = (
+    mod: typeof TemperatureModule | null,
     grid: TemperatureGrid | null,
     enabled: boolean,
     field: TempOverlayField,
@@ -697,21 +739,18 @@ function createTempRefreshController(deps: {
     units: UnitPreferences,
   ) => {
     deps.tempLayerRef.current?.setConfig({ enabled, field, theme, grid, hourFloat });
-    applyTempLabelsToMap(deps.map, grid, hourFloat, units, enabled, field);
+    const fc =
+      enabled && grid?.hasData && mod
+        ? mod.buildTempLabelsGeoJson(grid, hourFloat, units, field)
+        : null;
+    applyTempLabelsToMap(deps.map, fc, enabled);
   };
 
-  return (cur: TempRefreshInput) => {
+  const runWithModule = (mod: typeof TemperatureModule, cur: TempRefreshInput) => {
     const activeFrame = cur.frames[cur.activeFrameIndex];
     const forecastHour = Math.max(0, (activeFrame?.forecastMinutes ?? 0) / 60);
     const mapTheme: ResolvedTheme = cur.basemap === 'vector' ? cur.theme : 'dark';
     const field: TempOverlayField = cur.tempField ?? 'temp';
-
-    if (!cur.tempEnabled) {
-      deps.tempAbortRef.current?.abort();
-      deps.tempAbortRef.current = null;
-      applyTempVisuals(deps.tempGridRef.current, false, field, mapTheme, forecastHour, cur.units);
-      return;
-    }
 
     if (!deps.tempLayerRef.current) {
       deps.ensureTempLayer();
@@ -725,20 +764,37 @@ function createTempRefreshController(deps: {
       north: b.getNorth(),
     };
 
-    if (tempGridCoversViewport(deps.tempGridRef.current, vp)) {
-      applyTempVisuals(deps.tempGridRef.current, true, field, mapTheme, forecastHour, cur.units);
+    if (mod.tempGridCoversViewport(deps.tempGridRef.current, vp)) {
+      applyTempVisuals(
+        mod,
+        deps.tempGridRef.current,
+        true,
+        field,
+        mapTheme,
+        forecastHour,
+        cur.units,
+      );
       return;
     }
 
     if (deps.tempGridRef.current?.hasData) {
-      applyTempVisuals(deps.tempGridRef.current, true, field, mapTheme, forecastHour, cur.units);
+      applyTempVisuals(
+        mod,
+        deps.tempGridRef.current,
+        true,
+        field,
+        mapTheme,
+        forecastHour,
+        cur.units,
+      );
     }
 
     deps.tempAbortRef.current?.abort();
     const ctrl = new AbortController();
     deps.tempAbortRef.current = ctrl;
 
-    fetchTemperatureGrid(vp, ctrl.signal)
+    mod
+      .fetchTemperatureGrid(vp, ctrl.signal)
       .then((grid) => {
         if (ctrl.signal.aborted) return;
         deps.tempGridRef.current = grid;
@@ -747,6 +803,7 @@ function createTempRefreshController(deps: {
         const hr = Math.max(0, (af?.forecastMinutes ?? 0) / 60);
         const latestTheme: ResolvedTheme = latest.basemap === 'vector' ? latest.theme : 'dark';
         applyTempVisuals(
+          mod,
           grid,
           latest.tempEnabled,
           latest.tempField ?? 'temp',
@@ -759,6 +816,39 @@ function createTempRefreshController(deps: {
       .catch(() => {
         // Ignore abort or transient network error
       });
+  };
+
+  return (cur: TempRefreshInput) => {
+    const activeFrame = cur.frames[cur.activeFrameIndex];
+    const forecastHour = Math.max(0, (activeFrame?.forecastMinutes ?? 0) / 60);
+    const mapTheme: ResolvedTheme = cur.basemap === 'vector' ? cur.theme : 'dark';
+    const field: TempOverlayField = cur.tempField ?? 'temp';
+
+    if (!cur.tempEnabled) {
+      deps.tempAbortRef.current?.abort();
+      deps.tempAbortRef.current = null;
+      applyTempVisuals(
+        deps.tempModRef.current,
+        deps.tempGridRef.current,
+        false,
+        field,
+        mapTheme,
+        forecastHour,
+        cur.units,
+      );
+      return;
+    }
+
+    if (deps.tempModRef.current) {
+      runWithModule(deps.tempModRef.current, cur);
+      return;
+    }
+
+    void import('../providers/temperature').then((mod) => {
+      deps.tempModRef.current = mod;
+      const latest = deps.getLatest();
+      if (latest.tempEnabled) runWithModule(mod, latest);
+    });
   };
 }
 
@@ -1581,11 +1671,17 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
   const windGridRef = useRef<WindGrid | null>(null);
   const windAbortRef = useRef<AbortController | null>(null);
   const waveLayerRef = useRef<WaveHeightLayer | null>(null);
+  const marineModRef = useRef<typeof MarineModule | null>(null);
   const marineGridRef = useRef<MarineGrid | null>(null);
   const marineAbortRef = useRef<AbortController | null>(null);
   const tempLayerRef = useRef<TemperatureLayer | null>(null);
+  const tempModRef = useRef<typeof TemperatureModule | null>(null);
   const tempGridRef = useRef<TemperatureGrid | null>(null);
   const tempAbortRef = useRef<AbortController | null>(null);
+  const echoTopsModRef = useRef<typeof EchoTopsModule | null>(null);
+  const lightningModRef = useRef<typeof LightningModule | null>(null);
+  const [glmProtocolReady, setGlmProtocolReady] = useState(false);
+  const glmProtocolReadyRef = useRef(false);
   const buoysRef = useRef<BuoyObservation[]>([]);
   const buoysByIdRef = useRef<Map<string, BuoyObservation>>(new Map());
   const buoysAbortRef = useRef<AbortController | null>(null);
@@ -1667,8 +1763,6 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
   // 1. Initialize MapLibre once
   useEffect(() => {
     registerBaricTileProtocol();
-    registerBaricGlmProtocol();
-    registerBaricSatProtocol();
     registerBaricUsgsProtocol();
     const container = containerRef.current;
     if (!container) return undefined;
@@ -1691,9 +1785,8 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
     );
     const cleanupAttribution = setupAttributionCollapse(container);
 
-    // Only core 2D composite layers initialize eagerly; 3D, Wind, Waves, Temp & Level II load on demand
+    // Only core 2D composite radar initializes eagerly; Satellite, Lightning, 3D, Wind, Waves, Temp & Level II load on demand
     gpuLayerRef.current = new GpuRadarLayer();
-    gpuSatLayerRef.current = new GpuSatelliteLayer();
     mapRef.current = map;
     if (init.mapCaptureRef) {
       init.mapCaptureRef.current = {
@@ -1858,6 +1951,7 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
       map,
       waveLayerRef,
       ensureWaveLayer,
+      marineModRef,
       marineGridRef,
       marineAbortRef,
       buoysRef,
@@ -1871,6 +1965,7 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
       map,
       tempLayerRef,
       ensureTempLayer,
+      tempModRef,
       tempGridRef,
       tempAbortRef,
       getLatest: () => latestRef.current,
@@ -1917,7 +2012,7 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
     refreshAccumRef.current = refreshAccum;
 
     const syncStormColumns = (input: StormColumnsSyncInput) => {
-      syncStormColumnsLayer(stormColumnsLayerRef.current, input);
+      syncStormColumnsLayer(stormColumnsLayerRef.current, input, lightningModRef.current);
     };
     syncStormColumnsRef.current = syncStormColumns;
 
@@ -1955,6 +2050,9 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
         tempGrid: tempGridRef.current,
         aqGrid: aqGridRef.current,
         accumGrid: accumGridRef.current,
+        marineMod: marineModRef.current,
+        tempMod: tempModRef.current,
+        echoTopsMod: echoTopsModRef.current,
         lastMoveTsRef,
         setAlertHoverTip,
       });
@@ -1973,13 +2071,6 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
     const unsubField = onTileFieldCached(() => {
       scheduleGpuSync();
       stormReliefLayerRef.current?.triggerRepaint();
-    });
-    const unsubEchoTops = onEchoTopsCached(() => {
-      stormReliefLayerRef.current?.triggerRepaint();
-      syncStormColumns(latestRef.current);
-    });
-    const unsubGlm = onGlmFlashesUpdated(() => {
-      syncStormColumns(latestRef.current);
     });
 
     let zoomSettleTimer: number | null = null;
@@ -2147,8 +2238,6 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
         clearTimerRef(ref);
       }
       unsubField();
-      unsubEchoTops();
-      unsubGlm();
       resizeObserver.disconnect();
       if (gpuSyncRaf) cancelAnimationFrame(gpuSyncRaf);
       if (zoomSettleTimer) window.clearTimeout(zoomSettleTimer);
@@ -2245,7 +2334,7 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
             aqLayer: aqLayerRef.current,
             accumLayer: accumLayerRef.current,
             waveLayer: waveLayerRef.current,
-            gpuSatLayer: gpuSatLayerRef.current!,
+            gpuSatLayer: gpuSatLayerRef.current,
             gpuLayer: gpuLayerRef.current!,
             polarLayer: polarLayerRef.current,
             stormReliefLayer: stormReliefLayerRef.current,
@@ -2276,7 +2365,10 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
           };
           syncCompositeLayers(map, anchor, cur, refs);
           syncSingleSiteLayers(map, anchor, cur, polarLayerRef.current, volumetricLayerRef.current);
-          syncOverlaysAndVectors(map, anchor, cur);
+          syncOverlaysAndVectors(map, anchor, {
+            ...cur,
+            glmProtocolReady: glmProtocolReadyRef.current,
+          });
           syncGpuVisibilityRef.current();
           evaluateQualityRef.current();
           refreshWindRef.current(cur);
@@ -2352,10 +2444,12 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
     };
   }, [view3D, theme, basemap, terrainExaggeration, buildings3D]);
 
-  // 2c. Lazily load 3D Storm Relief & Storm Columns WebGL2 layers only once 3D mode is enabled
+  // 2c. Lazily load 3D Storm Relief, Storm Columns & Echo Tops provider only once 3D mode is enabled
   useEffect(() => {
     const map = mapRef.current;
-    if (!map || !view3D || !styleReady) return;
+    if (!map || !view3D || !styleReady) return undefined;
+    let cancelled = false;
+    let unsubEchoTops: (() => void) | null = null;
     const isAlive = () => mapRef.current === map;
     const getBeforeId = () => (map.getLayer(ISOBARS_LINE) ? ISOBARS_LINE : undefined);
     ensureLazyCustomLayer({
@@ -2380,7 +2474,77 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
       isAlive,
       onAttached: () => syncStormColumnsRef.current(latestRef.current),
     });
+    void import('../providers/echoTops').then((mod) => {
+      if (cancelled || !isAlive()) return;
+      echoTopsModRef.current = mod;
+      unsubEchoTops = mod.onEchoTopsCached(() => {
+        stormReliefLayerRef.current?.triggerRepaint();
+        syncStormColumnsRef.current(latestRef.current);
+      });
+    });
+    return () => {
+      cancelled = true;
+      unsubEchoTops?.();
+    };
   }, [view3D, styleReady]);
+
+  // 2d. Lazily load GPU Satellite layer + satellite tile protocol only once a satellite mode is enabled
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || overlays.satellite === 'off' || !styleReady) return;
+    const isAlive = () => mapRef.current === map;
+    ensureLazyCustomLayer({
+      map,
+      layerRef: gpuSatLayerRef,
+      pendingSet: lazyLayerPendingRef.current,
+      key: 'gpuSat',
+      load: async () => {
+        const [satMod, layerMod] = await Promise.all([
+          import('../providers/satellite'),
+          import('./GpuSatelliteLayer'),
+        ]);
+        satMod.registerBaricSatProtocol();
+        return new layerMod.GpuSatelliteLayer();
+      },
+      getBeforeId: () => anchorLayerRef.current,
+      isStyleReady: () => styleReadyRef.current,
+      isAlive,
+      onAttached: () => {
+        const cur = latestRef.current;
+        gpuSatLayerRef.current?.setPlayhead(playheadRef.current);
+        if (windGridRef.current) {
+          const af = cur.frames[cur.activeFrameIndex];
+          const hr = Math.max(0, (af?.forecastMinutes ?? 0) / 60);
+          gpuSatLayerRef.current?.setWindGrid(windGridRef.current, hr);
+        }
+        syncGpuVisibilityRef.current();
+      },
+    });
+  }, [overlays.satellite, styleReady]);
+
+  // 2e. Lazily register GOES GLM / EUMETSAT MTG-LI lightning protocol only once lightning is enabled
+  useEffect(() => {
+    if (!overlays.lightning) return undefined;
+    let cancelled = false;
+    let unsubGlm: (() => void) | null = null;
+    void import('../providers/lightning').then((mod) => {
+      if (cancelled) return;
+      mod.registerBaricGlmProtocol();
+      lightningModRef.current = mod;
+      if (!glmProtocolReadyRef.current) {
+        glmProtocolReadyRef.current = true;
+        setGlmProtocolReady(true);
+      }
+      unsubGlm = mod.onGlmFlashesUpdated(() => {
+        syncStormColumnsRef.current(latestRef.current);
+      });
+      syncStormColumnsRef.current(latestRef.current);
+    });
+    return () => {
+      cancelled = true;
+      unsubGlm?.();
+    };
+  }, [overlays.lightning]);
 
   // 3. Synchronize composite frames, progressive hi-res layer, Canada companion, palette, opacity
   useEffect(() => {
@@ -2817,6 +2981,7 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
       stormTracksBundle,
       selectedStormCellId,
       lightningBucket,
+      glmProtocolReady,
       selectedPin,
       userLocation,
       measureMode,
@@ -2847,6 +3012,7 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
     stormTracksBundle,
     selectedStormCellId,
     lightningBucket,
+    glmProtocolReady,
     selectedPin,
     userLocation,
     measureMode,

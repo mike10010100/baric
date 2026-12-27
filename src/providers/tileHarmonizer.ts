@@ -18,7 +18,7 @@ import {
   type HrrrBlendBounds,
   type OpticalFlowPrior,
 } from './opticalFlow';
-import { getCachedEchoTopRingForTile } from './echoTops';
+import { readCachedEchoTopRingForTile, type EchoTopRingSlice } from './lazyCacheRegistry';
 import {
   fetchRainViewerFrames,
   needsRainViewerManifest,
@@ -966,7 +966,7 @@ async function runNowcastOnMainThread(
   prevRing: Array<Uint8Array | undefined>,
   hasAnyCurr: boolean,
   prior: OpticalFlowPrior | null,
-  echoTopInfo: ReturnType<typeof getCachedEchoTopRingForTile>,
+  echoTopInfo: EchoTopRingSlice | null,
   hrrrField: Uint8Array | null,
   effectiveHrrrWeight: number,
   hrrrFadeToClear: boolean,
@@ -1039,7 +1039,7 @@ async function runNowcastInWorker(
   currRing: Array<Uint8Array | undefined>,
   prevRing: Array<Uint8Array | undefined>,
   prior: OpticalFlowPrior | null,
-  echoTopInfo: ReturnType<typeof getCachedEchoTopRingForTile>,
+  echoTopInfo: EchoTopRingSlice | null,
   hrrrField: Uint8Array | null,
   effectiveHrrrWeight: number,
   hrrrFadeToClear: boolean,
@@ -1181,7 +1181,7 @@ async function handleNowcastProtocolRequest(
 
   const decay = Math.max(0.82, 1 - nowcast.scale * 0.04);
   const prior = hasAnyCurr ? buildTileFlowPrior(z, x, y, nowcast.dtSec, 0) : null;
-  const echoTopInfo = hasAnyCurr ? getCachedEchoTopRingForTile(nowcast.baseIso, z, x, y) : null;
+  const echoTopInfo = hasAnyCurr ? readCachedEchoTopRingForTile(nowcast.baseIso, z, x, y) : null;
   const pool = getWorkerPool();
 
   if (pool) {
