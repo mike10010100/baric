@@ -13,12 +13,17 @@ import {
 import { analyzeAirColumn24h, computeBestDryWindow } from '../providers/airColumnPhysics';
 import { fetchAiEnsembleForecast, getCachedAiEnsemble } from '../providers/aiEnsemble';
 import type { PrecipEtaSummary } from '../providers/precipEta';
-import { describeWmoCode } from '../providers/weather';
+import {
+  describeWmoCode,
+  fetchExtendedHourlyForecast,
+  getCachedExtendedHourly,
+} from '../providers/weather';
 import type {
   AiEnsembleForecast,
   BuoyObservation,
   CompositeMode,
   EnsembleModelFilter,
+  HourlyForecastPoint,
   MetarObservation,
   PointWeather,
   RadarStation,
@@ -278,6 +283,48 @@ function useLocationEnsemble(weather: PointWeather | null, activeTab: DrawerTab,
   return { ensemble, ensembleLoading, ensembleFailed };
 }
 
+function useExtendedHourly(
+  weather: PointWeather | null,
+  expandedDayDate: string | null,
+  locKey: string,
+) {
+  const [fetchState, setFetchState] = useState<{
+    key: string;
+    data: HourlyForecastPoint[] | null;
+  }>({ key: '', data: null });
+
+  const cached =
+    weather && expandedDayDate ? getCachedExtendedHourly(weather.lat, weather.lon) : null;
+
+  useEffect(() => {
+    if (!weather || !expandedDayDate || cached) return undefined;
+    const targetKey = `${weather.lat},${weather.lon}`;
+    const ctrl = new AbortController();
+    let active = true;
+
+    fetchExtendedHourlyForecast(weather.lat, weather.lon, ctrl.signal)
+      .then((hours) => {
+        if (!active || ctrl.signal.aborted) return;
+        setFetchState({ key: targetKey, data: hours });
+      })
+      .catch(() => {
+        if (!active || ctrl.signal.aborted) return;
+        setFetchState({ key: targetKey, data: null });
+      });
+
+    return () => {
+      active = false;
+      ctrl.abort();
+    };
+  }, [weather, expandedDayDate, cached]);
+
+  const extendedHourly = cached ?? (fetchState.key === locKey ? fetchState.data : null);
+  const extendedHourlyLoading = Boolean(
+    weather && expandedDayDate && !cached && fetchState.key !== locKey,
+  );
+  return { extendedHourly, extendedHourlyLoading };
+}
+
 function DrawerWeatherHero(props: { weather: PointWeather; units: UnitPreferences }) {
   const { weather, units } = props;
   const todaySummary = weather.daily?.[0];
@@ -387,6 +434,11 @@ export function LocationDrawer(props: LocationDrawerProps) {
   const { ensemble, ensembleLoading, ensembleFailed } = useLocationEnsemble(
     weather,
     activeTab,
+    locKey,
+  );
+  const { extendedHourly, extendedHourlyLoading } = useExtendedHourly(
+    weather,
+    activeTab === '10day' ? expandedDayDate : null,
     locKey,
   );
 
@@ -559,6 +611,8 @@ export function LocationDrawer(props: LocationDrawerProps) {
               ensemble={ensemble}
               ensembleLoading={ensembleLoading}
               ensembleFailed={ensembleFailed}
+              extendedHourly={extendedHourly}
+              extendedHourlyLoading={extendedHourlyLoading}
               modelFilter={modelFilter}
               onChangeModelFilter={setModelFilter}
               tenDayRange={tenDayRange}

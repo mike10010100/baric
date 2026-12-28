@@ -264,12 +264,17 @@ describe('baric-api worker HTTP routes, health probes & scheduled ops', () => {
     vi.unstubAllGlobals();
   });
 
-  it('monitors all 16 expected upstream feeds including EUMETSAT MTG-LI and Unidata L3 NST', () => {
+  it('monitors all 19 expected upstream feeds including NOAA NDFD snow/ice, WPC QPF, EUMETSAT MTG-LI and Unidata L3 NST', () => {
     const ids = UPSTREAM_PROBES.map((p) => p.id);
-    expect(ids).toHaveLength(16);
-    expect(new Set(ids).size).toBe(16);
+    expect(ids).toHaveLength(19);
+    expect(new Set(ids).size).toBe(19);
     expect(ids).toContain('eumetsat-mtg-li');
     expect(ids).toContain('unidata-level3-nst');
+    expect(ids).toContain('noaa-ndfd-snow');
+    expect(ids).toContain('noaa-ndfd-ice');
+    expect(ids).toContain('noaa-wpc-qpf');
+    const airNow = UPSTREAM_PROBES.find((p) => p.id === 'epa-airnow');
+    expect(airNow?.url).toContain('FeatureServer/0?f=json');
     for (const probe of UPSTREAM_PROBES) {
       expect(probe.url.startsWith('https://')).toBe(true);
     }
@@ -329,7 +334,7 @@ describe('baric-api worker HTTP routes, health probes & scheduled ops', () => {
 
     // Tick 1: first failure should NOT alert webhook yet
     const r1 = await runUpstreamHealthProbes(env);
-    expect(r1).toHaveLength(16);
+    expect(r1).toHaveLength(UPSTREAM_PROBES.length);
     expect(db.upstreams.get('eumetsat-mtg-li')?.consecutive_fails).toBe(1);
     expect(webhookPayloads).toHaveLength(0);
 
@@ -493,7 +498,7 @@ describe('baric-api worker HTTP routes, health probes & scheduled ops', () => {
     expect(okAuth.status).toBe(200);
     const payload = (await okAuth.json()) as { ok: boolean; probes: unknown[] };
     expect(payload.ok).toBe(true);
-    expect(payload.probes).toHaveLength(16);
+    expect(payload.probes).toHaveLength(UPSTREAM_PROBES.length);
   });
 
   it('populates missing probes and prunes 30-day-old telemetry errors in scheduled cron', async () => {
@@ -529,7 +534,7 @@ describe('baric-api worker HTTP routes, health probes & scheduled ops', () => {
     await worker.scheduled({ scheduledTime: now, cron: '*/5 * * * *' }, makeEnv(db), ctx);
     await Promise.all(pending);
 
-    expect(db.upstreams.size).toBe(16);
+    expect(db.upstreams.size).toBe(UPSTREAM_PROBES.length);
     expect(db.errors.has('stale')).toBe(false);
     expect(db.errors.has('fresh')).toBe(true);
   });

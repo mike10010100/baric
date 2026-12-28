@@ -535,11 +535,17 @@ export interface TripCorridorEvaluation {
 export interface HourlyForecastPoint {
   time: string;
   tempC: number;
+  apparentTempC?: number;
   dewpointC?: number;
+  humidityPct?: number;
   precipProb: number;
   precipMm: number;
   snowfallCm?: number;
   weatherCode?: number;
+  windSpeedKmh?: number;
+  windDirectionDeg?: number;
+  windGustKmh?: number;
+  pressureHpa?: number;
 }
 
 export type AirColumnLevelLabel = 'SFC' | '925' | '850' | '700' | '500';

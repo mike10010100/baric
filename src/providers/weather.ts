@@ -1,5 +1,6 @@
 import { findNearestStation } from '../data/stations';
 import { fetchWithTimeout, safeParseJson } from '../utils/fetchWithTimeout';
+import { registerLazyCacheClearer } from './lazyCacheRegistry';
 import {
   isOpenMeteoCoolingDown,
   recordOpenMeteoSuccess,
@@ -7,6 +8,7 @@ import {
 } from './openMeteoCooldown';
 import type {
   DailyForecastPoint,
+  HourlyForecastPoint,
   NwsForecastPeriod,
   PointWeather,
   RadarStation,
@@ -120,6 +122,168 @@ const MAX_POINT_WEATHER_CACHE = 24;
 const pointWeatherCache = new Map<string, { data: PointWeather; fetchedAtMs: number }>();
 const pointWeatherInflight = new Map<string, Promise<PointWeather>>();
 
+const EXTENDED_HOURLY_TTL_MS = 15 * 60 * 1000;
+const MAX_EXTENDED_HOURLY_CACHE = 16;
+const extendedHourlyCache = new Map<
+  string,
+  { hours: HourlyForecastPoint[]; fetchedAtMs: number }
+>();
+const extendedHourlyInflight = new Map<string, Promise<HourlyForecastPoint[] | null>>();
+
+registerLazyCacheClearer(() => {
+  extendedHourlyCache.clear();
+});
+
+function finiteOptional(val: unknown): number | undefined {
+  return typeof val === 'number' && Number.isFinite(val) ? val : undefined;
+}
+
+function parseSurfaceHourlyArray(
+  rawHourly: Record<string, unknown>,
+  maxHours: number,
+  fallbackTempC: number,
+  fallbackHumidityPct: number,
+  dewpointFn: (tC: number, rh: number) => number,
+): HourlyForecastPoint[] {
+  const times: string[] = Array.isArray(rawHourly.time)
+    ? rawHourly.time.filter((x): x is string => typeof x === 'string')
+    : [];
+  const arr = (key: string): unknown[] =>
+    Array.isArray(rawHourly[key]) ? (rawHourly[key] as unknown[]) : [];
+  const temps = arr('temperature_2m');
+  const feels = arr('apparent_temperature');
+  const dewpoints = arr('dew_point_2m');
+  const rhs = arr('relative_humidity_2m');
+  const probs = arr('precipitation_probability');
+  const precips = arr('precipitation');
+  const snows = arr('snowfall');
+  const codes = arr('weather_code');
+  const winds = arr('wind_speed_10m');
+  const windDirs = arr('wind_direction_10m');
+  const gusts = arr('wind_gusts_10m');
+  const pressures = arr('pressure_msl');
+
+  return times.slice(0, maxHours).map((time, idx) => {
+    const tC = finiteOr(temps[idx], fallbackTempC);
+    const rh = finiteOr(rhs[idx], fallbackHumidityPct);
+    return {
+      time,
+      tempC: tC,
+      apparentTempC: finiteOptional(feels[idx]),
+      dewpointC: finiteOr(dewpoints[idx], dewpointFn(tC, rh)),
+      humidityPct: finiteOptional(rhs[idx]),
+      precipProb: finiteOr(probs[idx], 0),
+      precipMm: finiteOr(precips[idx], 0),
+      snowfallCm: finiteOr(snows[idx], 0),
+      weatherCode: finiteOr(codes[idx], 0),
+      windSpeedKmh: finiteOptional(winds[idx]),
+      windDirectionDeg: finiteOptional(windDirs[idx]),
+      windGustKmh: finiteOptional(gusts[idx]),
+      pressureHpa: finiteOptional(pressures[idx]),
+    };
+  });
+}
+
+export function getCachedExtendedHourly(lat: number, lon: number): HourlyForecastPoint[] | null {
+  if (!Number.isFinite(lat) || !Number.isFinite(lon)) return null;
+  const key = `${lat.toFixed(3)},${lon.toFixed(3)}`;
+  const entry = extendedHourlyCache.get(key);
+  if (!entry) return null;
+  if (Date.now() - entry.fetchedAtMs > EXTENDED_HOURLY_TTL_MS) {
+    extendedHourlyCache.delete(key);
+    return null;
+  }
+  return entry.hours;
+}
+
+function storeCachedExtendedHourly(key: string, hours: HourlyForecastPoint[]): void {
+  if (extendedHourlyCache.has(key)) extendedHourlyCache.delete(key);
+  extendedHourlyCache.set(key, { hours, fetchedAtMs: Date.now() });
+  while (extendedHourlyCache.size > MAX_EXTENDED_HOURLY_CACHE) {
+    const oldest = extendedHourlyCache.keys().next().value;
+    if (!oldest) break;
+    extendedHourlyCache.delete(oldest);
+  }
+}
+
+async function fetchExtendedHourlyUncached(
+  url: string,
+  signal?: AbortSignal,
+): Promise<HourlyForecastPoint[] | null> {
+  const res = await fetchWithTimeout(url, { signal }, 10_000);
+  if (res.status === 429 || res.status >= 500) {
+    recordOpenMeteoThrottle('forecast', res.status, res.headers.get('Retry-After'));
+    return null;
+  }
+  if (!res.ok) return null;
+  recordOpenMeteoSuccess('forecast');
+  const json = await safeParseJson<Record<string, unknown>>(res);
+  const rawHourly =
+    json?.hourly && typeof json.hourly === 'object'
+      ? (json.hourly as Record<string, unknown>)
+      : null;
+  if (!rawHourly) return null;
+  const { dewpointFromTempRh } = await import('./airColumnPhysics');
+  const hours = parseSurfaceHourlyArray(rawHourly, 168, 0, 50, dewpointFromTempRh);
+  return hours.length > 0 ? hours : null;
+}
+
+/**
+ * Lazily fetches 7-day (168h) surface hourly conditions for a tapped location when a user
+ * expands a future day in the 10-Day tab. Keeps initial pin inspection fast (~2.5 KB gzip).
+ */
+export async function fetchExtendedHourlyForecast(
+  lat: number,
+  lon: number,
+  signal?: AbortSignal,
+): Promise<HourlyForecastPoint[] | null> {
+  if (!Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180) {
+    return null;
+  }
+  const key = `${lat.toFixed(3)},${lon.toFixed(3)}`;
+  const cached = getCachedExtendedHourly(lat, lon);
+  if (cached) return cached;
+  if (isOpenMeteoCoolingDown('forecast')) return null;
+
+  const existing = extendedHourlyInflight.get(key);
+  if (existing) return existing;
+
+  const url =
+    `https://api.open-meteo.com/v1/forecast?latitude=${lat.toFixed(4)}&longitude=${lon.toFixed(4)}` +
+    `&hourly=temperature_2m,apparent_temperature,dew_point_2m,relative_humidity_2m,precipitation_probability,precipitation,snowfall,weather_code,wind_speed_10m,wind_direction_10m,wind_gusts_10m,pressure_msl` +
+    `&forecast_days=7&timezone=auto`;
+
+  const job = fetchExtendedHourlyUncached(url, signal)
+    .then((hours) => {
+      if (hours) storeCachedExtendedHourly(key, hours);
+      return hours;
+    })
+    .catch(() => null)
+    .finally(() => {
+      extendedHourlyInflight.delete(key);
+    });
+
+  extendedHourlyInflight.set(key, job);
+  return job;
+}
+
+export function groupHourlyByDate(
+  hours: ReadonlyArray<HourlyForecastPoint>,
+): Map<string, HourlyForecastPoint[]> {
+  const byDate = new Map<string, HourlyForecastPoint[]>();
+  for (const h of hours) {
+    const dateKey = h.time.slice(0, 10);
+    if (dateKey.length !== 10) continue;
+    const list = byDate.get(dateKey);
+    if (list) {
+      list.push(h);
+    } else {
+      byDate.set(dateKey, [h]);
+    }
+  }
+  return byDate;
+}
+
 function getCachedPointWeather(key: string): PointWeather | null {
   const entry = pointWeatherCache.get(key);
   if (!entry) return null;
@@ -191,7 +355,7 @@ async function fetchPointWeatherUncached(
     `https://api.open-meteo.com/v1/forecast?latitude=${lat.toFixed(4)}&longitude=${lon.toFixed(4)}` +
     `&current=temperature_2m,relative_humidity_2m,dew_point_2m,apparent_temperature,is_day,precipitation,pressure_msl,weather_code,wind_speed_10m,wind_direction_10m,wind_gusts_10m` +
     `&minutely_15=precipitation,rain,snowfall,weather_code&forecast_minutely_15=24` +
-    `&hourly=temperature_2m,relative_humidity_2m,dew_point_2m,precipitation_probability,precipitation,snowfall,weather_code,pressure_msl,wind_speed_10m,wind_direction_10m,temperature_925hPa,relative_humidity_925hPa,wind_speed_925hPa,wind_direction_925hPa,temperature_850hPa,relative_humidity_850hPa,wind_speed_850hPa,wind_direction_850hPa,temperature_700hPa,relative_humidity_700hPa,wind_speed_700hPa,wind_direction_700hPa,temperature_500hPa,relative_humidity_500hPa,wind_speed_500hPa,wind_direction_500hPa,freezing_level_height,cape&forecast_hours=26` +
+    `&hourly=temperature_2m,apparent_temperature,relative_humidity_2m,dew_point_2m,precipitation_probability,precipitation,snowfall,weather_code,pressure_msl,wind_speed_10m,wind_direction_10m,wind_gusts_10m,temperature_925hPa,relative_humidity_925hPa,wind_speed_925hPa,wind_direction_925hPa,temperature_850hPa,relative_humidity_850hPa,wind_speed_850hPa,wind_direction_850hPa,temperature_700hPa,relative_humidity_700hPa,wind_speed_700hPa,wind_direction_700hPa,temperature_500hPa,relative_humidity_500hPa,wind_speed_500hPa,wind_direction_500hPa,freezing_level_height,cape&forecast_hours=26` +
     `&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_sum,snowfall_sum,precipitation_probability_max,wind_speed_10m_max&forecast_days=10&timezone=auto`;
 
   const [omRes, nwsPoint, marinePoint] = await Promise.all([
@@ -235,17 +399,6 @@ async function fetchPointWeatherUncached(
   const hourlyTemp: unknown[] = Array.isArray(rawHourly.temperature_2m)
     ? rawHourly.temperature_2m
     : [];
-  const hourlyDewpoint: unknown[] = Array.isArray(rawHourly.dew_point_2m)
-    ? rawHourly.dew_point_2m
-    : [];
-  const hourlyProb: unknown[] = Array.isArray(rawHourly.precipitation_probability)
-    ? rawHourly.precipitation_probability
-    : [];
-  const hourlyPrecip: unknown[] = Array.isArray(rawHourly.precipitation)
-    ? rawHourly.precipitation
-    : [];
-  const hourlySnow: unknown[] = Array.isArray(rawHourly.snowfall) ? rawHourly.snowfall : [];
-  const hourlyCode: unknown[] = Array.isArray(rawHourly.weather_code) ? rawHourly.weather_code : [];
   const hourlyPress: unknown[] = Array.isArray(rawHourly.pressure_msl)
     ? rawHourly.pressure_msl
     : [];
@@ -310,19 +463,13 @@ async function fetchPointWeatherUncached(
   const { buildHourlyAirColumns, dewpointFromTempRh } = await import('./airColumnPhysics');
   const curDewpointC = finiteOr(rawCur.dew_point_2m, dewpointFromTempRh(curTempC, curHumidityPct));
   const hourlyRh = arr('relative_humidity_2m');
-  const hourly = hourlyTimes.slice(0, 24).map((time, idx) => {
-    const tC = finiteOr(hourlyTemp[idx], curTempC);
-    const rh = finiteOr(hourlyRh[idx], curHumidityPct);
-    return {
-      time,
-      tempC: tC,
-      dewpointC: finiteOr(hourlyDewpoint[idx], dewpointFromTempRh(tC, rh)),
-      precipProb: finiteOr(hourlyProb[idx], 0),
-      precipMm: finiteOr(hourlyPrecip[idx], 0),
-      snowfallCm: finiteOr(hourlySnow[idx], 0),
-      weatherCode: finiteOr(hourlyCode[idx], 0),
-    };
-  });
+  const hourly = parseSurfaceHourlyArray(
+    rawHourly,
+    24,
+    curTempC,
+    curHumidityPct,
+    dewpointFromTempRh,
+  );
   const airColumn = buildHourlyAirColumns(
     {
       times: hourlyTimes,
@@ -463,9 +610,20 @@ async function fetchNwsPointSummary(
     let periods: NwsForecastPeriod[] | undefined;
 
     const forecastUrl = json?.properties?.forecast;
-    if (typeof forecastUrl === 'string' && forecastUrl.startsWith('https://api.weather.gov/')) {
+    let safeForecastUrl: string | null = null;
+    if (typeof forecastUrl === 'string') {
+      try {
+        const parsed = new URL(forecastUrl);
+        if (parsed.protocol === 'https:' && parsed.hostname === 'api.weather.gov') {
+          safeForecastUrl = parsed.href;
+        }
+      } catch {
+        // Ignore malformed upstream forecast link
+      }
+    }
+    if (safeForecastUrl) {
       const fRes = await fetchWithTimeout(
-        forecastUrl,
+        safeForecastUrl,
         { headers: { Accept: 'application/geo+json' }, signal },
         6_000,
       );

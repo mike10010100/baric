@@ -114,6 +114,7 @@ function makeOpenMeteoPointPayload(lat: number, lon: number) {
     hourly: {
       time: hourlyTimes,
       temperature_2m: fillNum(26, 2.5),
+      apparent_temperature: fillNum(26, -1.1),
       relative_humidity_2m: fillNum(26, 80),
       dew_point_2m: fillNum(26, -0.3),
       precipitation_probability: fillNum(26, 20),
@@ -123,6 +124,7 @@ function makeOpenMeteoPointPayload(lat: number, lon: number) {
       pressure_msl: fillNum(26, 1018),
       wind_speed_10m: fillNum(26, 14),
       wind_direction_10m: fillNum(26, 240),
+      wind_gusts_10m: fillNum(26, 26),
       temperature_925hPa: fillNum(26, -1),
       relative_humidity_925hPa: fillNum(26, 75),
       wind_speed_925hPa: fillNum(26, 22),
@@ -429,6 +431,33 @@ async function installJourneyMocks(
       }
       const lat = Number(lats[0] ?? '39.328');
       const lon = Number(firstLon ?? '-120.183');
+      if (!searchParams.has('current') && searchParams.get('forecast_days') === '7') {
+        const times168 = buildHourlyIsoList(168, false);
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            latitude: lat,
+            longitude: lon,
+            hourly: {
+              time: times168,
+              temperature_2m: fillNum(168, 1.5),
+              apparent_temperature: fillNum(168, -2.5),
+              dew_point_2m: fillNum(168, -1.0),
+              relative_humidity_2m: fillNum(168, 84),
+              precipitation_probability: fillNum(168, 45),
+              precipitation: fillNum(168, 0.8),
+              snowfall: fillNum(168, 0.4),
+              weather_code: fillNum(168, 71),
+              wind_speed_10m: fillNum(168, 18),
+              wind_direction_10m: fillNum(168, 280),
+              wind_gusts_10m: fillNum(168, 32),
+              pressure_msl: fillNum(168, 1014.2),
+            },
+          }),
+        });
+        return;
+      }
       await route.fulfill({
         status: 200,
         contentType: 'application/json',
@@ -754,12 +783,21 @@ test.describe('Mobile, Search & Settings journeys', () => {
     await expect(aqCard.getByText('US AQI')).toBeVisible();
     await expect(aqCard.locator('.aq-val-row strong').first()).toHaveText('38');
 
-    // Expand collapsible Air Column & Sounding card
-    await drawer.getByText('Air Column & Sounding').click();
+    // Tap an hourly bar in Next 24 Hours -> inline Hour Detail Card + Sounding jump
+    const hourly24Region = drawer.getByRole('region', {
+      name: '24-hour temperature and precipitation forecast',
+    });
+    const firstHourBtn = hourly24Region.getByRole('button').first();
+    await firstHourBtn.click();
+    await expect(firstHourBtn).toHaveAttribute('aria-pressed', 'true');
+    const hourDetailCard = drawer.locator('.hour-detail-card');
+    await expect(hourDetailCard).toBeVisible();
+    await expect(hourDetailCard.getByText('Dew Pt / RH')).toBeVisible();
+    await hourDetailCard.getByRole('button', { name: 'Sounding' }).click();
     await expect(drawer.getByText('Thermal Profile')).toBeVisible();
     await expect(drawer.getByText('Hodograph')).toBeVisible();
 
-    // Switch to 10-Day · Models tab and exercise ensemble model filters + day accordion
+    // Switch to 10-Day · Models tab and exercise ensemble model filters + day accordion + 7-day hourly drill-down
     const tenDayTab = drawer.getByRole('tab', { name: /10-Day/i });
     await tenDayTab.click();
     await expect(tenDayTab).toHaveAttribute('aria-selected', 'true');
@@ -774,10 +812,20 @@ test.describe('Mobile, Search & Settings journeys', () => {
     await expect(euroIfsRadio).toHaveAttribute('aria-checked', 'true');
     await expect(drawer.getByText(/Euro IFS \(3 runs\)/i)).toBeVisible();
 
-    const firstDayRow = drawer.locator('.five-day-row-btn').first();
-    await firstDayRow.click();
-    await expect(firstDayRow).toHaveAttribute('aria-expanded', 'true');
+    // Expand Day 2 (tomorrow) to exercise lazy 7-day hourly drill-down + hour detail card
+    const dayTwoRow = drawer.locator('.five-day-row-btn').nth(1);
+    await dayTwoRow.click();
+    await expect(dayTwoRow).toHaveAttribute('aria-expanded', 'true');
     await expect(drawer.getByText('High (p10–p90)')).toBeVisible();
+    const dayHourlyBlock = drawer.locator('.day-hourly-block');
+    await expect(dayHourlyBlock).toBeVisible();
+    const dayHourBtn = dayHourlyBlock.getByRole('button').first();
+    await dayHourBtn.click();
+    await expect(dayHourBtn).toHaveAttribute('aria-pressed', 'true');
+    await expect(dayHourlyBlock.locator('.hour-detail-card')).toBeVisible();
+    await expect(
+      dayHourlyBlock.locator('.hour-detail-card').getByText('Snow', { exact: true }),
+    ).toBeVisible();
 
     // Switch back to Now · 24h tab and dismiss drawer with Escape
     const hourlyTab = drawer.getByRole('tab', { name: /Now/i });

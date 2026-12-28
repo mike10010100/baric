@@ -71,19 +71,31 @@ export function isIceWmo(code?: number): boolean {
 export function formatHourShort(
   isoTime: string,
   idx: number,
+  showNowAtZero = true,
 ): { label: string; isMidnight: boolean; dayHint: string | null } {
   const dt = new Date(isoTime);
   const hr = dt.getHours();
   if (!Number.isFinite(hr)) {
     return { label: '—', isMidnight: false, dayHint: null };
   }
-  if (idx === 0) {
+  if (showNowAtZero && idx === 0) {
     return { label: 'Now', isMidnight: false, dayHint: null };
   }
   const label = hr === 0 ? '12a' : hr < 12 ? `${hr}a` : hr === 12 ? '12p' : `${hr - 12}p`;
-  const isMidnight = hr === 0;
+  const isMidnight = showNowAtZero && hr === 0;
   const dayHint = isMidnight ? dt.toLocaleDateString(undefined, { weekday: 'short' }) : null;
   return { label, isMidnight, dayHint };
+}
+
+export function formatHourFullLabel(isoTime: string, dayPrefix?: string): string {
+  const dt = new Date(isoTime);
+  const hr = dt.getHours();
+  if (!Number.isFinite(hr)) return dayPrefix ?? isoTime;
+  const hourStr =
+    hr === 0 ? '12:00 AM' : hr < 12 ? `${hr}:00 AM` : hr === 12 ? '12:00 PM' : `${hr - 12}:00 PM`;
+  if (dayPrefix) return `${dayPrefix} · ${hourStr}`;
+  const dayStr = dt.toLocaleDateString(undefined, { weekday: 'short' });
+  return `${dayStr} · ${hourStr}`;
 }
 
 function formatHourAmPm(isoTime: string, idx: number): string {

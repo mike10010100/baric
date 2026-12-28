@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import type React from 'react';
 import {
   AlertTriangle,
@@ -21,27 +22,18 @@ import { formatPressure } from '../../providers/wind';
 import type {
   BuoyObservation,
   CompositeMode,
-  HourlyForecastPoint,
   MetarObservation,
   PointWeather,
   RadarStation,
   UnitPreferences,
 } from '../../types/radar';
 import { AirColumnCard } from '../AirColumnCard';
+import { HourlyDetailCard, InteractiveHourlyBars } from './HourlyDetailCard';
 import { LocationAccumCard } from './LocationAccumCard';
 import { LocationAirQualityCard } from './LocationAirQualityCard';
 import { LocationMarineCard } from './LocationMarineCard';
 import { LocationMetarCard } from './LocationMetarCard';
-import {
-  fmtDist,
-  fmtLiquid,
-  fmtTemp,
-  fmtWind,
-  formatHourShort,
-  isIceWmo,
-  isSnowWmo,
-  type PeakHourInfo,
-} from './locationFormatters';
+import { fmtDist, fmtTemp, fmtWind, type PeakHourInfo } from './locationFormatters';
 
 interface LocationHourlyTabProps {
   weather: PointWeather;
@@ -64,38 +56,6 @@ interface LocationHourlyTabProps {
   onJumpToSoundingHour: (hourIdx: number) => void;
   onScrollHourly: (dir: -1 | 1) => void;
   onInspectStation: (station: RadarStation) => void;
-}
-
-function HourlyBarColumn(props: {
-  h: HourlyForecastPoint;
-  idx: number;
-  isPeak: boolean;
-  units: UnitPreferences;
-}) {
-  const { h, idx, isPeak, units } = props;
-  const { label, isMidnight, dayHint } = formatHourShort(h.time, idx);
-  const prob = Number.isFinite(h.precipProb)
-    ? Math.max(0, Math.min(100, Math.round(h.precipProb)))
-    : 0;
-  const isSnow = isSnowWmo(h.weatherCode, h.snowfallCm);
-  const isIce = isIceWmo(h.weatherCode);
-  const liquidHint = h.precipMm > 0 ? ` (${fmtLiquid(h.precipMm, units)})` : '';
-  const dpHint = h.dewpointC != null ? `, dew pt ${fmtTemp(h.dewpointC, units)}` : '';
-  const fillClass = isIce ? 'is-ice' : isSnow ? 'is-snow' : '';
-
-  return (
-    <div
-      className={`hour-col ${isPeak ? 'is-peak' : ''} ${isMidnight ? 'is-day-break' : ''}`}
-      title={`${label}: ${fmtTemp(h.tempC, units)}${dpHint}, ${prob}% precip${liquidHint}`}
-    >
-      <span className="hour-temp">{fmtTemp(h.tempC, units)}</span>
-      <div className="hour-bar-track">
-        <div className={`hour-bar-fill ${fillClass}`} style={{ height: `${Math.max(4, prob)}%` }} />
-      </div>
-      <span className={`hour-prob ${isSnow ? 'is-snow' : ''}`}>{prob > 0 ? `${prob}%` : '·'}</span>
-      <span className="hour-lbl">{dayHint ?? label}</span>
-    </div>
-  );
 }
 
 function renderHazardIcon(kind: string) {
@@ -182,6 +142,111 @@ function MetricsGrid(props: { weather: PointWeather; units: UnitPreferences }) {
   );
 }
 
+function Next24HoursSection(props: {
+  locKey: string;
+  hours24: PointWeather['hourly'];
+  hasAirColumnLength: number;
+  peakHourInfo: PeakHourInfo | null;
+  units: UnitPreferences;
+  hourlyRailRef: React.RefObject<HTMLDivElement | null>;
+  onScrollHourly: (dir: -1 | 1) => void;
+  onJumpToSoundingHour: (hourIdx: number) => void;
+}) {
+  const {
+    locKey,
+    hours24,
+    hasAirColumnLength,
+    peakHourInfo,
+    units,
+    hourlyRailRef,
+    onScrollHourly,
+    onJumpToSoundingHour,
+  } = props;
+  const [selectedHourState, setSelectedHourState] = useState<{
+    key: string;
+    idx: number | null;
+  }>({ key: locKey, idx: null });
+  const selectedHourIdx = selectedHourState.key === locKey ? selectedHourState.idx : null;
+
+  if (hours24.length === 0) return null;
+  const selectedHour =
+    selectedHourIdx !== null && selectedHourIdx >= 0 && selectedHourIdx < hours24.length
+      ? hours24[selectedHourIdx]
+      : null;
+
+  return (
+    <div className="hourly-block">
+      <div className="hourly-head-row">
+        <span className="pro-sublabel" style={{ marginTop: 0 }}>
+          Next 24 Hours
+        </span>
+        <div className="hourly-head-right">
+          {peakHourInfo &&
+            (peakHourInfo.idx >= 0 ? (
+              <button
+                type="button"
+                className={`hourly-peak-pill is-wet is-clickable ${
+                  peakHourInfo.isSnow ? 'is-snow' : ''
+                }`}
+                onClick={() => setSelectedHourState({ key: locKey, idx: peakHourInfo.idx })}
+                title="Inspect peak precipitation hour details"
+              >
+                {peakHourInfo.label}
+              </button>
+            ) : (
+              <span className="hourly-peak-pill">{peakHourInfo.label}</span>
+            ))}
+          <div className="hourly-nav-btns">
+            <button
+              type="button"
+              className="hourly-nav-btn"
+              onClick={() => onScrollHourly(-1)}
+              aria-label="Scroll earlier hours"
+              title="Earlier hours"
+            >
+              <ChevronLeft size={13} aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              className="hourly-nav-btn"
+              onClick={() => onScrollHourly(1)}
+              aria-label="Scroll later hours"
+              title="Later hours"
+            >
+              <ChevronRight size={13} aria-hidden="true" />
+            </button>
+          </div>
+        </div>
+      </div>
+      <InteractiveHourlyBars
+        hours={hours24}
+        selectedIdx={selectedHourIdx}
+        peakIdx={peakHourInfo?.idx ?? -1}
+        units={units}
+        ariaLabel="24-hour temperature and precipitation forecast"
+        railRef={hourlyRailRef}
+        onSelectHour={(idx) =>
+          setSelectedHourState({ key: locKey, idx: selectedHourIdx === idx ? null : idx })
+        }
+      />
+      {selectedHour && selectedHourIdx !== null ? (
+        <HourlyDetailCard
+          hour={selectedHour}
+          units={units}
+          onOpenSounding={
+            selectedHourIdx < hasAirColumnLength
+              ? () => onJumpToSoundingHour(selectedHourIdx)
+              : undefined
+          }
+          onClose={() => setSelectedHourState({ key: locKey, idx: null })}
+        />
+      ) : (
+        <span className="hourly-tap-hint">Tap any hour for wind, precip &amp; sounding</span>
+      )}
+    </div>
+  );
+}
+
 export function LocationHourlyTab(props: LocationHourlyTabProps) {
   const {
     weather,
@@ -206,6 +271,8 @@ export function LocationHourlyTab(props: LocationHourlyTabProps) {
     onInspectStation,
   } = props;
 
+  const locKey = `${weather.lat},${weather.lon}`;
+  const hours24 = weather.hourly.slice(0, 24);
   const hazard = airColumnAnalysis?.hazard ?? null;
   const radarCoverage = describeRadarCoverageAt(weather.lat, weather.lon, compositeMode);
 
@@ -269,64 +336,17 @@ export function LocationHourlyTab(props: LocationHourlyTabProps) {
         </div>
       )}
 
-      {/* Full 24-Hour Scrollable Precip & Temp Timeline */}
-      {weather.hourly.length > 0 && (
-        <div className="hourly-block">
-          <div className="hourly-head-row">
-            <span className="pro-sublabel" style={{ marginTop: 0 }}>
-              Next 24 Hours
-            </span>
-            <div className="hourly-head-right">
-              {peakHourInfo && (
-                <span
-                  className={`hourly-peak-pill ${peakHourInfo.idx >= 0 ? 'is-wet' : ''} ${
-                    peakHourInfo.isSnow ? 'is-snow' : ''
-                  }`}
-                >
-                  {peakHourInfo.label}
-                </span>
-              )}
-              <div className="hourly-nav-btns">
-                <button
-                  type="button"
-                  className="hourly-nav-btn"
-                  onClick={() => onScrollHourly(-1)}
-                  aria-label="Scroll earlier hours"
-                  title="Earlier hours"
-                >
-                  <ChevronLeft size={13} aria-hidden="true" />
-                </button>
-                <button
-                  type="button"
-                  className="hourly-nav-btn"
-                  onClick={() => onScrollHourly(1)}
-                  aria-label="Scroll later hours"
-                  title="Later hours"
-                >
-                  <ChevronRight size={13} aria-hidden="true" />
-                </button>
-              </div>
-            </div>
-          </div>
-          <div
-            ref={hourlyRailRef}
-            className="hourly-bars is-24h"
-            role="region"
-            aria-label="24-hour temperature and precipitation forecast"
-            tabIndex={0}
-          >
-            {weather.hourly.slice(0, 24).map((h, idx) => (
-              <HourlyBarColumn
-                key={h.time}
-                h={h}
-                idx={idx}
-                isPeak={peakHourInfo?.idx === idx}
-                units={units}
-              />
-            ))}
-          </div>
-        </div>
-      )}
+      {/* Full 24-Hour Interactive Precip & Temp Timeline */}
+      <Next24HoursSection
+        locKey={locKey}
+        hours24={hours24}
+        hasAirColumnLength={weather.airColumn?.length ?? 0}
+        peakHourInfo={peakHourInfo}
+        units={units}
+        hourlyRailRef={hourlyRailRef}
+        onScrollHourly={onScrollHourly}
+        onJumpToSoundingHour={onJumpToSoundingHour}
+      />
 
       {/* Collapsible Vertical Air Column Sounding */}
       {weather.airColumn && weather.airColumn.length > 0 && airColumnAnalysis && (

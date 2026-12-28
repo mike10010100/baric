@@ -485,23 +485,25 @@ export function filterEffectiveWatchedStatuses(
   const activeIds = new Set(watchedPlaces.map((p) => p.id));
   const mutedIds = new Set(rules.mutedPlaceIds);
 
-  return statuses
-    .filter((st) => activeIds.has(st.id))
-    .map((st) => {
-      const isMuted = mutedIds.has(st.id);
-      const activeAlerts =
-        !rules.enabled || isMuted
-          ? []
-          : st.activeAlerts.filter((a) => {
-              const exp = dismissedMap[a.dedupeKey];
-              if (typeof exp === 'number' && exp > now) return false;
-              return matchesActiveAlertRule(a, rules);
-            });
-      if (isMuted === st.isMuted && activeAlerts.length === st.activeAlerts.length) {
-        return st;
-      }
-      return { ...st, isMuted, activeAlerts };
-    });
+  const out: WatchedPlaceStatus[] = [];
+  for (const st of statuses) {
+    if (!activeIds.has(st.id)) continue;
+    const isMuted = mutedIds.has(st.id);
+    const activeAlerts =
+      !rules.enabled || isMuted
+        ? []
+        : st.activeAlerts.filter((a) => {
+            const exp = dismissedMap[a.dedupeKey];
+            if (typeof exp === 'number' && exp > now) return false;
+            return matchesActiveAlertRule(a, rules);
+          });
+    if (isMuted === st.isMuted && activeAlerts.length === st.activeAlerts.length) {
+      out.push(st);
+    } else {
+      out.push({ ...st, isMuted, activeAlerts });
+    }
+  }
+  return out;
 }
 
 export type NotificationSupportState = 'unsupported' | 'default' | 'granted' | 'denied';

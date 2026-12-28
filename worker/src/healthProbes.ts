@@ -6,6 +6,7 @@ interface ProbeTarget {
   url: string;
   method?: 'GET' | 'HEAD';
   headers?: Record<string, string>;
+  timeoutMs?: number;
 }
 
 export interface UpstreamProbeResult {
@@ -75,13 +76,29 @@ export const UPSTREAM_PROBES: readonly ProbeTarget[] = [
   },
   {
     id: 'epa-airnow',
-    url: 'https://services.arcgis.com/cJ9YHowT8TU7DUyn/arcgis/rest/services/Air_Now_Monitor_Data_Public/FeatureServer/0/query?where=1%3D1&returnCountOnly=true&f=json',
+    url: 'https://services.arcgis.com/cJ9YHowT8TU7DUyn/arcgis/rest/services/Air_Now_Monitor_Data_Public/FeatureServer/0?f=json',
     method: 'GET',
+    timeoutMs: 12_000,
   },
   {
     id: 'noaa-wpc-fronts',
     url: 'https://mapservices.weather.noaa.gov/vector/rest/services/outlooks/natl_fcst_wx_chart/MapServer/0/query?where=1%3D1&returnCountOnly=true&f=json',
     method: 'GET',
+  },
+  {
+    id: 'noaa-ndfd-snow',
+    url: 'https://services9.arcgis.com/RHVPKKiFTONKtxq3/arcgis/rest/services/NDFD_SnowFall_v1/FeatureServer/2?f=json',
+    method: 'GET',
+  },
+  {
+    id: 'noaa-ndfd-ice',
+    url: 'https://services9.arcgis.com/RHVPKKiFTONKtxq3/arcgis/rest/services/NDFD_Ice_v1/FeatureServer/2?f=json',
+    method: 'GET',
+  },
+  {
+    id: 'noaa-wpc-qpf',
+    url: 'https://mapservices.weather.noaa.gov/vector/rest/services/precip/wpc_qpf/MapServer?f=json',
+    method: 'HEAD',
   },
   {
     id: 'awc-metars',
@@ -113,7 +130,7 @@ export const UPSTREAM_PROBES: readonly ProbeTarget[] = [
 async function probeSingleUpstream(probe: ProbeTarget): Promise<UpstreamProbeResult> {
   const t0 = Date.now();
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 7500);
+  const timer = setTimeout(() => ctrl.abort(), probe.timeoutMs ?? 10_000);
   try {
     const res = await fetch(probe.url, {
       method: probe.method ?? 'HEAD',
