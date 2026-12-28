@@ -1,3 +1,4 @@
+import { useMemo, useState } from 'react';
 import { ChevronDown, CloudRain, Loader2, Snowflake, Sparkles } from 'lucide-react';
 import {
   ENSEMBLE_MODEL_SPECS,
@@ -6,7 +7,7 @@ import {
   type EnsembleModelSpec,
   type SelectedModelDayStats,
 } from '../../providers/aiEnsemble';
-import { describeWmoCode } from '../../providers/weather';
+import { describeWmoCode, groupHourlyByDate } from '../../providers/weather';
 import { handleRadioGroupKeyDown } from '../../utils/a11y';
 import type {
   AiEnsembleDay,
@@ -14,11 +15,14 @@ import type {
   DailyForecastPoint,
   EnsembleModelDaySummary,
   EnsembleModelFilter,
+  HourlyForecastPoint,
   NwsForecastPeriod,
   PointWeather,
   UnitPreferences,
 } from '../../types/radar';
+import { HourlyDetailCard, InteractiveHourlyBars } from './HourlyDetailCard';
 import {
+  computePeakHourInfo,
   fmtLiquid,
   fmtSnow,
   fmtTemp,
@@ -34,6 +38,8 @@ interface LocationEnsembleTabProps {
   ensemble: AiEnsembleForecast | null;
   ensembleLoading: boolean;
   ensembleFailed: boolean;
+  extendedHourly: HourlyForecastPoint[] | null;
+  extendedHourlyLoading: boolean;
   modelFilter: EnsembleModelFilter;
   onChangeModelFilter: (filter: EnsembleModelFilter) => void;
   tenDayRange: TenDayRange;
@@ -130,18 +136,104 @@ function EnsembleModelCompareList(props: {
   );
 }
 
+function DayHourlyDrilldown(props: {
+  dayDate: string;
+  dayIdx: number;
+  dayHeading: string;
+  dayHours: HourlyForecastPoint[];
+  loading: boolean;
+  units: UnitPreferences;
+}) {
+  const { dayDate, dayIdx, dayHeading, dayHours, loading, units } = props;
+  const [selectedState, setSelectedState] = useState<{ date: string; idx: number | null }>({
+    date: dayDate,
+    idx: null,
+  });
+  const selectedIdx = selectedState.date === dayDate ? selectedState.idx : null;
+  const peakInfo = useMemo(() => computePeakHourInfo(dayHours), [dayHours]);
+
+  if (dayIdx >= 7) {
+    return (
+      <p className="day-hourly-note">
+        Hour-by-hour drill-down covers Days 1–7 · 6-model ensemble spread shown below.
+      </p>
+    );
+  }
+  if (loading && dayHours.length === 0) {
+    return (
+      <div className="day-hourly-loading">
+        <Loader2 size={12} className="spin" aria-hidden="true" />
+        <span>Loading hour-by-hour forecast for {dayHeading}…</span>
+      </div>
+    );
+  }
+  if (dayHours.length === 0) return null;
+
+  const selectedHour =
+    selectedIdx !== null && selectedIdx >= 0 && selectedIdx < dayHours.length
+      ? dayHours[selectedIdx]
+      : null;
+
+  return (
+    <div className="day-hourly-block">
+      <div className="day-hourly-head">
+        <span className="day-hourly-lbl">Hour-by-Hour ({dayHeading})</span>
+        <span className="day-hourly-sub">Tap any hour</span>
+      </div>
+      <InteractiveHourlyBars
+        hours={dayHours}
+        selectedIdx={selectedIdx}
+        peakIdx={peakInfo?.idx ?? -1}
+        units={units}
+        ariaLabel={`Hourly forecast for ${dayHeading}`}
+        showNowAtZero={false}
+        compact
+        onSelectHour={(idx) =>
+          setSelectedState({ date: dayDate, idx: selectedIdx === idx ? null : idx })
+        }
+      />
+      {selectedHour && (
+        <HourlyDetailCard
+          hour={selectedHour}
+          dayPrefix={dayHeading}
+          units={units}
+          onClose={() => setSelectedState({ date: dayDate, idx: null })}
+        />
+      )}
+    </div>
+  );
+}
+
 function EnsembleDayDetail(props: {
   day: DailyForecastPoint;
+  dayIdx: number;
   ai: AiEnsembleDay | undefined;
   sel: SelectedModelDayStats | null;
   splitBadge: AiEnsembleDay['scenario'] | null;
   modelFilter: EnsembleModelFilter;
   shortDay: string;
+  daySub: string;
+  dayHours: HourlyForecastPoint[];
+  extendedHourlyLoading: boolean;
   nwsDayPeriods: NwsForecastPeriod[];
   units: UnitPreferences;
 }) {
-  const { day, ai, sel, splitBadge, modelFilter, shortDay, nwsDayPeriods, units } = props;
+  const {
+    day,
+    dayIdx,
+    ai,
+    sel,
+    splitBadge,
+    modelFilter,
+    shortDay,
+    daySub,
+    dayHours,
+    extendedHourlyLoading,
+    nwsDayPeriods,
+    units,
+  } = props;
   const scenarioText = ai ? formatEnsembleScenarioText(ai, units) : null;
+  const dayHeading = daySub ? `${shortDay}, ${daySub}` : shortDay;
   const availableModels = ai
     ? ENSEMBLE_MODEL_SPECS.map((spec) => ai.models[spec.id]).filter(
         (m): m is EnsembleModelDaySummary => Boolean(m && m.memberCount > 0),
@@ -161,6 +253,15 @@ function EnsembleDayDetail(props: {
           </span>
         )}
       </div>
+
+      <DayHourlyDrilldown
+        dayDate={day.date}
+        dayIdx={dayIdx}
+        dayHeading={dayHeading}
+        dayHours={dayHours}
+        loading={extendedHourlyLoading}
+        units={units}
+      />
 
       {scenarioText && (
         <p className={`ai-scenario-callout ${splitBadge ? `is-${splitBadge.kind}` : ''}`}>
@@ -261,6 +362,8 @@ function EnsembleDayRow(props: {
   tenDayRange: TenDayRange;
   modelFilter: EnsembleModelFilter;
   activeModelSpec: EnsembleModelSpec | null;
+  dayHours: HourlyForecastPoint[];
+  extendedHourlyLoading: boolean;
   nwsDayPeriods: NwsForecastPeriod[];
   units: UnitPreferences;
   onToggleDay: () => void;
@@ -273,6 +376,8 @@ function EnsembleDayRow(props: {
     tenDayRange,
     modelFilter,
     activeModelSpec,
+    dayHours,
+    extendedHourlyLoading,
     nwsDayPeriods,
     units,
     onToggleDay,
@@ -374,11 +479,15 @@ function EnsembleDayRow(props: {
       {isOpen && (
         <EnsembleDayDetail
           day={day}
+          dayIdx={idx}
           ai={ai}
           sel={sel}
           splitBadge={splitBadge}
           modelFilter={modelFilter}
           shortDay={short}
+          daySub={sub}
+          dayHours={dayHours}
+          extendedHourlyLoading={extendedHourlyLoading}
           nwsDayPeriods={nwsDayPeriods}
           units={units}
         />
@@ -543,6 +652,8 @@ export function LocationEnsembleTab(props: LocationEnsembleTabProps) {
     ensemble,
     ensembleLoading,
     ensembleFailed,
+    extendedHourly,
+    extendedHourlyLoading,
     modelFilter,
     onChangeModelFilter,
     tenDayRange,
@@ -552,6 +663,11 @@ export function LocationEnsembleTab(props: LocationEnsembleTabProps) {
 
   const activeModelSpec =
     modelFilter === 'all' ? null : (ENSEMBLE_MODEL_SPECS.find((m) => m.id === modelFilter) ?? null);
+
+  const hourlyByDate = useMemo(
+    () => groupHourlyByDate(extendedHourly ?? weather.hourly),
+    [extendedHourly, weather.hourly],
+  );
 
   return (
     <div className="drawer-tab-content">
@@ -576,6 +692,8 @@ export function LocationEnsembleTab(props: LocationEnsembleTabProps) {
               tenDayRange={tenDayRange}
               modelFilter={modelFilter}
               activeModelSpec={activeModelSpec}
+              dayHours={hourlyByDate.get(day.date) ?? []}
+              extendedHourlyLoading={extendedHourlyLoading}
               nwsDayPeriods={matchNwsPeriodsForDate(weather.nwsPeriods, day.date)}
               units={units}
               onToggleDay={() => onToggleDay(day.date)}

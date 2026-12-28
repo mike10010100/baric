@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { clearRegisteredLazyCaches } from '../src/providers/lazyCacheRegistry';
 import {
   clearOpenMeteoCooldowns,
   isOpenMeteoCoolingDown,
@@ -14,7 +15,10 @@ import {
 import {
   compassFromDeg,
   describeWmoCode,
+  fetchExtendedHourlyForecast,
   fetchPointWeather,
+  getCachedExtendedHourly,
+  groupHourlyByDate,
   searchLocations,
 } from '../src/providers/weather';
 import type {
@@ -1080,5 +1084,86 @@ describe('tripCorridor — route fetching, sampling, fallback, hazard classifica
     );
     expect(extendedEval.isExtendedHorizon).toBe(true);
     expect(extendedEval.recommendation?.bestOffsetHours).toBe(18);
+  });
+
+  it('fetches, caches, groups, and throttles 7-day extended surface hourly forecasts cleanly', async () => {
+    clearRegisteredLazyCaches();
+    clearOpenMeteoCooldowns();
+
+    expect(getCachedExtendedHourly(Number.NaN, -75)).toBeNull();
+    expect(await fetchExtendedHourlyForecast(99, -75)).toBeNull();
+
+    const times = Array.from({ length: 48 }, (_, h) => {
+      const dt = new Date(Date.UTC(2026, 11, 28, h, 0, 0));
+      return dt.toISOString().slice(0, 16);
+    });
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          hourly: {
+            time: times,
+            temperature_2m: times.map((_, i) => -2 + (i % 6)),
+            apparent_temperature: times.map((_, i) => -6 + (i % 6)),
+            dew_point_2m: times.map(() => -4),
+            relative_humidity_2m: times.map(() => 84),
+            precipitation_probability: times.map((_, i) => (i === 12 ? 90 : 20)),
+            precipitation: times.map((_, i) => (i === 12 ? 3.2 : 0)),
+            snowfall: times.map((_, i) => (i === 12 ? 2.5 : 0)),
+            weather_code: times.map((_, i) => (i === 12 ? 73 : 3)),
+            wind_speed_10m: times.map(() => 22),
+            wind_direction_10m: times.map(() => 310),
+            wind_gusts_10m: times.map(() => 38),
+            pressure_msl: times.map(() => 1009.4),
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    // Concurrent calls deduplicate to a single upstream fetch
+    const [a, b] = await Promise.all([
+      fetchExtendedHourlyForecast(43.82, -75.65),
+      fetchExtendedHourlyForecast(43.82, -75.65),
+    ]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(a).toHaveLength(48);
+    expect(b).toEqual(a);
+    expect(a?.[12]).toMatchObject({
+      tempC: -2,
+      apparentTempC: -6,
+      humidityPct: 84,
+      precipProb: 90,
+      precipMm: 3.2,
+      snowfallCm: 2.5,
+      weatherCode: 73,
+      windSpeedKmh: 22,
+      windDirectionDeg: 310,
+      windGustKmh: 38,
+      pressureHpa: 1009.4,
+    });
+
+    // Cached hit returns immediately without refetching
+    expect(getCachedExtendedHourly(43.82, -75.65)).toHaveLength(48);
+    expect(await fetchExtendedHourlyForecast(43.82, -75.65)).toHaveLength(48);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Grouping splits cleanly by YYYY-MM-DD
+    const grouped = groupHourlyByDate(a ?? []);
+    expect(grouped.get('2026-12-28')).toHaveLength(24);
+    expect(grouped.get('2026-12-29')).toHaveLength(24);
+
+    // Cache clearer wipes cache; 429 records Open-Meteo cooldown
+    clearRegisteredLazyCaches();
+    expect(getCachedExtendedHourly(43.82, -75.65)).toBeNull();
+    fetchMock.mockResolvedValueOnce(
+      new Response('Too many requests', { status: 429, headers: { 'Retry-After': '30' } }),
+    );
+    expect(await fetchExtendedHourlyForecast(43.82, -75.65)).toBeNull();
+    expect(isOpenMeteoCoolingDown('forecast')).toBe(true);
+    // Subsequent call during cooldown skips network
+    expect(await fetchExtendedHourlyForecast(43.82, -75.65)).toBeNull();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    clearOpenMeteoCooldowns();
   });
 });

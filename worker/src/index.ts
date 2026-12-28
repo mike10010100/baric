@@ -66,7 +66,7 @@ export interface WorkerCtxLike {
   waitUntil(promise: Promise<unknown>): void;
 }
 
-const WORKER_VERSION = '1.4.0';
+const WORKER_VERSION = '1.4.1';
 const MAX_SUBSCRIBE_BODY_BYTES = 16_384;
 const MAX_UNSUBSCRIBE_BODY_BYTES = 2_048;
 const MAX_TEST_BODY_BYTES = 4_096;

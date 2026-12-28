@@ -2,7 +2,7 @@
 
 Zero-dependency TypeScript backend powering:
 1. **Closed-App Web Push (RFC 8291 `aes128gcm` + RFC 8292 VAPID `ES256`)** via Web Crypto (`src/webpush.ts`) for iOS 16.4+ Home Screen PWAs, Android PWAs, and Desktop browsers.
-2. **Autonomous Failure Detection & Cloudflare Workers Observability** (opt-outable zero-PII client error beacons + 15-minute synthetic health checks across 16 upstreams: NOAA OpenGeo, IEM, Unidata NEXRAD Level III S3, RealEarth, EUMETSAT MTG-I1 Lightning, NWS, Open-Meteo, Open-Meteo Marine, Open-Meteo Air Quality, EPA AirNow, NOAA WPC Fronts, AWC METARs, NOAA NHC Tropical, EOX, USGS, and NASA GIBS).
+2. **Autonomous Failure Detection & Cloudflare Workers Observability** (opt-outable zero-PII client error beacons + 15-minute synthetic health checks across 19 upstreams: NOAA OpenGeo, IEM, Unidata NEXRAD Level III S3, RealEarth, EUMETSAT MTG-I1 Lightning, NWS, Open-Meteo, Open-Meteo Marine, Open-Meteo Air Quality, EPA AirNow, NOAA WPC Fronts, NOAA NDFD Snow/Ice, NOAA WPC QPF, AWC METARs, NOAA NHC Tropical, EOX, USGS, and NASA GIBS).
 3. **Edge-Cached Live NOAA NDBC Buoy & Great Lakes C-MAN Feed (`GET /v1/buoys`)** parsing `latest_obs.txt` with a strict `512 KB` stream cap and 5-minute Cloudflare Edge Cache (`caches.default`) for browser CORS access with zero hammering of NOAA.
 4. **Instant Local Cloudflare Tunnel Failover** (`local-server.mjs`) running the exact same compiled Worker bundle on Node.js 22+ `node:sqlite` if traffic ever outgrows Cloudflare's Free Plan.
 
@@ -19,7 +19,7 @@ Zero-dependency TypeScript backend powering:
   - `client_error_agg` — fingerprint-deduplicated zero-PII client error counts and timestamps (pruned hourly after 30 days).
 - **Schedule (`*/5 * * * *`):**
   - Runs 5-minute spatially-grouped alert checks (1 global US NWS `alert,update` fetch covering both polygons and county/zone-only warnings with VTEC escalation detection, optional Canada ECCC active warning/watch fetch, plus deduplicated `0.1°` / ~10 km Open-Meteo 15-minute grid checks for rain/snow onset, gusts, and freeze).
-  - Runs 15-minute synthetic upstream health probes across 16 feeds (`noaa-opengeo`, `iem-nexrad`, `unidata-level3-nst`, `realearth-ssec`, `eumetsat-mtg-li`, `nws-alerts`, `open-meteo`, `open-meteo-marine`, `open-meteo-aq`, `epa-airnow`, `noaa-wpc-fronts`, `awc-metars`, `noaa-nhc-tropical`, `eox-sentinel2`, `usgs-imagery`, `nasa-gibs`).
+  - Runs 15-minute synthetic upstream health probes across 19 feeds (`noaa-opengeo`, `iem-nexrad`, `unidata-level3-nst`, `realearth-ssec`, `eumetsat-mtg-li`, `nws-alerts`, `open-meteo`, `open-meteo-marine`, `open-meteo-aq`, `epa-airnow`, `noaa-wpc-fronts`, `noaa-ndfd-snow`, `noaa-ndfd-ice`, `noaa-wpc-qpf`, `awc-metars`, `noaa-nhc-tropical`, `eox-sentinel2`, `usgs-imagery`, `nasa-gibs`).
   - Prunes `client_error_agg` entries older than 30 days hourly. Each scheduled job runs in its own isolated `try/catch` block so partial failures never stall sibling jobs.
 - **Observability:** Workers Logs (100% structured JSON), Traces (20% sampling), and Real-Time Issues enabled in `cloudflare.config.ts`.
 

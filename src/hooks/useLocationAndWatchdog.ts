@@ -87,7 +87,12 @@ function isValidCoords(lat: number, lon: number): boolean {
 
 function persistUserLocation(loc: { lat: number; lon: number }): void {
   try {
-    localStorage.setItem(LOCATION_KEY, JSON.stringify(loc));
+    // Store neighborhood-level (~1.1 km) rounded coordinates rather than raw GPS precision
+    const coarse = {
+      lat: Math.round(loc.lat * 100) / 100,
+      lon: Math.round(loc.lon * 100) / 100,
+    };
+    localStorage.setItem(LOCATION_KEY, JSON.stringify(coarse));
   } catch {
     // Ignore storage errors
   }

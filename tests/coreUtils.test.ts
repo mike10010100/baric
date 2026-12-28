@@ -152,6 +152,22 @@ describe('fetchWithTimeout, isAbortError & safeParseJson', () => {
     expect(resNoTimeout.ok).toBe(true);
     const resNanTimeout = await fetchWithTimeout('https://example.com/c', {}, Number.NaN);
     expect(resNanTimeout.ok).toBe(true);
+    // Localhost HTTP permitted for dev/preview
+    const resLocal = await fetchWithTimeout('http://127.0.0.1:4179/health', {}, 2_000);
+    expect(resLocal.ok).toBe(true);
+
+    // Disallowed schemes, non-local plaintext HTTP, and embedded credentials are rejected before calling fetch
+    const callsBefore = fetchMock.mock.calls.length;
+    await expect(fetchWithTimeout('javascript:alert(1)')).rejects.toThrow(
+      /Disallowed fetch protocol/i,
+    );
+    await expect(fetchWithTimeout('http://example.com/insecure')).rejects.toThrow(
+      /Disallowed fetch protocol/i,
+    );
+    await expect(fetchWithTimeout('https://user:pass@example.com/secret')).rejects.toThrow(
+      /Credentials in fetch URL/i,
+    );
+    expect(fetchMock.mock.calls.length).toBe(callsBefore);
   });
 
   it('rejects with TimeoutError when timeout expires (including converting fetch AbortError)', async () => {

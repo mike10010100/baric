@@ -9,6 +9,24 @@ export function isAbortError(err: unknown): boolean {
   return name === 'AbortError';
 }
 
+function parseSafeFetchUrl(rawUrl: string): URL {
+  const base =
+    typeof location !== 'undefined' && typeof location.href === 'string'
+      ? location.href
+      : 'https://baric.app/';
+  const parsed = new URL(rawUrl, base);
+  if (parsed.username || parsed.password) {
+    throw new TypeError('Credentials in fetch URL are not allowed');
+  }
+  const isLocalHttp =
+    parsed.protocol === 'http:' &&
+    (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1');
+  if (parsed.protocol !== 'https:' && !isLocalHttp) {
+    throw new TypeError(`Disallowed fetch protocol: ${parsed.protocol}`);
+  }
+  return parsed;
+}
+
 /**
  * Performs `fetch` with a hard timeout that composes cleanly with an optional
  * caller-supplied `AbortSignal`, guaranteeing zero leaked timers or abort listeners.
@@ -25,6 +43,13 @@ export function fetchWithTimeout(
         ? externalSignal.reason
         : new DOMException('The operation was aborted.', 'AbortError');
     return Promise.reject(reason);
+  }
+
+  let safeUrl: URL;
+  try {
+    safeUrl = parseSafeFetchUrl(url);
+  } catch (err) {
+    return Promise.reject(err);
   }
 
   const ctrl = new AbortController();
@@ -50,7 +75,7 @@ export function fetchWithTimeout(
 
   externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
 
-  return fetch(url, { ...init, signal: ctrl.signal })
+  return fetch(safeUrl.href, { ...init, signal: ctrl.signal })
     .catch((err) => {
       if (timedOut && err instanceof Error && err.name === 'AbortError') {
         throw new DOMException(
