@@ -298,20 +298,39 @@ export class GpuSatelliteLayer implements maplibregl.CustomLayerInterface {
   private playhead = 0;
   private lastTerrainPlayheadBucket = -1;
   private interacting = false;
+  private dirtyWhileInteracting = false;
   private lastViewportSig = '';
+  private lastConfigSig = '';
+  private uniqueObsMemo: { sig: string; list: SatFrameRef[] } | null = null;
+
+  private markTileArrived(): void {
+    if (this.interacting) {
+      this.dirtyWhileInteracting = true;
+      return;
+    }
+    this.terrainTileRevision++;
+    this.map?.triggerRepaint();
+  }
 
   setConfig(next: GpuSatelliteConfig): void {
+    const maxIdx = Math.max(0, next.frames.length - 1);
+    const opacityScale = next.opacityScale ?? 1;
+    const sig = `${next.mode}|${next.theme}|${next.isPlaying}|${next.refreshBucket}|${opacityScale.toFixed(3)}|${next.frames.length}|${next.frames[0]?.id ?? ''}|${next.frames[maxIdx]?.id ?? ''}`;
+    if (sig === this.lastConfigSig) return;
+    this.lastConfigSig = sig;
+
     const modeChanged =
       next.mode !== this.config.mode ||
       next.theme !== this.config.theme ||
       next.refreshBucket !== this.config.refreshBucket;
+    const opacityChanged = opacityScale !== (this.config.opacityScale ?? 1);
     this.config = next;
 
     if (next.mode !== 'off') {
       void ensureSatelliteCatalog(modeChanged && next.refreshBucket !== 0);
     }
-    if (modeChanged) {
-      bumpSatelliteFetchGeneration();
+    if (modeChanged || opacityChanged) {
+      if (modeChanged) bumpSatelliteFetchGeneration();
       this.terrainTileRevision++;
     }
     this.map?.triggerRepaint();
@@ -342,6 +361,10 @@ export class GpuSatelliteLayer implements maplibregl.CustomLayerInterface {
     if (this.interacting === interacting) return;
     this.interacting = interacting;
     if (!interacting && this.config.mode !== 'off') {
+      if (this.dirtyWhileInteracting) {
+        this.dirtyWhileInteracting = false;
+        this.terrainTileRevision++;
+      }
       this.map?.triggerRepaint();
     }
   }
@@ -451,6 +474,8 @@ export class GpuSatelliteLayer implements maplibregl.CustomLayerInterface {
     this.map = map;
     this.gl = gl;
     this.lastViewportSig = '';
+    this.lastConfigSig = '';
+    this.dirtyWhileInteracting = false;
 
     if (!gl.isContextLost()) {
       withSavedSetupGlState(gl, () => {
@@ -677,10 +702,7 @@ export class GpuSatelliteLayer implements maplibregl.CustomLayerInterface {
       x,
       y,
       priority,
-      () => {
-        this.terrainTileRevision++;
-        this.map?.triggerRepaint();
-      },
+      () => this.markTileArrived(),
     );
 
     // Fallback 1: Sibling timestamp already cached at the same (z, x, y)
@@ -790,9 +812,14 @@ export class GpuSatelliteLayer implements maplibregl.CustomLayerInterface {
   }
 
   private getUniqueObservedFrames(): SatFrameRef[] {
+    const { frames, refreshBucket } = this.config;
+    const lastIdx = Math.max(0, frames.length - 1);
+    const sig = `${refreshBucket}|${frames.length}|${frames[0]?.id ?? ''}|${frames[lastIdx]?.id ?? ''}`;
+    if (this.uniqueObsMemo && this.uniqueObsMemo.sig === sig) {
+      return this.uniqueObsMemo.list;
+    }
     const out: SatFrameRef[] = [];
     const seen = new Set<string>();
-    const { frames } = this.config;
     for (let i = frames.length - 1; i >= 0; i--) {
       if (frames[i].kind !== 'observed') continue;
       const ref = this.resolveSatFrame(i);
@@ -801,6 +828,7 @@ export class GpuSatelliteLayer implements maplibregl.CustomLayerInterface {
         out.push(ref);
       }
     }
+    this.uniqueObsMemo = { sig, list: out };
     return out;
   }
 
@@ -813,6 +841,7 @@ export class GpuSatelliteLayer implements maplibregl.CustomLayerInterface {
     xMax: number,
     yMin: number,
     yMax: number,
+    allowPrewarm = true,
   ): void {
     const cfg = this.config;
     if (cfg.mode === 'off' || !this.emptyTex) return;
@@ -924,7 +953,7 @@ export class GpuSatelliteLayer implements maplibregl.CustomLayerInterface {
     }
 
     // Polite background pre-warming of remaining unique observed loop frames once active frame is cached
-    if (!this.interacting && uniqueObs.length > 1) {
+    if (allowPrewarm && !this.interacting && uniqueObs.length > 1) {
       let activeCached = true;
       for (let y = yMin; y <= yMax && activeCached; y++) {
         for (let xRaw = xMin; xRaw <= xMax; xRaw++) {
@@ -959,10 +988,7 @@ export class GpuSatelliteLayer implements maplibregl.CustomLayerInterface {
                   pxW,
                   py,
                   2,
-                  () => {
-                    this.terrainTileRevision++;
-                    this.map?.triggerRepaint();
-                  },
+                  () => this.markTileArrived(),
                 );
               }
             }
@@ -1105,7 +1131,7 @@ export class GpuSatelliteLayer implements maplibregl.CustomLayerInterface {
         gl.vertexAttribPointer(bundle.aUv, 2, gl.FLOAT, false, 0, 0);
       }
 
-      this.drawTileRange(gl, bundle, 6, sz, sxMin, sxMax, syMin, syMax);
+      this.drawTileRange(gl, bundle, 6, sz, sxMin, sxMax, syMin, syMax, false);
 
       if (!bundle.vao && bundle.aUv >= 0) {
         gl.disableVertexAttribArray(bundle.aUv);

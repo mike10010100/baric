@@ -1377,4 +1377,74 @@ test.describe('Trip Corridor, Nerd Dock & Measure journeys', () => {
 
     await errors.assertZeroErrors();
   });
+
+  test('Journey 8: Map + / − zoom buttons, keyboard zoom shortcuts, and trackpad ctrl+wheel pinch', async ({
+    page,
+  }) => {
+    const errors = await installRuntimeErrorGuard(page);
+    await installJourneyMocks(page);
+
+    await page.goto('/#map=6.00/42.360/-71.059', { waitUntil: 'domcontentloaded' });
+    await waitForMapReady(page);
+
+    const readHashZoom = () =>
+      page.evaluate(() => {
+        const m = window.location.hash.match(/map=([0-9.]+)\//);
+        return m ? Number(m[1]) : Number.NaN;
+      });
+
+    const zoomGroup = page.getByRole('group', { name: 'Map zoom controls' });
+    await expect(zoomGroup).toBeVisible();
+    const zoomInBtn = zoomGroup.getByRole('button', { name: 'Zoom in' });
+    const zoomOutBtn = zoomGroup.getByRole('button', { name: 'Zoom out' });
+    await expect(zoomInBtn).toBeVisible();
+    await expect(zoomOutBtn).toBeVisible();
+
+    // Two rapid clicks on "+" accumulate cleanly to ~z=8
+    await zoomInBtn.click();
+    await zoomInBtn.click();
+    await expect.poll(readHashZoom, { timeout: 5_000 }).toBeGreaterThanOrEqual(7.6);
+
+    // One click on "−" steps back down by ~1 zoom level
+    await zoomOutBtn.click();
+    await expect.poll(readHashZoom, { timeout: 5_000 }).toBeLessThanOrEqual(7.3);
+
+    // Keyboard shortcuts "+" and "-" work when focus is not inside map canvas or inputs
+    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+    const beforeKbd = await readHashZoom();
+    await page.keyboard.press('=');
+    await expect.poll(readHashZoom, { timeout: 5_000 }).toBeGreaterThan(beforeKbd + 0.6);
+
+    const afterPlus = await readHashZoom();
+    await page.keyboard.press('-');
+    await expect.poll(readHashZoom, { timeout: 5_000 }).toBeLessThan(afterPlus - 0.6);
+
+    // Trackpad ctrlKey pinch-out (12 events @ deltaY=+6, 40ms cadence — previously misclassified as
+    // slow mouse wheel and stuck at ~-0.11 zoom delta!) must now zoom out smoothly by >= 0.7 levels
+    const beforePinch = await readHashZoom();
+    await page.evaluate(async () => {
+      const canvas = document.querySelector('canvas.maplibregl-canvas');
+      if (!canvas) throw new Error('Map canvas missing');
+      const r = canvas.getBoundingClientRect();
+      const cx = r.left + r.width / 2;
+      const cy = r.top + r.height / 2;
+      for (let i = 0; i < 12; i++) {
+        canvas.dispatchEvent(
+          new WheelEvent('wheel', {
+            bubbles: true,
+            cancelable: true,
+            clientX: cx,
+            clientY: cy,
+            deltaY: 6,
+            deltaMode: 0,
+            ctrlKey: true,
+          }),
+        );
+        await new Promise((resolve) => setTimeout(resolve, 40));
+      }
+    });
+    await expect.poll(readHashZoom, { timeout: 5_000 }).toBeLessThan(beforePinch - 0.7);
+
+    await errors.assertZeroErrors();
+  });
 });

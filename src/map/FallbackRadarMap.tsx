@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Minus, Plus, Route, Ruler, ShieldCheck, Video, X } from 'lucide-react';
+import { Route, Ruler, ShieldCheck, Video, X } from 'lucide-react';
 import {
   fetchRainViewerFrames,
   needsRainViewerManifest,
@@ -20,7 +20,12 @@ import type {
   TripWaypointForecast,
   WeatherAlertFeature,
 } from '../types/radar';
-import type { CameraCommand } from './RadarMap';
+import type { CameraCommand, ZoomCommand } from './RadarMap';
+import { MapZoomControls } from './MapZoomControls';
+import {
+  attachFallbackWheelAndGestureZoom,
+  computeTwoPointerMetrics,
+} from './fallbackZoomGestures';
 
 export interface FallbackRadarMapProps {
   theme: ResolvedTheme;
@@ -58,6 +63,7 @@ export interface FallbackRadarMapProps {
   clipOpen?: boolean;
   onToggleClipOpen?: () => void;
   cameraCommand: CameraCommand | null;
+  zoomCommand?: ZoomCommand | null;
   onMapClick: (lat: number, lon: number) => void;
   onSelectAlert: (alert: WeatherAlertFeature) => void;
   onFrameReadinessChange: (readyIndices: number[]) => void;
@@ -279,6 +285,34 @@ function geometryToSvgPath(
   return '';
 }
 
+function safeReleasePointerCapture(el: HTMLDivElement | null, pointerId: number): void {
+  try {
+    if (el?.hasPointerCapture?.(pointerId)) {
+      el.releasePointerCapture(pointerId);
+    }
+  } catch {
+    // Ignore if capture was already released
+  }
+}
+
+function computePinchStep(
+  pointers: Map<number, { x: number; y: number }>,
+  prevDist: number | null,
+  rect: DOMRect | undefined,
+): { nextDist: number; delta: number; focalPx: { x: number; y: number } } | null {
+  const metrics = computeTwoPointerMetrics(pointers);
+  if (!metrics) return null;
+  if (!prevDist || prevDist <= 8 || metrics.dist <= 8 || !rect) {
+    return { nextDist: metrics.dist, delta: 0, focalPx: { x: 0, y: 0 } };
+  }
+  const ratio = Math.max(0.65, Math.min(1.55, metrics.dist / prevDist));
+  return {
+    nextDist: metrics.dist,
+    delta: Math.log2(ratio),
+    focalPx: { x: metrics.midX - rect.left, y: metrics.midY - rect.top },
+  };
+}
+
 /**
  * Zero-WebGL, zero-canvas-readback interactive 2D radar fallback for browsers where
  * WebGL2 is disabled or unavailable (LibreWolf, Mullvad, Tor, hardened Firefox with
@@ -324,6 +358,7 @@ export default function FallbackRadarMap(props: FallbackRadarMapProps) {
     clipOpen,
     onToggleClipOpen,
     cameraCommand,
+    zoomCommand,
     onMapClick,
     onSelectAlert,
     onFrameReadinessChange,
@@ -350,6 +385,12 @@ export default function FallbackRadarMap(props: FallbackRadarMapProps) {
   const centerRef = useRef(center);
   const zoomRef = useRef(zoom);
   const activeIdxRef = useRef(activeFrameIndex);
+  const adjustZoomRef = useRef<(delta: number, focalPx?: { x: number; y: number }) => void>(
+    () => {},
+  );
+  const activeTouchPointersRef = useRef(new Map<number, { x: number; y: number }>());
+  const pinchDistRef = useRef<number | null>(null);
+  const lastZoomCmdNonceRef = useRef<number | null>(null);
   useEffect(() => {
     centerRef.current = center;
     zoomRef.current = zoom;
@@ -569,7 +610,7 @@ export default function FallbackRadarMap(props: FallbackRadarMapProps) {
 
   const adjustZoomAround = (delta: number, focalPx?: { x: number; y: number }) => {
     const curZ = zoomRef.current;
-    const nextZ = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, Number((curZ + delta).toFixed(2))));
+    const nextZ = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, Number((curZ + delta).toFixed(3))));
     if (nextZ === curZ) return;
     let nextCenter = centerRef.current;
     if (focalPx) {
@@ -590,6 +631,25 @@ export default function FallbackRadarMap(props: FallbackRadarMapProps) {
     setZoom(nextZ);
     emitCamera(nextCenter, nextZ);
   };
+  useEffect(() => {
+    adjustZoomRef.current = adjustZoomAround;
+  });
+
+  useEffect(() => {
+    const el = stageRef.current;
+    if (!el) return undefined;
+    return attachFallbackWheelAndGestureZoom(
+      el,
+      (delta, focalPx) => adjustZoomRef.current(delta, focalPx),
+      () => activeTouchPointersRef.current.size > 0,
+    );
+  }, []);
+
+  useEffect(() => {
+    if (!zoomCommand || zoomCommand.nonce === lastZoomCmdNonceRef.current) return;
+    lastZoomCmdNonceRef.current = zoomCommand.nonce;
+    adjustZoomRef.current(zoomCommand.delta);
+  }, [zoomCommand]);
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0 && e.pointerType === 'mouse') return;
@@ -599,6 +659,15 @@ export default function FallbackRadarMap(props: FallbackRadarMapProps) {
       el?.setPointerCapture?.(e.pointerId);
     } catch {
       // Non-fatal on synthetic or already-released pointer IDs in Firefox
+    }
+    if (e.pointerType !== 'mouse') {
+      activeTouchPointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      const metrics = computeTwoPointerMetrics(activeTouchPointersRef.current);
+      if (metrics) {
+        dragRef.current = null;
+        pinchDistRef.current = metrics.dist;
+        return;
+      }
     }
     const curSZ = toSlippyZoom(zoomRef.current);
     dragRef.current = {
@@ -612,8 +681,21 @@ export default function FallbackRadarMap(props: FallbackRadarMapProps) {
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (activeTouchPointersRef.current.has(e.pointerId)) {
+      activeTouchPointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      const step = computePinchStep(
+        activeTouchPointersRef.current,
+        pinchDistRef.current,
+        stageRef.current?.getBoundingClientRect(),
+      );
+      if (step) {
+        pinchDistRef.current = step.nextDist;
+        if (step.delta !== 0) adjustZoomAround(step.delta, step.focalPx);
+        return;
+      }
+    }
     const drag = dragRef.current;
-    if (drag && drag.pointerId === e.pointerId) {
+    if (drag?.pointerId === e.pointerId) {
       const dx = e.clientX - drag.startX;
       const dy = e.clientY - drag.startY;
       if (!drag.moved && Math.hypot(dx, dy) > 5) {
@@ -622,41 +704,21 @@ export default function FallbackRadarMap(props: FallbackRadarMapProps) {
       }
       if (drag.moved) {
         const curSZ = toSlippyZoom(zoomRef.current);
-        const nextCenter: [number, number] = [
+        setCenter([
           worldXToLon(drag.startCenterWx - dx, curSZ),
           worldYToLat(drag.startCenterWy - dy, curSZ),
-        ];
-        setCenter(nextCenter);
+        ]);
       }
       return;
     }
 
     if (measureMode && measurePoints.length === 1 && stageRef.current) {
       const r = stageRef.current.getBoundingClientRect();
-      const pt = unprojectPixel(e.clientX - r.left, e.clientY - r.top);
-      onMeasurePreview?.(pt);
+      onMeasurePreview?.(unprojectPixel(e.clientX - r.left, e.clientY - r.top));
     }
   };
 
-  const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
-    const drag = dragRef.current;
-    if (!drag || drag.pointerId !== e.pointerId) return;
-    dragRef.current = null;
-    try {
-      const el = stageRef.current;
-      if (el?.hasPointerCapture?.(e.pointerId)) {
-        el.releasePointerCapture(e.pointerId);
-      }
-    } catch {
-      // Ignore if capture was not active
-    }
-
-    if (drag.moved) {
-      emitCamera(centerRef.current, zoomRef.current);
-      return;
-    }
-
-    // Clicked cleanly on map -> inspect point or drop measure pin
+  const dispatchStageClick = (e: React.PointerEvent<HTMLDivElement>) => {
     const targetEl = e.target as Element | null;
     if (targetEl?.closest('[data-alert-id]')) return;
     const r = stageRef.current?.getBoundingClientRect();
@@ -671,25 +733,27 @@ export default function FallbackRadarMap(props: FallbackRadarMapProps) {
     }
   };
 
-  const handlePointerCancel = (e: React.PointerEvent<HTMLDivElement>) => {
+  const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    activeTouchPointersRef.current.delete(e.pointerId);
+    if (activeTouchPointersRef.current.size < 2) pinchDistRef.current = null;
     const drag = dragRef.current;
-    if (!drag || drag.pointerId !== e.pointerId) return;
+    if (drag?.pointerId !== e.pointerId) return;
     dragRef.current = null;
-    try {
-      const el = stageRef.current;
-      if (el?.hasPointerCapture?.(e.pointerId)) {
-        el.releasePointerCapture(e.pointerId);
-      }
-    } catch {
-      // Ignore if capture was already released
+    safeReleasePointerCapture(stageRef.current, e.pointerId);
+    if (drag.moved) {
+      emitCamera(centerRef.current, zoomRef.current);
+      return;
     }
+    dispatchStageClick(e);
   };
 
-  const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
-    const r = stageRef.current?.getBoundingClientRect();
-    if (!r) return;
-    const delta = e.deltaY < 0 ? 0.55 : -0.55;
-    adjustZoomAround(delta, { x: e.clientX - r.left, y: e.clientY - r.top });
+  const handlePointerCancel = (e: React.PointerEvent<HTMLDivElement>) => {
+    activeTouchPointersRef.current.delete(e.pointerId);
+    if (activeTouchPointersRef.current.size < 2) pinchDistRef.current = null;
+    const drag = dragRef.current;
+    if (drag?.pointerId !== e.pointerId) return;
+    dragRef.current = null;
+    safeReleasePointerCapture(stageRef.current, e.pointerId);
   };
 
   const handleDoubleClick = (e: React.MouseEvent<HTMLDivElement>) => {
@@ -729,7 +793,6 @@ export default function FallbackRadarMap(props: FallbackRadarMapProps) {
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
         onPointerCancel={handlePointerCancel}
-        onWheel={handleWheel}
         onDoubleClick={handleDoubleClick}
       >
         {/* 1. Basemap raster tiles */}
@@ -1126,28 +1189,8 @@ export default function FallbackRadarMap(props: FallbackRadarMapProps) {
         </div>
       )}
 
-      {/* Bottom-right utility stack (+ / - zoom + Measure ruler) */}
+      {/* Bottom-right utility stack (Clip / Trip / Measure + unified − / + zoom pill) */}
       <div className="canvas-utility-stack">
-        <div className="fallback-zoom-group glass-pill" role="group" aria-label="Map zoom controls">
-          <button
-            type="button"
-            className="fallback-zoom-btn"
-            onClick={() => adjustZoomAround(1)}
-            aria-label="Zoom in"
-            title="Zoom in"
-          >
-            <Plus size={15} aria-hidden="true" />
-          </button>
-          <button
-            type="button"
-            className="fallback-zoom-btn"
-            onClick={() => adjustZoomAround(-1)}
-            aria-label="Zoom out"
-            title="Zoom out"
-          >
-            <Minus size={15} aria-hidden="true" />
-          </button>
-        </div>
         {(onToggleClipOpen || onToggleTripOpen || onToggleMeasureMode) && (
           <div className="canvas-utility-row">
             {onToggleClipOpen && (
@@ -1201,6 +1244,14 @@ export default function FallbackRadarMap(props: FallbackRadarMapProps) {
             )}
           </div>
         )}
+        <div className="canvas-nav-row">
+          <MapZoomControls
+            onZoomIn={() => adjustZoomAround(1)}
+            onZoomOut={() => adjustZoomAround(-1)}
+            atMinZoom={zoom <= MIN_ZOOM + 0.05}
+            atMaxZoom={zoom >= MAX_ZOOM - 0.05}
+          />
+        </div>
       </div>
 
       <div className="fallback-attribution" aria-label="Map attribution">

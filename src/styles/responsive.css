@@ -46,6 +46,15 @@
     background: Highlight;
   }
 
+  .map-zoom-divider {
+    background: ButtonBorder;
+  }
+
+  .map-zoom-btn:disabled {
+    color: GrayText;
+    opacity: 1;
+  }
+
   .search-input:focus,
   button:focus-visible,
   input:focus-visible,
@@ -149,6 +158,13 @@
   .icon-mini-btn {
     min-inline-size: 44px;
     min-block-size: 44px;
+  }
+
+  .map-zoom-btn {
+    min-inline-size: 44px;
+    min-block-size: 44px;
+    width: 44px;
+    height: 44px;
   }
 
   .alert-preset-btn,

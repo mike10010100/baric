@@ -11,6 +11,7 @@ import {
 } from '../nexrad/polarMath';
 import type { Level2ScanRef } from '../nexrad/s3Client';
 import { findRadarAnchorLayer, loadBasemapStyle } from '../map/basemap';
+import { attachTrackpadZoomEnhancer } from '../map/mapZoomController';
 import { apply3DWorldState } from '../map/terrain3d';
 import {
   bindSecondarySyncBus,
@@ -288,6 +289,8 @@ export function SplitRadarPane(props: SplitRadarPaneProps) {
       map.touchPitch.disable();
     }
 
+    const cleanupTrackpadZoom = attachTrackpadZoomEnhancer(map);
+
     const polar = new PolarRadarLayer('baric-polar-l2-split');
     polarRef.current = polar;
     mapRef.current = map;
@@ -401,6 +404,7 @@ export function SplitRadarPane(props: SplitRadarPaneProps) {
     });
 
     return () => {
+      cleanupTrackpadZoom();
       ro.disconnect();
       unbindBus();
       styleReadyRef.current = false;

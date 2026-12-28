@@ -199,6 +199,7 @@ baric/
 | --- | --- |
 | `Space` | Play / pause radar loop (composite or active WSR-88D Level II loop) |
 | `←` / `→` | Step backward / forward one frame |
+| `+` / `−` | Zoom in / zoom out map |
 | `/` | Focus location & radar dome search |
 | `3` | Toggle 3D mode (terrain, buildings & 3D storm heights) |
 | `B` | Cycle basemap (`Vector` → `Satellite` → `Night` → `Live Earth`) |

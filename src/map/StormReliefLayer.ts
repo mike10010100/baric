@@ -676,10 +676,15 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
   private uploadedPalette: PaletteId | null = null;
   private lastSmooth = true;
   private filterDirty = false;
+  private lastConfigSig = '';
 
   setConfig(next: StormReliefConfig): void {
-    const smoothChanged = next.smooth !== this.lastSmooth;
     const maxIdx = Math.max(0, next.frames.length - 1);
+    const sig = `${next.enabled}|${next.estimatedOutsideConus}|${next.terrainExaggeration.toFixed(2)}|${next.compositeMode}|${next.winterPrecip}|${next.palette}|${next.opacity.toFixed(3)}|${next.smooth}|${next.minDbz}|${next.stormBloom}|${next.theme}|${next.isPlaying}|${next.liquidFlow}|${next.frames.length}|${next.frames[0]?.id ?? ''}|${next.frames[maxIdx]?.id ?? ''}`;
+    if (sig === this.lastConfigSig) return;
+    this.lastConfigSig = sig;
+
+    const smoothChanged = next.smooth !== this.lastSmooth;
     this.config = next;
     if (this.playhead > maxIdx) {
       this.playhead = maxIdx;
@@ -705,7 +710,7 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
   }
 
   setPlayhead(playhead: number): void {
-    if (!Number.isFinite(playhead)) return;
+    if (!Number.isFinite(playhead) || Math.abs(playhead - this.playhead) < 0.0005) return;
     this.playhead = playhead;
     if (this.config.enabled) {
       this.map?.triggerRepaint();
@@ -713,6 +718,7 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
   }
 
   setInteracting(active: boolean): void {
+    if (this.interacting === active) return;
     this.interacting = active;
     if (!active && this.config.enabled) {
       this.map?.triggerRepaint();
@@ -824,6 +830,7 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
     this.map = map;
     this.gl = gl;
     this.lastPrewarmSig = '';
+    this.lastConfigSig = '';
 
     if (gl.isContextLost()) return;
 

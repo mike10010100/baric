@@ -66,31 +66,6 @@
   white-space: nowrap;
 }
 
-.fallback-zoom-group {
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-  border-radius: 14px;
-  padding: 2px;
-}
-
-.fallback-zoom-btn {
-  width: 36px;
-  height: 36px;
-  border: 0;
-  border-radius: 10px;
-  background: transparent;
-  color: var(--text);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  cursor: pointer;
-}
-
-.fallback-zoom-btn:hover {
-  background: var(--surface-hover);
-}
-
 .fallback-attribution {
   position: fixed;
   right: calc(10px + env(safe-area-inset-right, 0px));
@@ -157,11 +132,6 @@
     left: calc(10px + env(safe-area-inset-left, 0px));
     bottom: calc(156px + env(safe-area-inset-bottom, 0px));
     font-size: 11px;
-  }
-
-  .fallback-zoom-btn {
-    width: 44px;
-    height: 44px;
   }
 
   .fallback-attribution {

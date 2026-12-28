@@ -46,6 +46,11 @@ export interface CameraCommand {
   bottomSheetPadding?: boolean;
 }
 
+export interface ZoomCommand {
+  delta: number;
+  nonce: number;
+}
+
 export interface RadarMapProps {
   theme: ResolvedTheme;
   basemap: BasemapStyle;
@@ -148,6 +153,7 @@ export interface RadarMapProps {
   onToggleClipOpen?: () => void;
   mapCaptureRef?: MutableRefObject<MapCaptureHandle | null>;
   cameraCommand: CameraCommand | null;
+  zoomCommand?: ZoomCommand | null;
   onMapClick: (lat: number, lon: number) => void;
   onSelectBuoy?: (buoy: BuoyObservation) => void;
   onSelectMetar?: (metar: MetarObservation) => void;
