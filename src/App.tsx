@@ -659,15 +659,17 @@ function PrecipAccumLegendPill({
       >
         {isFcst ? 'Past' : 'Fcst'}
       </button>
-      <button
-        type="button"
-        className={`overlay-pill-mode-btn${snotelEnabled ? ' is-current' : ''}`}
-        onClick={onToggleSnotel}
-        aria-pressed={snotelEnabled}
-        title="Layer official USDA NRCS SNOTEL live snowpack stations on the map"
-      >
-        SNOTEL
-      </button>
+      {!snotelEnabled && (mode === 'snow' || mode === 'snowFcst') && (
+        <button
+          type="button"
+          className="overlay-pill-mode-btn"
+          onClick={onToggleSnotel}
+          aria-pressed={false}
+          title="Layer official USDA NRCS SNOTEL live snowpack stations on the map"
+        >
+          SNOTEL
+        </button>
+      )}
       <button
         type="button"
         className="overlay-pill-close"
