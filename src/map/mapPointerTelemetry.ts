@@ -37,6 +37,8 @@ import {
   STATIONS_GLOW,
   STORM_CELLS_DOT,
   STORM_CELLS_HALO,
+  TRIP_PTS_LABEL,
+  TRIP_PTS_LAYER,
   TROPICAL_EYES_LABEL,
   TROPICAL_EYES_SYMBOL,
   type RadarMapProps,
@@ -129,6 +131,31 @@ function tryHandleMetarClick(
   return true;
 }
 
+function tryHandleTripWaypointClick(
+  map: maplibregl.Map,
+  point: maplibregl.Point,
+  cur: RadarMapProps,
+): boolean {
+  if (
+    !cur.tripOpen ||
+    !cur.tripEvaluation ||
+    !cur.onSelectTripWaypoint ||
+    !map.getLayer(TRIP_PTS_LAYER)
+  ) {
+    return false;
+  }
+  const layers = map.getLayer(TRIP_PTS_LABEL) ? [TRIP_PTS_LAYER, TRIP_PTS_LABEL] : [TRIP_PTS_LAYER];
+  const hit = map.queryRenderedFeatures(point, { layers })[0];
+  const rawIdx = hit?.properties?.wpIndex;
+  const wpIndex = typeof rawIdx === 'number' ? rawIdx : Number(rawIdx);
+  if (!Number.isInteger(wpIndex)) return false;
+  const wp = cur.tripEvaluation.waypoints.find((w) => w.index === wpIndex);
+  if (!wp) return false;
+  cur.onSelectStormCell(null);
+  cur.onSelectTripWaypoint(wp);
+  return true;
+}
+
 function tryHandleTropicalClick(
   map: maplibregl.Map,
   point: maplibregl.Point,
@@ -195,6 +222,7 @@ export function handleMapClickInteraction(
     }
   }
 
+  if (tryHandleTripWaypointClick(map, e.point, cur)) return;
   if (tryHandleTropicalClick(map, e.point, cur)) return;
   if (tryHandleStationOrBuoyClick(map, e.point, cur, buoysById)) return;
   if (metarsById && tryHandleMetarClick(map, e.point, cur, metarsById)) return;
@@ -215,6 +243,9 @@ export function handleMapClickInteraction(
 
 function getInteractiveHoverLayers(map: maplibregl.Map, cur: RadarMapProps): string[] {
   const layers: string[] = [];
+  if (cur.tripOpen && map.getLayer(TRIP_PTS_LAYER)) {
+    layers.push(TRIP_PTS_LAYER);
+  }
   if (cur.overlays.stormTracks && map.getLayer(STORM_CELLS_DOT)) {
     layers.push(STORM_CELLS_DOT, STORM_CELLS_HALO);
   }

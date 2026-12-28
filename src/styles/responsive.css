@@ -916,6 +916,51 @@
     min-block-size: 36px;
   }
 
+  .trip-wp-detail-cta {
+    min-block-size: 38px;
+    font-size: 12px;
+  }
+
+  .trip-collapsed-stack {
+    top: auto;
+    left: calc(10px + env(safe-area-inset-left, 0px));
+    right: calc(10px + env(safe-area-inset-right, 0px));
+    bottom: calc(148px + env(safe-area-inset-bottom, 0px));
+    flex-direction: column;
+    align-items: stretch;
+    max-width: none;
+  }
+
+  .baric-shell:has(.trip-collapsed-stack) .canvas-utility-stack {
+    bottom: calc(214px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .baric-shell:has(.trip-collapsed-stack) .maplibregl-ctrl-bottom-right,
+  .baric-shell:has(.trip-wp-detail-card.is-floating) .canvas-utility-stack {
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  .trip-collapsed-bar {
+    width: 100%;
+    justify-content: space-between;
+    padding: 5px 6px 5px 10px;
+  }
+
+  .trip-collapsed-route {
+    max-width: 132px;
+  }
+
+  .trip-collapsed-btn,
+  .trip-collapsed-icon-btn {
+    min-block-size: 38px;
+    min-inline-size: 38px;
+  }
+
+  .trip-wp-detail-card.is-floating {
+    width: 100%;
+  }
+
   .clip-rec-hud {
     top: 122px;
   }

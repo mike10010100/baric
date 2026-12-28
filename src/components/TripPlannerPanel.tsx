@@ -9,6 +9,7 @@ import {
   Crosshair,
   Loader2,
   LocateFixed,
+  Map as MapIcon,
   Maximize2,
   Navigation,
   Route,
@@ -19,6 +20,7 @@ import {
 import { formatTripDistance, formatTripDuration, TIER_LABEL } from '../providers/tripCorridor';
 import { searchLocations } from '../providers/weather';
 import { formatTempDeg, formatWindSpeedKmh } from '../utils/units';
+import { TripCollapsedBar, TripWaypointDetailCard } from './TripWaypointDetailCard';
 import {
   isForecastAccumMode,
   type ForecastAccumMode,
@@ -37,6 +39,8 @@ export type TripPickSlot = 'origin' | 'destination' | null;
 
 interface TripPlannerPanelProps {
   open: boolean;
+  minimized?: boolean;
+  locationDrawerOpen?: boolean;
   origin: TripEndpoint | null;
   destination: TripEndpoint | null;
   pickingSlot: TripPickSlot;
@@ -54,7 +58,10 @@ interface TripPlannerPanelProps {
   onChangePickingSlot: (slot: TripPickSlot) => void;
   onChangeDepartOffsetHours: (hours: number) => void;
   onSelectWaypoint: (wp: TripWaypointForecast) => void;
+  onClearActiveWaypoint?: () => void;
   onInspectWaypointWeather: (wp: TripWaypointForecast) => void;
+  onMinimize?: () => void;
+  onRestore?: () => void;
   onFitRoute: () => void;
   onOpenAlert: (alert: WeatherAlertFeature) => void;
   onClose: () => void;
@@ -115,6 +122,8 @@ function fmtDepartBadge(offsetHours: number, departMs: number): string {
 export function TripPlannerPanel(props: TripPlannerPanelProps) {
   const {
     open,
+    minimized = false,
+    locationDrawerOpen = false,
     origin,
     destination,
     pickingSlot,
@@ -132,7 +141,10 @@ export function TripPlannerPanel(props: TripPlannerPanelProps) {
     onChangePickingSlot,
     onChangeDepartOffsetHours,
     onSelectWaypoint,
+    onClearActiveWaypoint,
     onInspectWaypointWeather,
+    onMinimize,
+    onRestore,
     onFitRoute,
     onOpenAlert,
     onClose,
@@ -205,6 +217,31 @@ export function TripPlannerPanel(props: TripPlannerPanelProps) {
 
   if (!open) return null;
 
+  const activeWaypoint =
+    evaluation && activeWaypointIdx !== null
+      ? (evaluation.waypoints.find((w) => w.index === activeWaypointIdx) ?? null)
+      : null;
+
+  if (minimized) {
+    if (locationDrawerOpen) return null;
+    return (
+      <TripCollapsedBar
+        origin={origin}
+        destination={destination}
+        departOffsetHours={departOffsetHours}
+        evaluation={evaluation}
+        activeWaypoint={activeWaypoint}
+        units={units}
+        onRestore={() => onRestore?.()}
+        onFitRoute={onFitRoute}
+        onClose={onClose}
+        onInspectWaypointWeather={onInspectWaypointWeather}
+        onClearActiveWaypoint={() => onClearActiveWaypoint?.()}
+        onOpenAlert={onOpenAlert}
+      />
+    );
+  }
+
   const activeSearchKey = `${focusedField}:${trimmedQuery}`;
   const suggestions = canSearch && searchState.query === activeSearchKey ? searchState.items : [];
   const searching = canSearch && searchState.query === activeSearchKey && searchState.searching;
@@ -247,6 +284,18 @@ export function TripPlannerPanel(props: TripPlannerPanelProps) {
           <div className="drawer-coords">Time-shifted weather along your route</div>
         </div>
         <div className="drawer-header-actions">
+          {onMinimize && (
+            <button
+              type="button"
+              className="drawer-action-btn"
+              onClick={onMinimize}
+              aria-label="Minimize Trip planner to view radar map"
+              title="Minimize to see radar map while keeping route live"
+            >
+              <MapIcon size={14} aria-hidden="true" />
+              <span>Map</span>
+            </button>
+          )}
           {evaluation && (
             <button
               type="button"
@@ -637,41 +686,56 @@ export function TripPlannerPanel(props: TripPlannerPanelProps) {
                   <div
                     key={wp.index}
                     role="listitem"
-                    className={`trip-wp-row ${isActive ? 'is-active' : ''}`}
+                    className={`trip-wp-item ${isActive ? 'is-active' : ''}`}
                   >
-                    <button
-                      type="button"
-                      className="trip-wp-main-btn"
-                      onClick={() => onSelectWaypoint(wp)}
-                    >
-                      <div className="trip-wp-rail" aria-hidden="true">
-                        <span className="trip-wp-dot" style={{ background: wp.color }} />
-                        {!isLast && <span className="trip-wp-stem" />}
-                      </div>
-                      <div className="trip-wp-info">
-                        <div className="trip-wp-top">
-                          <span className="trip-wp-label">{wp.label}</span>
-                          <span className="trip-wp-eta">{fmtClock(wp.arrivalMs)}</span>
+                    <div className={`trip-wp-row ${isActive ? 'is-active' : ''}`}>
+                      <button
+                        type="button"
+                        className="trip-wp-main-btn"
+                        aria-expanded={isActive}
+                        onClick={() => onSelectWaypoint(wp)}
+                      >
+                        <div className="trip-wp-rail" aria-hidden="true">
+                          <span className="trip-wp-dot" style={{ background: wp.color }} />
+                          {!isLast && <span className="trip-wp-stem" />}
                         </div>
-                        <div className="trip-wp-bottom">
-                          <span className={`trip-wp-cond is-${wp.tier}`}>{wp.conditionLabel}</span>
-                          <span className="trip-wp-metrics">
-                            {fmtTemp(wp.tempC, units)}
-                            {wp.precipProb >= 20 ? ` · ${wp.precipProb}%` : ''}
-                            {highGust ? ` · Gusts ${fmtWind(wp.windGustKmh, units)}` : ''}
-                          </span>
+                        <div className="trip-wp-info">
+                          <div className="trip-wp-top">
+                            <span className="trip-wp-label">{wp.label}</span>
+                            <span className="trip-wp-eta">{fmtClock(wp.arrivalMs)}</span>
+                          </div>
+                          <div className="trip-wp-bottom">
+                            <span className={`trip-wp-cond is-${wp.tier}`}>
+                              {wp.conditionLabel}
+                            </span>
+                            <span className="trip-wp-metrics">
+                              {fmtTemp(wp.tempC, units)}
+                              {wp.precipProb >= 20 ? ` · ${wp.precipProb}%` : ''}
+                              {highGust ? ` · Gusts ${fmtWind(wp.windGustKmh, units)}` : ''}
+                            </span>
+                          </div>
                         </div>
-                      </div>
-                    </button>
-                    <button
-                      type="button"
-                      className="trip-wp-inspect-btn"
-                      aria-label={`Inspect full 10-day weather and sounding at ${wp.label}`}
-                      title="Open full 10-day forecast & sounding"
-                      onClick={() => onInspectWaypointWeather(wp)}
-                    >
-                      →
-                    </button>
+                      </button>
+                      <button
+                        type="button"
+                        className="trip-wp-inspect-btn"
+                        aria-label={`Inspect full 10-day weather and sounding at ${wp.label}`}
+                        title="Open full forecast at arrival time"
+                        onClick={() => onInspectWaypointWeather(wp)}
+                      >
+                        →
+                      </button>
+                    </div>
+                    {isActive && (
+                      <TripWaypointDetailCard
+                        waypoint={wp}
+                        units={units}
+                        variant="inline"
+                        onInspectWeather={onInspectWaypointWeather}
+                        onOpenAlert={onOpenAlert}
+                        onClose={onClearActiveWaypoint}
+                      />
+                    )}
                   </div>
                 );
               })}

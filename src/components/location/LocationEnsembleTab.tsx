@@ -23,6 +23,7 @@ import type {
 import { HourlyDetailCard, InteractiveHourlyBars } from './HourlyDetailCard';
 import {
   computePeakHourInfo,
+  findClosestHourlyIdx,
   fmtLiquid,
   fmtSnow,
   fmtTemp,
@@ -40,6 +41,7 @@ interface LocationEnsembleTabProps {
   ensembleFailed: boolean;
   extendedHourly: HourlyForecastPoint[] | null;
   extendedHourlyLoading: boolean;
+  targetTimeMs?: number | null;
   modelFilter: EnsembleModelFilter;
   onChangeModelFilter: (filter: EnsembleModelFilter) => void;
   tenDayRange: TenDayRange;
@@ -141,15 +143,21 @@ function DayHourlyDrilldown(props: {
   dayIdx: number;
   dayHeading: string;
   dayHours: HourlyForecastPoint[];
+  targetTimeMs?: number | null;
   loading: boolean;
   units: UnitPreferences;
 }) {
-  const { dayDate, dayIdx, dayHeading, dayHours, loading, units } = props;
-  const [selectedState, setSelectedState] = useState<{ date: string; idx: number | null }>({
-    date: dayDate,
+  const { dayDate, dayIdx, dayHeading, dayHours, targetTimeMs = null, loading, units } = props;
+  const selectionKey = `${dayDate}:${targetTimeMs ?? 'none'}`;
+  const defaultIdx = useMemo(
+    () => findClosestHourlyIdx(dayHours, targetTimeMs),
+    [dayHours, targetTimeMs],
+  );
+  const [selectedState, setSelectedState] = useState<{ key: string; idx: number | null }>({
+    key: '',
     idx: null,
   });
-  const selectedIdx = selectedState.date === dayDate ? selectedState.idx : null;
+  const selectedIdx = selectedState.key === selectionKey ? selectedState.idx : defaultIdx;
   const peakInfo = useMemo(() => computePeakHourInfo(dayHours), [dayHours]);
 
   if (dayIdx >= 7) {
@@ -189,7 +197,7 @@ function DayHourlyDrilldown(props: {
         showNowAtZero={false}
         compact
         onSelectHour={(idx) =>
-          setSelectedState({ date: dayDate, idx: selectedIdx === idx ? null : idx })
+          setSelectedState({ key: selectionKey, idx: selectedIdx === idx ? null : idx })
         }
       />
       {selectedHour && (
@@ -197,7 +205,7 @@ function DayHourlyDrilldown(props: {
           hour={selectedHour}
           dayPrefix={dayHeading}
           units={units}
-          onClose={() => setSelectedState({ date: dayDate, idx: null })}
+          onClose={() => setSelectedState({ key: selectionKey, idx: null })}
         />
       )}
     </div>
@@ -214,6 +222,7 @@ function EnsembleDayDetail(props: {
   shortDay: string;
   daySub: string;
   dayHours: HourlyForecastPoint[];
+  targetTimeMs?: number | null;
   extendedHourlyLoading: boolean;
   nwsDayPeriods: NwsForecastPeriod[];
   units: UnitPreferences;
@@ -228,6 +237,7 @@ function EnsembleDayDetail(props: {
     shortDay,
     daySub,
     dayHours,
+    targetTimeMs,
     extendedHourlyLoading,
     nwsDayPeriods,
     units,
@@ -259,6 +269,7 @@ function EnsembleDayDetail(props: {
         dayIdx={dayIdx}
         dayHeading={dayHeading}
         dayHours={dayHours}
+        targetTimeMs={targetTimeMs}
         loading={extendedHourlyLoading}
         units={units}
       />
@@ -363,6 +374,7 @@ function EnsembleDayRow(props: {
   modelFilter: EnsembleModelFilter;
   activeModelSpec: EnsembleModelSpec | null;
   dayHours: HourlyForecastPoint[];
+  targetTimeMs?: number | null;
   extendedHourlyLoading: boolean;
   nwsDayPeriods: NwsForecastPeriod[];
   units: UnitPreferences;
@@ -377,6 +389,7 @@ function EnsembleDayRow(props: {
     modelFilter,
     activeModelSpec,
     dayHours,
+    targetTimeMs,
     extendedHourlyLoading,
     nwsDayPeriods,
     units,
@@ -487,6 +500,7 @@ function EnsembleDayRow(props: {
           shortDay={short}
           daySub={sub}
           dayHours={dayHours}
+          targetTimeMs={targetTimeMs}
           extendedHourlyLoading={extendedHourlyLoading}
           nwsDayPeriods={nwsDayPeriods}
           units={units}
@@ -654,6 +668,7 @@ export function LocationEnsembleTab(props: LocationEnsembleTabProps) {
     ensembleFailed,
     extendedHourly,
     extendedHourlyLoading,
+    targetTimeMs = null,
     modelFilter,
     onChangeModelFilter,
     tenDayRange,
@@ -693,6 +708,7 @@ export function LocationEnsembleTab(props: LocationEnsembleTabProps) {
               modelFilter={modelFilter}
               activeModelSpec={activeModelSpec}
               dayHours={hourlyByDate.get(day.date) ?? []}
+              targetTimeMs={targetTimeMs}
               extendedHourlyLoading={extendedHourlyLoading}
               nwsDayPeriods={matchNwsPeriodsForDate(weather.nwsPeriods, day.date)}
               units={units}

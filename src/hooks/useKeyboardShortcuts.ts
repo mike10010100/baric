@@ -7,6 +7,7 @@ export interface UseKeyboardShortcutsOptions {
   rhiMode: boolean;
   measureMode: boolean;
   tripPickingSlot: boolean;
+  locationInspectorOpen?: boolean;
   tripOpen: boolean;
   clipOpen: boolean;
   proMode: boolean;
@@ -76,6 +77,8 @@ function handleEscapeAction(ctx: UseKeyboardShortcutsOptions): void {
     ctx.onClearMeasure();
   } else if (ctx.tripPickingSlot) {
     ctx.onClearTripPickingSlot();
+  } else if (ctx.locationInspectorOpen) {
+    ctx.onCloseLocationInspector();
   } else if (ctx.tripOpen) {
     ctx.onCloseTrip();
   } else if (ctx.clipOpen) {

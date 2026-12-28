@@ -323,6 +323,7 @@ function buildTripWaypointFeatures(
       type: 'Feature',
       geometry: { type: 'Point', coordinates: [wp.lon, wp.lat] },
       properties: {
+        wpIndex: wp.index,
         label,
         color: wp.color,
         isEnd: isEnd ? 1 : 0,

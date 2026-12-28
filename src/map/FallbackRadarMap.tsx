@@ -17,6 +17,7 @@ import type {
   TimelineFrame,
   TripCorridorEvaluation,
   TripEndpoint,
+  TripWaypointForecast,
   WeatherAlertFeature,
 } from '../types/radar';
 import type { CameraCommand } from './RadarMap';
@@ -53,6 +54,7 @@ export interface FallbackRadarMapProps {
   tripActiveWaypointIdx?: number | null;
   onToggleTripOpen?: () => void;
   onTripMapPick?: (lat: number, lon: number) => void;
+  onSelectTripWaypoint?: (wp: TripWaypointForecast) => void;
   clipOpen?: boolean;
   onToggleClipOpen?: () => void;
   cameraCommand: CameraCommand | null;
@@ -318,6 +320,7 @@ export default function FallbackRadarMap(props: FallbackRadarMapProps) {
     tripActiveWaypointIdx,
     onToggleTripOpen,
     onTripMapPick,
+    onSelectTripWaypoint,
     clipOpen,
     onToggleClipOpen,
     cameraCommand,
@@ -980,7 +983,17 @@ export default function FallbackRadarMap(props: FallbackRadarMapProps) {
                 const isEnd = wp.index === 0 || wp.index === lastIdx;
                 const isActive = tripActiveWaypointIdx === wp.index;
                 return (
-                  <g key={`trip-wp-${wp.index}`} transform={`translate(${p.x}, ${p.y})`}>
+                  <g
+                    key={`trip-wp-${wp.index}`}
+                    transform={`translate(${p.x}, ${p.y})`}
+                    pointerEvents={onSelectTripWaypoint ? 'auto' : 'none'}
+                    style={onSelectTripWaypoint ? { cursor: 'pointer' } : undefined}
+                    onClick={(ev) => {
+                      if (!onSelectTripWaypoint) return;
+                      ev.stopPropagation();
+                      onSelectTripWaypoint(wp);
+                    }}
+                  >
                     <circle
                       r={isActive ? 10 : isEnd ? 9.5 : 5.5}
                       fill={isEnd ? (theme === 'dark' ? '#0b111d' : '#ffffff') : wp.color}

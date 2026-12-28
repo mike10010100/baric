@@ -218,12 +218,17 @@ function computeAppLayoutFlags(params: {
   headlineDedupeKey: string | undefined;
   measureMode: boolean;
   tripOpen: boolean;
+  tripMinimized: boolean;
   clipOpen: boolean;
   rhiMode: boolean;
   hasOverlayPills: boolean;
 }) {
   const hasMobileSheet = Boolean(
-    params.pointWeather || params.weatherLoading || params.weatherError || params.selectedStormCell,
+    params.pointWeather ||
+    params.weatherLoading ||
+    params.weatherError ||
+    params.selectedStormCell ||
+    (params.tripOpen && !params.tripMinimized),
   );
   const showWatchdogBanner = Boolean(params.headlineDedupeKey) && !params.alertCenterOpen;
   const installBannerSuppressed = Boolean(
@@ -1191,6 +1196,7 @@ export default function App() {
     userLocation,
     locating,
     selectedPin,
+    selectedPinTargetTimeMs,
     savedLocations,
     alertsList,
     alertsGeoJson,
@@ -1727,6 +1733,9 @@ export default function App() {
     rhiMode,
     measureMode: tripClip.measureMode,
     tripPickingSlot: Boolean(tripClip.tripPickingSlot),
+    locationInspectorOpen: Boolean(
+      pointWeather || weatherLoading || weatherError || selectedTropicalCyclone,
+    ),
     tripOpen: tripClip.tripOpen,
     clipOpen: tripClip.clipOpen,
     proMode,
@@ -1820,6 +1829,7 @@ export default function App() {
       headlineDedupeKey: headlineWatchdog?.alert.dedupeKey,
       measureMode: tripClip.measureMode,
       tripOpen: tripClip.tripOpen,
+      tripMinimized: tripClip.tripMinimized,
       clipOpen: tripClip.clipOpen,
       rhiMode,
       hasOverlayPills: hasAnyOverlayPillActive({
@@ -2031,6 +2041,7 @@ export default function App() {
             tripActiveWaypointIdx={tripClip.tripActiveWaypointIdx}
             onToggleTripOpen={tripClip.handleToggleTripOpen}
             onTripMapPick={tripClip.handleTripMapPick}
+            onSelectTripWaypoint={tripClip.handleSelectMapTripWaypoint}
             clipOpen={tripClip.clipOpen}
             clipRecording={tripClip.clipRecording}
             onToggleClipOpen={tripClip.handleToggleClipOpen}
@@ -2297,6 +2308,9 @@ export default function App() {
             wavesEnabled={wavesEnabled}
             metarsEnabled={metarsEnabled}
             compositeMode={compositeMode}
+            targetTimeMs={selectedPinTargetTimeMs}
+            hasActiveTrip={tripClip.tripOpen}
+            onReturnToTrip={tripClip.handleRestoreTrip}
             isSaved={isCurrentPinSaved}
             onToggleSave={handleToggleSaveCurrentPin}
             onOpenAlertCenter={() => setAlertCenterOpen(true)}
@@ -2312,6 +2326,10 @@ export default function App() {
         <LazyPanel show={tripClip.tripOpen}>
           <LazyTripPlannerPanel
             open={tripClip.tripOpen}
+            minimized={tripClip.tripMinimized}
+            locationDrawerOpen={Boolean(
+              pointWeather || weatherLoading || weatherError || selectedStormCell,
+            )}
             origin={tripClip.tripOrigin}
             destination={tripClip.tripDestination}
             pickingSlot={tripClip.tripPickingSlot}
@@ -2329,7 +2347,10 @@ export default function App() {
             onChangePickingSlot={tripClip.setTripPickingSlot}
             onChangeDepartOffsetHours={handleChangeTripDepartOffsetHours}
             onSelectWaypoint={tripClip.handleSelectTripWaypoint}
+            onClearActiveWaypoint={tripClip.handleClearActiveWaypoint}
             onInspectWaypointWeather={tripClip.handleInspectTripWaypointWeather}
+            onMinimize={tripClip.handleMinimizeTrip}
+            onRestore={tripClip.handleRestoreTrip}
             onFitRoute={() => {
               if (tripClip.tripRaw) tripClip.fitTripToCamera(tripClip.tripRaw);
             }}

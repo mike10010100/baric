@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowLeft,
   Bell,
   ChevronDown,
   ChevronUp,
@@ -32,7 +33,13 @@ import type {
 } from '../types/radar';
 import { LocationEnsembleTab } from './location/LocationEnsembleTab';
 import { LocationHourlyTab } from './location/LocationHourlyTab';
-import { computePeakHourInfo, computeTenDayRange, fmtTemp } from './location/locationFormatters';
+import {
+  computePeakHourInfo,
+  computeTenDayRange,
+  findClosestHourlyIdx,
+  fmtTemp,
+  formatLocalIsoDate,
+} from './location/locationFormatters';
 
 interface LocationDrawerProps {
   weather: PointWeather | null;
@@ -45,6 +52,9 @@ interface LocationDrawerProps {
   wavesEnabled?: boolean;
   metarsEnabled?: boolean;
   compositeMode?: CompositeMode;
+  targetTimeMs?: number | null;
+  hasActiveTrip?: boolean;
+  onReturnToTrip?: () => void;
   isSaved: boolean;
   onToggleSave: () => void;
   onOpenAlertCenter?: () => void;
@@ -106,6 +116,8 @@ function DrawerHeaderActions(props: {
   loading: boolean;
   isSaved: boolean;
   expanded: boolean;
+  hasActiveTrip?: boolean;
+  onReturnToTrip?: () => void;
   onToggleSave: () => void;
   onPlanTripHere?: (lat: number, lon: number, label: string) => void;
   onOpenAlertCenter?: () => void;
@@ -116,6 +128,8 @@ function DrawerHeaderActions(props: {
     loading,
     isSaved,
     expanded,
+    hasActiveTrip,
+    onReturnToTrip,
     onToggleSave,
     onPlanTripHere,
     onOpenAlertCenter,
@@ -124,6 +138,18 @@ function DrawerHeaderActions(props: {
 
   return (
     <div className="drawer-header-actions">
+      {hasActiveTrip && onReturnToTrip && (
+        <button
+          type="button"
+          className="drawer-action-btn drawer-trip-back-btn"
+          onClick={onReturnToTrip}
+          aria-label="Return to Trip Corridor planner"
+          title="Back to Trip Corridor"
+        >
+          <ArrowLeft size={14} aria-hidden="true" />
+          <span>Trip</span>
+        </button>
+      )}
       {weather && !loading && (
         <>
           <button
@@ -143,7 +169,7 @@ function DrawerHeaderActions(props: {
             <Star size={14} fill={isSaved ? 'currentColor' : 'none'} aria-hidden="true" />
             <span>{isSaved ? 'Watching' : 'Watch'}</span>
           </button>
-          {onPlanTripHere && (
+          {!hasActiveTrip && onPlanTripHere && (
             <button
               type="button"
               className="drawer-action-btn"
@@ -347,6 +373,45 @@ function DrawerWeatherHero(props: { weather: PointWeather; units: UnitPreference
   );
 }
 
+function resolveTargetTimeFocus(
+  weather: PointWeather | null,
+  targetTimeMs: number | null,
+): {
+  defaultTab: DrawerTab;
+  default24hIdx: number | null;
+  defaultExpandedDayDate: string | null;
+} {
+  if (!weather || targetTimeMs == null || !Number.isFinite(targetTimeMs)) {
+    return { defaultTab: '24h', default24hIdx: null, defaultExpandedDayDate: null };
+  }
+  const idx24 = findClosestHourlyIdx(weather.hourly.slice(0, 24), targetTimeMs);
+  if (idx24 !== null) {
+    return { defaultTab: '24h', default24hIdx: idx24, defaultExpandedDayDate: null };
+  }
+  const targetDate = formatLocalIsoDate(targetTimeMs);
+  const daily = weather.daily ?? [];
+  const exactDay = daily.find((d) => d.date === targetDate);
+  if (exactDay) {
+    return { defaultTab: '10day', default24hIdx: null, defaultExpandedDayDate: exactDay.date };
+  }
+  // Fallback: closest day within 18h (handles edge timezone offsets)
+  let bestDate: string | null = null;
+  let bestDiff = Infinity;
+  for (const d of daily) {
+    const midMs = Date.parse(`${d.date}T12:00:00`);
+    if (!Number.isFinite(midMs)) continue;
+    const diff = Math.abs(midMs - targetTimeMs);
+    if (diff < bestDiff) {
+      bestDiff = diff;
+      bestDate = d.date;
+    }
+  }
+  if (bestDate && bestDiff <= 18 * 3600_000) {
+    return { defaultTab: '10day', default24hIdx: null, defaultExpandedDayDate: bestDate };
+  }
+  return { defaultTab: '24h', default24hIdx: null, defaultExpandedDayDate: null };
+}
+
 export function LocationDrawer(props: LocationDrawerProps) {
   const {
     weather,
@@ -359,6 +424,9 @@ export function LocationDrawer(props: LocationDrawerProps) {
     wavesEnabled = false,
     metarsEnabled = false,
     compositeMode = 'unified',
+    targetTimeMs = null,
+    hasActiveTrip = false,
+    onReturnToTrip,
     isSaved,
     onToggleSave,
     onOpenAlertCenter,
@@ -371,19 +439,24 @@ export function LocationDrawer(props: LocationDrawerProps) {
   } = props;
 
   const locKey = weather ? `${weather.lat},${weather.lon}` : 'none';
+  const focusKey = `${locKey}:${targetTimeMs ?? 'none'}`;
+  const targetFocus = useMemo(
+    () => resolveTargetTimeFocus(weather, targetTimeMs),
+    [weather, targetTimeMs],
+  );
 
   const [expandedState, setExpandedState] = useState<{ key: string; val: boolean }>({
     key: locKey,
     val: false,
   });
   const [tabState, setTabState] = useState<{ key: string; val: DrawerTab }>({
-    key: locKey,
-    val: '24h',
+    key: focusKey,
+    val: targetFocus.defaultTab,
   });
   const [modelFilter, setModelFilter] = useState<EnsembleModelFilter>('all');
   const [expandedDayState, setExpandedDayState] = useState<{ key: string; date: string | null }>({
-    key: locKey,
-    date: null,
+    key: focusKey,
+    date: targetFocus.defaultExpandedDayDate,
   });
   const [soundingOverride, setSoundingOverride] = useState<{ key: string; open: boolean } | null>(
     null,
@@ -404,8 +477,13 @@ export function LocationDrawer(props: LocationDrawerProps) {
   }, []);
 
   const expanded = expandedState.key === locKey ? expandedState.val : false;
-  const activeTab: DrawerTab = weather ? (tabState.key === locKey ? tabState.val : '24h') : '24h';
-  const expandedDayDate = expandedDayState.key === locKey ? expandedDayState.date : null;
+  const activeTab: DrawerTab = weather
+    ? tabState.key === focusKey
+      ? tabState.val
+      : targetFocus.defaultTab
+    : '24h';
+  const expandedDayDate =
+    expandedDayState.key === focusKey ? expandedDayState.date : targetFocus.defaultExpandedDayDate;
 
   const airColumn = weather?.airColumn;
   const hourly = weather?.hourly;
@@ -457,7 +535,7 @@ export function LocationDrawer(props: LocationDrawerProps) {
     if (nextIdx >= 0) {
       e.preventDefault();
       e.stopPropagation();
-      setTabState({ key: locKey, val: DRAWER_TABS[nextIdx].id });
+      setTabState({ key: focusKey, val: DRAWER_TABS[nextIdx].id });
       tabRefs.current[nextIdx]?.focus();
     }
   };
@@ -508,6 +586,8 @@ export function LocationDrawer(props: LocationDrawerProps) {
           loading={loading}
           isSaved={isSaved}
           expanded={expanded}
+          hasActiveTrip={hasActiveTrip}
+          onReturnToTrip={onReturnToTrip}
           onToggleSave={onToggleSave}
           onPlanTripHere={onPlanTripHere}
           onOpenAlertCenter={onOpenAlertCenter}
@@ -565,7 +645,7 @@ export function LocationDrawer(props: LocationDrawerProps) {
                 aria-selected={activeTab === tab.id}
                 tabIndex={activeTab === tab.id ? 0 : -1}
                 className="drawer-tab-btn"
-                onClick={() => setTabState({ key: locKey, val: tab.id })}
+                onClick={() => setTabState({ key: focusKey, val: tab.id })}
               >
                 {tab.id === '10day' && <Sparkles size={12} aria-hidden="true" />}
                 <span>{tab.label}</span>
@@ -581,6 +661,8 @@ export function LocationDrawer(props: LocationDrawerProps) {
               wavesEnabled={wavesEnabled}
               metarsEnabled={metarsEnabled}
               compositeMode={compositeMode}
+              focusKey={focusKey}
+              defaultSelectedHourIdx={targetFocus.default24hIdx}
               units={units}
               nowMs={nowMs}
               dryWindow={dryWindow}
@@ -613,13 +695,14 @@ export function LocationDrawer(props: LocationDrawerProps) {
               ensembleFailed={ensembleFailed}
               extendedHourly={extendedHourly}
               extendedHourlyLoading={extendedHourlyLoading}
+              targetTimeMs={targetTimeMs}
               modelFilter={modelFilter}
               onChangeModelFilter={setModelFilter}
               tenDayRange={tenDayRange}
               expandedDayDate={expandedDayDate}
               onToggleDay={(date) =>
                 setExpandedDayState({
-                  key: locKey,
+                  key: focusKey,
                   date: expandedDayDate === date ? null : date,
                 })
               }

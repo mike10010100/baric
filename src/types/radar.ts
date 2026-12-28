@@ -449,11 +449,13 @@ export interface TripHourlySlice {
   /** UTC epoch milliseconds for each forecast hour */
   timesMs: number[];
   tempC: number[];
+  dewpointC?: number[];
   precipProb: number[];
   precipMm: number[];
   snowfallCm: number[];
   weatherCode: number[];
   windSpeedKmh: number[];
+  windDirectionDeg?: number[];
   windGustKmh: number[];
   visibilityM: number[];
   temp925C: number[];
@@ -490,13 +492,17 @@ export interface TripWaypointForecast {
   elapsedSec: number;
   arrivalMs: number;
   tempC: number;
+  dewpointC?: number;
   precipProb: number;
   precipMm: number;
   snowfallCm: number;
   weatherCode: number;
   windSpeedKmh: number;
+  windDirectionDeg?: number;
   windGustKmh: number;
   visibilityM: number;
+  temp925C?: number;
+  temp850C?: number;
   hasWarmNoseIce: boolean;
   tier: TripConditionTier;
   color: string;
