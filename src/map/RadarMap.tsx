@@ -74,6 +74,7 @@ import {
   applyIsobarBundleToMap,
   applySwellArrowsToMap,
   applyTempLabelsToMap,
+  collectRenderedCityAnchors,
   setupOverlayLayers,
   syncIsobarLabelUnits,
   type OverlayCustomLayers,
@@ -729,7 +730,7 @@ function createMarineRefreshController(deps: {
   };
 }
 
-function createTempRefreshController(deps: {
+interface TempControllerDeps {
   map: maplibregl.Map;
   tempLayerRef: { current: TemperatureLayer | null };
   ensureTempLayer: () => void;
@@ -737,7 +738,83 @@ function createTempRefreshController(deps: {
   tempGridRef: { current: TemperatureGrid | null };
   tempAbortRef: { current: AbortController | null };
   getLatest: () => RadarMapProps;
-}) {
+}
+
+function buildTempLabelSyncSig(
+  anchors: readonly { lat: number; lon: number }[],
+  grid: TemperatureGrid,
+  hourFloat: number,
+  field: TempOverlayField,
+  tempUnit: UnitPreferences['temp'],
+): string {
+  const first = anchors[0];
+  const last = anchors[anchors.length - 1];
+  const edge = first && last ? `${first.lat.toFixed(1)},${last.lon.toFixed(1)}` : 'grid';
+  return `${grid.fetchedAtMs}|${hourFloat.toFixed(2)}|${field}|${tempUnit}|${anchors.length}|${edge}`;
+}
+
+function syncTempLabelsForCurrentState(
+  deps: Pick<TempControllerDeps, 'map' | 'tempModRef' | 'tempGridRef' | 'getLatest'>,
+  allowGridFallback: boolean,
+  lastSigRef: { current: string },
+): boolean {
+  const latest = deps.getLatest();
+  const mod = deps.tempModRef.current;
+  const grid = deps.tempGridRef.current;
+  if (!latest.tempEnabled || !mod || !grid?.hasData) return false;
+  const anchors = collectRenderedCityAnchors(deps.map);
+  if (anchors.length === 0 && !allowGridFallback) return false;
+  const af = latest.frames[latest.activeFrameIndex];
+  const hr = Math.max(0, (af?.forecastMinutes ?? 0) / 60);
+  const field: TempOverlayField = latest.tempField ?? 'temp';
+  const sig = buildTempLabelSyncSig(anchors, grid, hr, field, latest.units.temp);
+  if (sig === lastSigRef.current) return anchors.length > 0;
+  lastSigRef.current = sig;
+  const fc = mod.buildTempLabelsGeoJson(grid, hr, latest.units, field, anchors);
+  applyTempLabelsToMap(deps.map, fc, true);
+  return anchors.length > 0;
+}
+
+function createTempRefreshController(deps: TempControllerDeps) {
+  let inflightVpKey: string | null = null;
+  let reanchorTimer: number | null = null;
+  let fallbackTimer: number | null = null;
+  const lastSigRef = { current: '' };
+
+  const clearTimers = () => {
+    if (reanchorTimer !== null) {
+      window.clearTimeout(reanchorTimer);
+      reanchorTimer = null;
+    }
+    if (fallbackTimer !== null) {
+      window.clearTimeout(fallbackTimer);
+      fallbackTimer = null;
+    }
+  };
+
+  const scheduleTileReanchor = (delayMs: number) => {
+    if (reanchorTimer !== null) window.clearTimeout(reanchorTimer);
+    reanchorTimer = window.setTimeout(() => {
+      reanchorTimer = null;
+      const found = syncTempLabelsForCurrentState(deps, false, lastSigRef);
+      if (found && fallbackTimer !== null) {
+        window.clearTimeout(fallbackTimer);
+        fallbackTimer = null;
+      }
+    }, delayMs);
+  };
+
+  deps.map.on('sourcedata', (ev) => {
+    if (ev.sourceId !== 'openmaptiles') return;
+    if (!deps.getLatest().tempEnabled || !deps.tempGridRef.current?.hasData) return;
+    scheduleTileReanchor(320);
+  });
+
+  deps.map.on('idle', () => {
+    if (!deps.getLatest().tempEnabled || !deps.tempGridRef.current?.hasData) return;
+    syncTempLabelsForCurrentState(deps, false, lastSigRef);
+  });
+
   const applyTempVisuals = (
     mod: typeof TemperatureModule | null,
     grid: TemperatureGrid | null,
@@ -748,11 +825,26 @@ function createTempRefreshController(deps: {
     units: UnitPreferences,
   ) => {
     deps.tempLayerRef.current?.setConfig({ enabled, field, theme, grid, hourFloat });
-    const fc =
-      enabled && grid?.hasData && mod
-        ? mod.buildTempLabelsGeoJson(grid, hourFloat, units, field)
-        : null;
-    applyTempLabelsToMap(deps.map, fc, enabled);
+    if (!enabled || !grid?.hasData || !mod) {
+      clearTimers();
+      lastSigRef.current = '';
+      applyTempLabelsToMap(deps.map, null, false);
+      return;
+    }
+    const anchors = collectRenderedCityAnchors(deps.map);
+    if (anchors.length > 0) {
+      lastSigRef.current = buildTempLabelSyncSig(anchors, grid, hourFloat, field, units.temp);
+      const fc = mod.buildTempLabelsGeoJson(grid, hourFloat, units, field, anchors);
+      applyTempLabelsToMap(deps.map, fc, true);
+      scheduleTileReanchor(600);
+      return;
+    }
+    scheduleTileReanchor(350);
+    if (fallbackTimer !== null) window.clearTimeout(fallbackTimer);
+    fallbackTimer = window.setTimeout(() => {
+      fallbackTimer = null;
+      syncTempLabelsForCurrentState(deps, true, lastSigRef);
+    }, 3200);
   };
 
   const runWithModule = (mod: typeof TemperatureModule, cur: TempRefreshInput) => {
@@ -798,9 +890,19 @@ function createTempRefreshController(deps: {
       );
     }
 
+    const vpKey = `${vp.west.toFixed(2)},${vp.south.toFixed(2)},${vp.east.toFixed(2)},${vp.north.toFixed(2)}`;
+    if (
+      deps.tempAbortRef.current &&
+      !deps.tempAbortRef.current.signal.aborted &&
+      inflightVpKey === vpKey
+    ) {
+      return;
+    }
+
     deps.tempAbortRef.current?.abort();
     const ctrl = new AbortController();
     deps.tempAbortRef.current = ctrl;
+    inflightVpKey = vpKey;
 
     mod
       .fetchTemperatureGrid(vp, ctrl.signal)
@@ -824,6 +926,11 @@ function createTempRefreshController(deps: {
       })
       .catch(() => {
         // Ignore abort or transient network error
+      })
+      .finally(() => {
+        if (deps.tempAbortRef.current === ctrl) {
+          inflightVpKey = null;
+        }
       });
   };
 
@@ -836,6 +943,8 @@ function createTempRefreshController(deps: {
     if (!cur.tempEnabled) {
       deps.tempAbortRef.current?.abort();
       deps.tempAbortRef.current = null;
+      inflightVpKey = null;
+      clearTimers();
       applyTempVisuals(
         deps.tempModRef.current,
         deps.tempGridRef.current,

@@ -34,7 +34,7 @@ const MAX_POINT_CACHE = 48;
 const FORECAST_HOURS = 7; // Current hour + 6h synced to Baric's Future timeline
 
 const gridCache = new Map<string, MarineGrid>();
-const inflightGrids = new Map<string, Promise<MarineGrid>>();
+const inflightGrids = new Map<string, { promise: Promise<MarineGrid>; signal?: AbortSignal }>();
 const pointCache = new Map<string, { fetchedAtMs: number; data: PointMarineSummary | null }>();
 
 let rateLimitedUntilMs = 0;
@@ -213,7 +213,7 @@ export async function fetchMarineGrid(
   }
 
   const inflight = inflightGrids.get(key);
-  if (inflight) return inflight;
+  if (inflight && !inflight.signal?.aborted) return inflight.promise;
 
   if (Date.now() < rateLimitedUntilMs) {
     return cached ?? emptyMarineGrid(west, south, east, north, cols, rows);
@@ -322,11 +322,13 @@ export async function fetchMarineGrid(
     return grid;
   })();
 
-  inflightGrids.set(key, work);
+  inflightGrids.set(key, { promise: work, signal });
   try {
     return await work;
   } finally {
-    inflightGrids.delete(key);
+    if (inflightGrids.get(key)?.promise === work) {
+      inflightGrids.delete(key);
+    }
   }
 }
 

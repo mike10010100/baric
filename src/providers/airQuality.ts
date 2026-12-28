@@ -98,7 +98,7 @@ function numOrNull(v: unknown): number | null {
 }
 
 const gridCache = new Map<string, AirQualityGrid>();
-const inflightGrids = new Map<string, Promise<AirQualityGrid>>();
+const inflightGrids = new Map<string, { promise: Promise<AirQualityGrid>; signal?: AbortSignal }>();
 const pointCache = new Map<string, { data: PointAirQuality; fetchedAtMs: number }>();
 
 let smokeCache: { geojson: GeoJSON.FeatureCollection; fetchedAtMs: number } | null = null;
@@ -256,7 +256,7 @@ export async function fetchAirQualityGrid(
     return cached;
   }
   const existing = inflightGrids.get(key);
-  if (existing) return existing;
+  if (existing && !existing.signal?.aborted) return existing.promise;
 
   const lats: string[] = [];
   const lons: string[] = [];
@@ -292,11 +292,11 @@ export async function fetchAirQualityGrid(
     return grid;
   })();
 
-  inflightGrids.set(key, job);
+  inflightGrids.set(key, { promise: job, signal });
   try {
     return await job;
   } finally {
-    if (inflightGrids.get(key) === job) inflightGrids.delete(key);
+    if (inflightGrids.get(key)?.promise === job) inflightGrids.delete(key);
   }
 }
 

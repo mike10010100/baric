@@ -207,7 +207,10 @@ export function parsePrecipAccumGridResponse(
 }
 
 const gridCache = new Map<string, PrecipAccumGrid>();
-const inflightGrids = new Map<string, Promise<PrecipAccumGrid>>();
+const inflightGrids = new Map<
+  string,
+  { promise: Promise<PrecipAccumGrid>; signal?: AbortSignal }
+>();
 const pointCache = new Map<string, PointPrecipAccum>();
 
 export async function fetchPrecipAccumGrid(
@@ -220,7 +223,7 @@ export async function fetchPrecipAccumGrid(
   if (cached && Date.now() - cached.fetchedAtMs < GRID_CACHE_TTL_MS) return cached;
 
   const existing = inflightGrids.get(key);
-  if (existing) return existing;
+  if (existing && !existing.signal?.aborted) return existing.promise;
 
   const lats: string[] = [];
   const lons: string[] = [];
@@ -259,11 +262,11 @@ export async function fetchPrecipAccumGrid(
     return grid;
   })();
 
-  inflightGrids.set(key, job);
+  inflightGrids.set(key, { promise: job, signal });
   try {
     return await job;
   } finally {
-    if (inflightGrids.get(key) === job) inflightGrids.delete(key);
+    if (inflightGrids.get(key)?.promise === job) inflightGrids.delete(key);
   }
 }
 

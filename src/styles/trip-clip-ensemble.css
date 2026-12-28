@@ -1282,7 +1282,7 @@
   color: var(--text);
   padding: 8px 9px;
   display: grid;
-  grid-template-columns: 52px 58px 1fr 14px;
+  grid-template-columns: 48px 56px 1fr 14px;
   align-items: center;
   gap: 6px;
   text-align: left;
@@ -1354,7 +1354,8 @@
   font-family: var(--font-mono);
   font-size: 11.5px;
   font-weight: 600;
-  width: 26px;
+  width: 34px;
+  white-space: nowrap;
   flex-shrink: 0;
 }
 

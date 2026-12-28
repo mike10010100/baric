@@ -44,6 +44,7 @@ import {
   SATELLITE_PRO_MODES,
   TEMP_GRADIENT_CSS,
   WAVE_GRADIENT_CSS,
+  resolveTempLegendTicks,
   type ActiveSatelliteMode,
 } from './providers/overlayMeta';
 import { fetchJmaTargetTimes, fetchRainViewerFrames } from './providers/registry';
@@ -763,14 +764,6 @@ const TEMP_PILL_OPTIONS: Array<[TempOverlayField, string]> = [
   ['dewpoint', 'Dew Pt'],
 ];
 
-function resolveTempPillTicks(field: TempOverlayField, units: UnitPreferences): string[] {
-  const isF = units.temp === 'F';
-  if (field === 'dewpoint') {
-    return isF ? ['14°', '32°', '50°', '68°', '86+°F'] : ['-10°', '0°', '10°', '20°', '30+°C'];
-  }
-  return isF ? ['-30°', '5°', '32°', '75°', '110+°F'] : ['-35°', '-15°', '0°', '25°', '45+°C'];
-}
-
 function TempLegendPill({
   field,
   units,
@@ -783,7 +776,7 @@ function TempLegendPill({
   onHide: () => void;
 }) {
   const isDew = field === 'dewpoint';
-  const ticks = resolveTempPillTicks(field, units);
+  const ticks = resolveTempLegendTicks(field, units);
   return (
     <div
       className={`active-overlay-pill glass-pill ${isDew ? 'is-dewpoint' : 'is-temp'}`}
@@ -801,10 +794,19 @@ function TempLegendPill({
           style={{ background: isDew ? DEWPOINT_GRADIENT_CSS : TEMP_GRADIENT_CSS }}
           aria-hidden="true"
         />
-        <span className="wave-legend-ticks">
-          {ticks.map((t) => (
-            <span key={t}>{t}</span>
-          ))}
+        <span className="wave-legend-ticks is-positioned">
+          {ticks.map((t) => {
+            const cls = t.pct <= 0 ? 'is-start' : t.pct >= 100 ? 'is-end' : 'is-mid';
+            return (
+              <span
+                key={t.label}
+                className={cls}
+                style={cls === 'is-mid' ? { left: `${t.pct}%` } : undefined}
+              >
+                {t.label}
+              </span>
+            );
+          })}
         </span>
       </div>
       {TEMP_PILL_OPTIONS.map(([id, lbl]) => (
