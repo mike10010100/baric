@@ -382,6 +382,26 @@ test('WebGL2-disabled privacy fallback mounts cleanly with 0 errors and 0 teleme
   await page.mouse.down();
   await page.mouse.move(cx + 40, cy + 25, { steps: 4 });
   await page.mouse.up();
+
+  // Exercise unified + / − buttons and non-passive ctrl+wheel pinch in 2D Safe Mode
+  const zoomGroup = page.getByRole('group', { name: 'Map zoom controls' });
+  await expect(zoomGroup).toBeVisible();
+  await zoomGroup.getByRole('button', { name: 'Zoom in' }).click();
+  await zoomGroup.getByRole('button', { name: 'Zoom out' }).click();
+  await stage.evaluate((el) => {
+    const r = el.getBoundingClientRect();
+    el.dispatchEvent(
+      new WheelEvent('wheel', {
+        bubbles: true,
+        cancelable: true,
+        clientX: r.left + r.width / 2,
+        clientY: r.top + r.height / 2,
+        deltaY: 16,
+        deltaMode: 0,
+        ctrlKey: true,
+      }),
+    );
+  });
   await page.waitForTimeout(400);
 
   expect(pageErrors).toEqual([]);

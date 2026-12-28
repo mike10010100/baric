@@ -47,6 +47,8 @@ export interface UseKeyboardShortcutsOptions {
   onToggleRhi: () => void;
   onToggleSplitView: () => void;
   onToggleVolumetric3D: () => void;
+  onZoomIn?: () => void;
+  onZoomOut?: () => void;
 }
 
 const ARIA_WIDGET_SELECTOR =
@@ -98,6 +100,25 @@ function stepTimeline(delta: -1 | 1, ctx: UseKeyboardShortcutsOptions): void {
   }
 }
 
+function handleZoomKeyShortcut(
+  e: KeyboardEvent,
+  isMapCanvasFocused: boolean,
+  ctx: UseKeyboardShortcutsOptions,
+): boolean {
+  if (isMapCanvasFocused || e.metaKey || e.ctrlKey || e.altKey) return false;
+  if ((e.key === '+' || e.key === '=') && ctx.onZoomIn) {
+    e.preventDefault();
+    ctx.onZoomIn();
+    return true;
+  }
+  if ((e.key === '-' || e.key === '_') && ctx.onZoomOut) {
+    e.preventDefault();
+    ctx.onZoomOut();
+    return true;
+  }
+  return false;
+}
+
 function handleStepOrPlayAction(
   e: KeyboardEvent,
   targetEl: HTMLElement | null,
@@ -128,7 +149,7 @@ function handleStepOrPlayAction(
     return true;
   }
 
-  return false;
+  return handleZoomKeyShortcut(e, isMapCanvasFocused, ctx);
 }
 
 function handleSingleKeyShortcut(key: string, ctx: UseKeyboardShortcutsOptions): void {

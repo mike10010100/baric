@@ -6,7 +6,7 @@
   top: 72px;
   right: 14px;
   width: min(332px, calc(100vw - 28px));
-  max-height: calc(100dvh - 184px);
+  max-height: calc(100dvh - 216px);
   overflow-y: auto;
   z-index: 22;
   padding: 0 16px 14px;

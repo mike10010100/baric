@@ -396,6 +396,8 @@ export class WindParticleLayer implements maplibregl.CustomLayerInterface {
   private seeded = false;
 
   private vertexData = new Float32Array(TOTAL_VERTS * FLOATS_PER_VERTEX);
+  private lastVertCount = 0;
+  private interacting = false;
   private lastTickMs = 0;
   private reducedMotion = false;
   private reducedMotionMq: MediaQueryList | null = null;
@@ -435,6 +437,19 @@ export class WindParticleLayer implements maplibregl.CustomLayerInterface {
       this.seedParticles();
     }
     this.map?.triggerRepaint();
+  }
+
+  /**
+   * Freezes per-frame particle advection & 6.2 MB VBO uploads during active zoom gestures so
+   * existing GPU streamline ribbons scale smoothly with the camera at zero JS/upload cost.
+   */
+  setInteracting(active: boolean): void {
+    if (this.interacting === active) return;
+    this.interacting = active;
+    if (!active && this.enabled && this.grid) {
+      this.lastTickMs = performance.now();
+      this.map?.triggerRepaint();
+    }
   }
 
   private disposeGlResources(gl: WebGL2RenderingContext): void {
@@ -483,6 +498,7 @@ export class WindParticleLayer implements maplibregl.CustomLayerInterface {
     this.gl = null;
     this.map = null;
     this.seeded = false;
+    this.lastVertCount = 0;
     this.lastTickMs = 0;
   }
 
@@ -774,21 +790,26 @@ export class WindParticleLayer implements maplibregl.CustomLayerInterface {
       return;
     }
 
-    const now = performance.now();
-    const dt = this.lastTickMs > 0 ? (now - this.lastTickMs) / 1000 : 0.016;
-    this.lastTickMs = now;
-
-    if (!this.seeded) {
-      this.seedParticles();
-    } else if (!document.hidden) {
-      this.advanceParticles(dt);
-    }
-
     const stacked = this.isStackedGrid();
-    const vertCount = this.packVertices(stacked);
-    if (vertCount === 0) {
-      if (!document.hidden) this.map.triggerRepaint();
-      return;
+    const freezeForZoom = this.interacting && this.seeded && this.lastVertCount > 0;
+    let vertCount = this.lastVertCount;
+    if (!freezeForZoom) {
+      const now = performance.now();
+      const dt = this.lastTickMs > 0 ? (now - this.lastTickMs) / 1000 : 0.016;
+      this.lastTickMs = now;
+
+      if (!this.seeded) {
+        this.seedParticles();
+      } else if (!document.hidden) {
+        this.advanceParticles(dt);
+      }
+
+      vertCount = this.packVertices(stacked);
+      this.lastVertCount = vertCount;
+      if (vertCount === 0) {
+        if (!document.hidden) this.map.triggerRepaint();
+        return;
+      }
     }
 
     const proj = args.defaultProjectionData;
@@ -857,11 +878,13 @@ export class WindParticleLayer implements maplibregl.CustomLayerInterface {
       gl.uniform1f(bundle.uStacked, stacked ? 1.0 : 0.0);
 
       gl.bindBuffer(gl.ARRAY_BUFFER, this.vbo);
-      gl.bufferSubData(
-        gl.ARRAY_BUFFER,
-        0,
-        this.vertexData.subarray(0, vertCount * FLOATS_PER_VERTEX),
-      );
+      if (!freezeForZoom) {
+        gl.bufferSubData(
+          gl.ARRAY_BUFFER,
+          0,
+          this.vertexData.subarray(0, vertCount * FLOATS_PER_VERTEX),
+        );
+      }
 
       if (bundle.vao) {
         gl.bindVertexArray(bundle.vao);
@@ -908,7 +931,7 @@ export class WindParticleLayer implements maplibregl.CustomLayerInterface {
       resetCustomLayerGlState(gl);
     }
 
-    if (!document.hidden) {
+    if (!document.hidden && !this.interacting) {
       this.map.triggerRepaint();
     }
   }

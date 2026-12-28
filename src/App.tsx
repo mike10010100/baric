@@ -37,7 +37,7 @@ import { useSingleSiteLevel2 } from './hooks/useSingleSiteLevel2';
 import { useThemeAndPreferences } from './hooks/useThemeAndPreferences';
 import { useTripAndClip } from './hooks/useTripAndClip';
 import { resolveInitialCamera, useUrlHashSync } from './hooks/useUrlHashSync';
-import { RadarMap, type CameraCommand } from './map/RadarMap';
+import { RadarMap, type CameraCommand, type ZoomCommand } from './map/RadarMap';
 import {
   DEWPOINT_GRADIENT_CSS,
   SATELLITE_MODE_ORDER,
@@ -1114,6 +1114,8 @@ export default function App() {
   const [initDefaults] = useState(() => resolveInitialAppDefaults(initialUrl));
 
   const [cameraCommand, setCameraCommand] = useState<CameraCommand | null>(null);
+  const [zoomCommand, setZoomCommand] = useState<ZoomCommand | null>(null);
+  const zoomCommandNonceRef = useRef(0);
   const [cameraView, setCameraView] = useState<CameraView>(initialCamera);
   const cameraViewRef = useRef<CameraView>(initialCamera);
   const userInteractedCameraRef = useRef(initialUrl.hasCameraOverride);
@@ -1858,6 +1860,10 @@ export default function App() {
     if (headlineWatchdog) handleDismissWatchdogAlert(headlineWatchdog.alert);
   }, [handleDismissWatchdogAlert, headlineWatchdog]);
 
+  const handleZoomStep = useCallback((delta: -1 | 1) => {
+    setZoomCommand({ delta, nonce: ++zoomCommandNonceRef.current });
+  }, []);
+
   useKeyboardShortcuts({
     hasActiveAlert: Boolean(activeAlert),
     alertCenterOpen,
@@ -1909,6 +1915,8 @@ export default function App() {
     onToggleRhi: handleToggleRhi,
     onToggleSplitView: handleToggleSplitView,
     onToggleVolumetric3D: handleToggleVolumetric3D,
+    onZoomIn: () => handleZoomStep(1),
+    onZoomOut: () => handleZoomStep(-1),
   });
 
   const statusLabel = useMemo(
@@ -2182,6 +2190,7 @@ export default function App() {
             onToggleClipOpen={tripClip.handleToggleClipOpen}
             mapCaptureRef={tripClip.mapCaptureRef}
             cameraCommand={cameraCommand}
+            zoomCommand={zoomCommand}
             onMapClick={handleMapClick}
             onSelectBuoy={handleSelectBuoy}
             onSelectMetar={handleSelectMetar}

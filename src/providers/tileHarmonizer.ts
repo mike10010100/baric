@@ -102,6 +102,8 @@ const inflightFlows = new Set<string>();
 const fieldListeners = new Set<() => void>();
 let fieldCacheVersion = 0;
 let cacheGeneration = 0;
+let presenceMemoVersion = -1;
+const presenceMemo = new Map<string, CachedTilePresence[]>();
 
 function notifyFieldListeners(): void {
   fieldCacheVersion++;
@@ -177,8 +179,16 @@ export function getCachedTilePresenceForFrame(
   winterPrecip = true,
   includeCanada = false,
 ): CachedTilePresence[] {
+  if (presenceMemoVersion !== fieldCacheVersion) {
+    presenceMemo.clear();
+    presenceMemoVersion = fieldCacheVersion;
+  }
   const wFlag = winterPrecip ? 'w1' : 'w0';
   const tTag = `${timeIso || 'live'}/${iemOffset || 'now'}/`;
+  const memoKey = `${mode}|${wFlag}|${tTag}|${includeCanada ? 1 : 0}`;
+  const memoHit = presenceMemo.get(memoKey);
+  if (memoHit) return memoHit;
+
   const prefixes = [`${mode}/${wFlag}/256/${tTag}`, `${mode}/${wFlag}/512/${tTag}`];
   if (includeCanada && mode === 'unified') {
     prefixes.push(`canada-eccc/${wFlag}/256/${tTag}`);
@@ -206,7 +216,9 @@ export function getCachedTilePresenceForFrame(
       byCoord.set(rest, { z, x, y, empty: !hasEcho });
     }
   }
-  return Array.from(byCoord.values());
+  const result = Array.from(byCoord.values());
+  presenceMemo.set(memoKey, result);
+  return result;
 }
 
 /**

@@ -342,10 +342,51 @@ body,
   pointer-events: auto;
 }
 
-.canvas-utility-row {
+.canvas-utility-row,
+.canvas-nav-row {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+}
+
+.map-zoom-group {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 999px;
+}
+
+.map-zoom-btn {
+  width: 34px;
+  height: 34px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition:
+    background 140ms ease,
+    color 140ms ease,
+    opacity 140ms ease;
+}
+
+.map-zoom-btn:hover:not(:disabled) {
+  background: var(--surface-hover);
+}
+
+.map-zoom-btn:disabled {
+  opacity: 0.38;
+  cursor: not-allowed;
+}
+
+.map-zoom-divider {
+  width: 1px;
+  height: 18px;
+  background: var(--border);
+  flex-shrink: 0;
 }
 
 .map-util-btn {

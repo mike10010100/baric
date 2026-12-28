@@ -69,6 +69,8 @@ import {
   handleMapMouseMoveInteraction,
   type AlertHoverTip,
 } from './mapPointerTelemetry';
+import { MapZoomControls } from './MapZoomControls';
+import type { MapZoomStepper } from './mapZoomController';
 import {
   applyBuoysToMap,
   applyIsobarBundleToMap,
@@ -88,6 +90,7 @@ import {
   type CompositeRefs,
   type LoopRange,
   type RadarMapProps,
+  type ZoomCommand,
 } from './radarMapConstants';
 import {
   computeLevel2ReadyRange,
@@ -98,7 +101,7 @@ import { apply3DWorldState } from './terrain3d';
 import { syncOverlaysAndVectors } from './vectorOverlaySync';
 import { detectWebGL2Support } from './webglSupport';
 
-export type { CameraCommand };
+export type { CameraCommand, ZoomCommand };
 
 const LazyFallbackRadarMap = lazy(() => import('./FallbackRadarMap'));
 
@@ -157,6 +160,7 @@ export function RadarMap(props: RadarMapProps) {
           clipOpen={props.clipOpen}
           onToggleClipOpen={props.onToggleClipOpen}
           cameraCommand={props.cameraCommand}
+          zoomCommand={props.zoomCommand}
           onMapClick={props.onMapClick}
           onSelectAlert={props.onSelectAlert}
           onFrameReadinessChange={props.onFrameReadinessChange}
@@ -1502,6 +1506,10 @@ interface MapHudOverlaysProps {
   isPitched: boolean;
   compassNeedleRef: { current: SVGGElement | null };
   onResetOrientation: () => void;
+  atMinZoom: boolean;
+  atMaxZoom: boolean;
+  onZoomIn: () => void;
+  onZoomOut: () => void;
 }
 
 function MapUtilityButtons(props: {
@@ -1636,36 +1644,44 @@ function MapHudOverlays(props: MapHudOverlaysProps) {
           measureMode={props.measureMode}
           onToggleMeasureMode={props.onToggleMeasureMode}
         />
-        <button
-          type="button"
-          className={`compass-reset-btn glass-pill ${props.showCompass ? 'is-visible' : ''}`}
-          onClick={props.onResetOrientation}
-          aria-label={compassLabel}
-          aria-hidden={!props.showCompass}
-          tabIndex={props.showCompass ? 0 : -1}
-          title={compassLabel}
-        >
-          <svg viewBox="0 0 32 32" fill="none" aria-hidden="true">
-            <circle
-              cx="16"
-              cy="16"
-              r="12.5"
-              stroke="currentColor"
-              strokeOpacity="0.22"
-              strokeWidth="1.2"
-            />
-            <g ref={props.compassNeedleRef} className="compass-needle">
-              <path d="M16 5.5 L19.4 16 L16 14.3 L12.6 16 Z" fill="#f43f5e" />
-              <path
-                d="M16 26.5 L19.4 16 L16 17.7 L12.6 16 Z"
-                fill="currentColor"
-                fillOpacity="0.45"
+        <div className="canvas-nav-row">
+          <button
+            type="button"
+            className={`compass-reset-btn glass-pill ${props.showCompass ? 'is-visible' : ''}`}
+            onClick={props.onResetOrientation}
+            aria-label={compassLabel}
+            aria-hidden={!props.showCompass}
+            tabIndex={props.showCompass ? 0 : -1}
+            title={compassLabel}
+          >
+            <svg viewBox="0 0 32 32" fill="none" aria-hidden="true">
+              <circle
+                cx="16"
+                cy="16"
+                r="12.5"
+                stroke="currentColor"
+                strokeOpacity="0.22"
+                strokeWidth="1.2"
               />
-              <circle cx="16" cy="16" r="1.7" fill="currentColor" />
-            </g>
-          </svg>
-          <span className="compass-reset-lbl">{compassText}</span>
-        </button>
+              <g ref={props.compassNeedleRef} className="compass-needle">
+                <path d="M16 5.5 L19.4 16 L16 14.3 L12.6 16 Z" fill="#f43f5e" />
+                <path
+                  d="M16 26.5 L19.4 16 L16 17.7 L12.6 16 Z"
+                  fill="currentColor"
+                  fillOpacity="0.45"
+                />
+                <circle cx="16" cy="16" r="1.7" fill="currentColor" />
+              </g>
+            </svg>
+            <span className="compass-reset-lbl">{compassText}</span>
+          </button>
+          <MapZoomControls
+            onZoomIn={props.onZoomIn}
+            onZoomOut={props.onZoomOut}
+            atMinZoom={props.atMinZoom}
+            atMaxZoom={props.atMaxZoom}
+          />
+        </div>
       </div>
     </>
   );
@@ -1919,14 +1935,20 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
     clipRecording,
     onToggleClipOpen,
     cameraCommand,
+    zoomCommand,
   } = props;
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mirrorCrosshairRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<maplibregl.Map | null>(null);
+  const zoomStepperRef = useRef<MapZoomStepper | null>(null);
   const compassNeedleRef = useRef<SVGGElement | null>(null);
   const [isRotated, setIsRotated] = useState(false);
   const [isPitched, setIsPitched] = useState(false);
+  const [zoomBounds, setZoomBounds] = useState<{ atMin: boolean; atMax: boolean }>(() => ({
+    atMin: props.initialZoom <= 1.65,
+    atMax: props.initialZoom >= 14.95,
+  }));
   const [alertHoverTip, setAlertHoverTip] = useState<AlertHoverTip | null>(null);
   const [show3DHint, setShow3DHint] = useState(false);
   const hintTimerRef = useRef<number | null>(null);
@@ -2065,6 +2087,24 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
       map.touchPitch.disable();
     }
 
+    let zoomControllerDisposed = false;
+    let cleanupTrackpadZoom: (() => void) | null = null;
+    void import('./mapZoomController').then((mod) => {
+      if (zoomControllerDisposed) return;
+      cleanupTrackpadZoom = mod.attachTrackpadZoomEnhancer(map);
+      zoomStepperRef.current = mod.createMapZoomStepper(map);
+    });
+
+    const syncZoomBounds = () => {
+      const z = map.getZoom();
+      const atMin = z <= map.getMinZoom() + 0.05;
+      const atMax = z >= map.getMaxZoom() - 0.05;
+      setZoomBounds((prev) =>
+        prev.atMin === atMin && prev.atMax === atMax ? prev : { atMin, atMax },
+      );
+    };
+    syncZoomBounds();
+
     map.addControl(
       new maplibregl.AttributionControl({
         compact: true,
@@ -2142,7 +2182,9 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
       if (gpuSyncRaf) return;
       gpuSyncRaf = requestAnimationFrame(() => {
         gpuSyncRaf = 0;
-        reportReadiness();
+        if (!zoomInteractingRef.current) {
+          reportReadiness();
+        }
         syncGpuVisibility();
       });
     };
@@ -2382,16 +2424,21 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
     });
 
     let zoomSettleTimer: number | null = null;
-    map.on('zoomstart', () => {
+    map.on('zoomstart', (ev) => {
       if (zoomSettleTimer) {
         window.clearTimeout(zoomSettleTimer);
         zoomSettleTimer = null;
+      }
+      const origType = (ev as { originalEvent?: { type?: string } }).originalEvent?.type;
+      if (origType !== 'baric-zoom-control') {
+        zoomStepperRef.current?.reset();
       }
       clearTransientHover();
       zoomInteractingRef.current = true;
       gpuLayerRef.current?.setInteracting(true);
       gpuSatLayerRef.current?.setInteracting(true);
       stormReliefLayerRef.current?.setInteracting(true);
+      windLayerRef.current?.setInteracting(true);
       if (styleReadyRef.current) {
         applyZoomLayerVisibility(map, latestRef.current, true);
       }
@@ -2403,6 +2450,7 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
       forwardPrimaryMoveToSplitBus(map, latestRef.current.dualPaneSyncBus);
     });
     map.on('zoomend', () => {
+      syncZoomBounds();
       if (zoomSettleTimer) window.clearTimeout(zoomSettleTimer);
       zoomSettleTimer = window.setTimeout(() => {
         zoomSettleTimer = null;
@@ -2410,12 +2458,13 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
         gpuLayerRef.current?.setInteracting(false);
         gpuSatLayerRef.current?.setInteracting(false);
         stormReliefLayerRef.current?.setInteracting(false);
+        windLayerRef.current?.setInteracting(false);
         if (styleReadyRef.current) {
           applyZoomLayerVisibility(map, latestRef.current, false);
         }
         reportReadiness();
         syncGpuVisibility();
-      }, 180);
+      }, 220);
     });
 
     map.on('dataloading', (ev) => {
@@ -2425,7 +2474,11 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
       }
     });
     map.on('sourcedata', (ev) => {
-      if (ev.sourceId?.startsWith(COMP_PREFIX) && ev.isSourceLoaded) {
+      if (
+        ev.sourceId?.startsWith(COMP_PREFIX) &&
+        ev.isSourceLoaded &&
+        !zoomInteractingRef.current
+      ) {
         reportReadiness();
       }
       if (ev.sourceId === HIRES_ACTIVE || ev.sourceId?.startsWith(COMP_PREFIX)) {
@@ -2536,6 +2589,9 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
     });
 
     return () => {
+      zoomControllerDisposed = true;
+      cleanupTrackpadZoom?.();
+      zoomStepperRef.current = null;
       cleanupAttribution();
       cleanupSyncBus();
       canvasEl.removeEventListener('pointerleave', clearTransientHover);
@@ -3409,6 +3465,29 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
     });
   }, [cameraCommand]);
 
+  const stepMapZoom = (delta: number) => {
+    if (zoomStepperRef.current) {
+      zoomStepperRef.current.step(delta);
+      return;
+    }
+    const map = mapRef.current;
+    if (!map) return;
+    const target = Math.max(map.getMinZoom(), Math.min(map.getMaxZoom(), map.getZoom() + delta));
+    map.easeTo(
+      { zoom: target, duration: 240, essential: true },
+      { originalEvent: { type: 'baric-zoom-control' } },
+    );
+  };
+
+  // 6b. Incremental keyboard/button zoom commands (+ / −)
+  useEffect(() => {
+    if (!zoomCommand) return;
+    stepMapZoom(zoomCommand.delta);
+  }, [zoomCommand]);
+
+  const handleZoomIn = () => stepMapZoom(1);
+  const handleZoomOut = () => stepMapZoom(-1);
+
   const handleResetOrientation = () => {
     const map = mapRef.current;
     if (!map) return;
@@ -3454,6 +3533,10 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
         isPitched={isPitched}
         compassNeedleRef={compassNeedleRef}
         onResetOrientation={handleResetOrientation}
+        atMinZoom={zoomBounds.atMin}
+        atMaxZoom={zoomBounds.atMax}
+        onZoomIn={handleZoomIn}
+        onZoomOut={handleZoomOut}
       />
     </div>
   );

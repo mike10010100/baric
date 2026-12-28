@@ -386,8 +386,9 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
 
   /** Fast playhead update driven strictly by the single 60 FPS clock (or paused scrubber seek) */
   setPlayhead(playhead: number): void {
-    if (!Number.isFinite(playhead)) return;
+    if (!Number.isFinite(playhead) || Math.abs(playhead - this.playhead) < 0.0005) return;
     this.playhead = playhead;
+    if (!this.config.enabled) return;
     const hasTerrain = Boolean(this.map?.getTerrain());
     if (hasTerrain && this.config.isPlaying) {
       // In 3D Terrain mode, every `terrainTileRevision++` forces MapLibre to re-rasterize ALL
@@ -420,8 +421,9 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
    * and avoids optional neighbor re-uploads / async flow dispatch so WebGL scales smoothly at 60 FPS!
    */
   setInteracting(active: boolean): void {
+    if (this.interacting === active) return;
     this.interacting = active;
-    if (!active) {
+    if (!active && this.config.enabled) {
       this.terrainTileRevision++;
       this.map?.triggerRepaint();
     }
@@ -868,6 +870,7 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
     this.multiCovMemo.clear();
     this.lodTilesMemo = null;
     this.lastGoodZoom = null;
+    this.lastConfigSig = '';
 
     if (gl.isContextLost()) return;
 
