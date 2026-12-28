@@ -36,6 +36,7 @@ export interface ParsedUrlState {
   isobarsEnabled?: boolean;
   frontsEnabled?: boolean;
   metarsEnabled?: boolean;
+  snotelEnabled?: boolean;
   airQualityMode?: AirQualityMode;
   precipAccumMode?: PrecipAccumMode;
   forecastAccumStep?: ForecastAccumStep;
@@ -85,6 +86,7 @@ export interface ShareableAppState {
   isobarsEnabled: boolean;
   frontsEnabled?: boolean;
   metarsEnabled?: boolean;
+  snotelEnabled?: boolean;
   airQualityMode?: AirQualityMode;
   precipAccumMode?: PrecipAccumMode;
   forecastAccumStep?: ForecastAccumStep;
@@ -368,6 +370,9 @@ function parseOverlayParams(params: URLSearchParams, out: ParsedUrlState): void 
   applyBoolField(params, 'metars', out, (v) => {
     out.metarsEnabled = v;
   });
+  applyBoolField(params, 'snotel', out, (v) => {
+    out.snotelEnabled = v;
+  });
   const aqRaw = params.get('aqi');
   if (aqRaw === '1' || aqRaw === 'aqi' || aqRaw === 'smoke') {
     out.airQualityMode = 'aqi';
@@ -596,6 +601,7 @@ function appendOverlayParams(parts: string[], state: ShareableAppState): void {
     [state.isobarsEnabled, 'iso=1'],
     [Boolean(state.frontsEnabled), 'fronts=1'],
     [Boolean(state.metarsEnabled), 'metars=1'],
+    [Boolean(state.snotelEnabled), 'snotel=1'],
     [state.airQualityMode === 'aqi', 'aqi=1'],
     [state.airQualityMode === 'uv', 'aqi=uv'],
     [state.precipAccumMode === 'qpe24', 'accum=24h'],

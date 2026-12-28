@@ -466,6 +466,77 @@ async function installJourneyMocks(
       return;
     }
 
+    if (hostname === 'wcc.sc.egov.usda.gov' && pathname.includes('/awdbRestApi/services/v1/')) {
+      if (pathname.endsWith('/stations')) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify([
+            {
+              stationTriplet: '539:CA:SNTL',
+              stationId: '539',
+              stateCode: 'CA',
+              name: 'Independence Lake',
+              countyName: 'Sierra',
+              elevation: 8440,
+              latitude: 39.427,
+              longitude: -120.312,
+            },
+          ]),
+        });
+        return;
+      }
+      const isHourly = searchParams.get('duration') === 'HOURLY';
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify([
+          {
+            stationTriplet: '539:CA:SNTL',
+            data: [
+              {
+                stationElement: {
+                  elementCode: 'SNWD',
+                  durationName: isHourly ? 'HOURLY' : 'DAILY',
+                },
+                values: isHourly
+                  ? [{ date: '2026-12-27 18:00', value: 48 }]
+                  : [
+                      { date: '2026-12-24', value: 40 },
+                      { date: '2026-12-25', value: 44 },
+                      { date: '2026-12-26', value: 47 },
+                    ],
+              },
+              {
+                stationElement: {
+                  elementCode: 'WTEQ',
+                  durationName: isHourly ? 'HOURLY' : 'DAILY',
+                },
+                timingCentralTendencies: isHourly
+                  ? undefined
+                  : { medianPeak: { month: 4, day: 1, value: 41.2 } },
+                values: isHourly
+                  ? [{ date: '2026-12-27 18:00', value: 14.4 }]
+                  : [
+                      { date: '2026-12-24', value: 12.1, median: 13.0 },
+                      { date: '2026-12-25', value: 13.2, median: 13.4 },
+                      { date: '2026-12-26', value: 14.2, median: 13.6 },
+                    ],
+              },
+              {
+                stationElement: {
+                  elementCode: 'TOBS',
+                  durationName: isHourly ? 'HOURLY' : 'DAILY',
+                },
+                values: [{ date: isHourly ? '2026-12-27 18:00' : '2026-12-26', value: 24.5 }],
+              },
+            ],
+          },
+        ]),
+      });
+      return;
+    }
+
     if (hostname === 'ensemble-api.open-meteo.com' && pathname === '/v1/ensemble') {
       await route.fulfill({
         status: 200,
@@ -695,6 +766,9 @@ test.describe('Mobile, Search & Settings journeys', () => {
       const drawer = page.getByRole('complementary', { name: 'Local weather details' });
       await expect(drawer).toBeVisible();
       await expect(drawer.getByRole('button', { name: /Winter Storm Warning/i })).toBeVisible();
+      const snotelCard = drawer.getByLabel('USDA SNOTEL snowpack telemetry for Independence Lake');
+      await expect(snotelCard).toBeVisible();
+      await expect(snotelCard).toContainText('106% median');
 
       const viewport = { width: 390, height: 844 };
 
@@ -1001,12 +1075,14 @@ test.describe('Timeline & Weather Layers journeys', () => {
     await waitForMapReady(page);
     await page.waitForTimeout(250);
 
-    // Confirm off-by-default GPU layer chunks were not pre-loaded
+    // Confirm off-by-default GPU layer & SNOTEL chunks were not pre-loaded
     const lazyLayerPrefixes = [
       'GpuSatelliteLayer-',
       'WindParticleLayer-',
       'TemperatureLayer-',
       'AirQualityLayer-',
+      'snotel-',
+      'snotelOverlays-',
     ];
     expect(
       requestedAssets.filter((f) => lazyLayerPrefixes.some((prefix) => f.startsWith(prefix))),
@@ -1212,11 +1288,19 @@ test.describe('Trip Corridor, Nerd Dock & Measure journeys', () => {
     await proDock.getByRole('button', { name: /Exit$/i }).click();
     await expect(proDock.getByText(/US Domes/i)).toBeVisible();
 
-    // Exercise overlay toggle inside Nerd dock
+    // Exercise overlay toggles inside Nerd dock (SPC Day 1 + USDA SNOTEL)
     const spcBtn = proDock.getByRole('button', { name: /SPC Day 1/i });
     await expect(spcBtn).toHaveAttribute('aria-pressed', 'false');
     await spcBtn.click();
     await expect(spcBtn).toHaveAttribute('aria-pressed', 'true');
+
+    const snotelBtn = proDock.getByRole('button', { name: /SNOTEL/i });
+    await expect(snotelBtn).toHaveAttribute('aria-pressed', 'false');
+    await snotelBtn.click();
+    await expect(snotelBtn).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.getByText('SNOTEL · % Med')).toBeVisible();
+    await snotelBtn.click();
+    await expect(snotelBtn).toHaveAttribute('aria-pressed', 'false');
 
     // Open Measure ETA tool via map utility button and draw two points on the map canvas
     await page.getByRole('button', { name: 'Measure distance and storm ETA (M)' }).click();

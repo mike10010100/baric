@@ -28,6 +28,7 @@ import type {
   MetarObservation,
   PointWeather,
   RadarStation,
+  SnotelObservation,
   UnitPreferences,
   WeatherAlertFeature,
 } from '../types/radar';
@@ -49,6 +50,7 @@ interface LocationDrawerProps {
   precipEta: PrecipEtaSummary | null;
   selectedBuoy?: BuoyObservation | null;
   selectedMetar?: MetarObservation | null;
+  selectedSnotel?: SnotelObservation | null;
   wavesEnabled?: boolean;
   metarsEnabled?: boolean;
   compositeMode?: CompositeMode;
@@ -421,6 +423,7 @@ export function LocationDrawer(props: LocationDrawerProps) {
     precipEta,
     selectedBuoy = null,
     selectedMetar = null,
+    selectedSnotel = null,
     wavesEnabled = false,
     metarsEnabled = false,
     compositeMode = 'unified',
@@ -658,6 +661,7 @@ export function LocationDrawer(props: LocationDrawerProps) {
               weather={weather}
               selectedBuoy={selectedBuoy}
               selectedMetar={selectedMetar}
+              selectedSnotel={selectedSnotel}
               wavesEnabled={wavesEnabled}
               metarsEnabled={metarsEnabled}
               compositeMode={compositeMode}

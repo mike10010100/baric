@@ -5,6 +5,7 @@ import {
   CloudRain,
   Compass,
   Download,
+  Mountain,
   Plane,
   Ruler,
   Snowflake,
@@ -97,6 +98,8 @@ export interface SettingsPopoverProps {
   onToggleFronts: () => void;
   metarsEnabled: boolean;
   onToggleMetars: () => void;
+  snotelEnabled: boolean;
+  onToggleSnotel: () => void;
   airQualityMode: AirQualityMode;
   onCycleAirQuality: () => void;
   precipAccumMode: PrecipAccumMode;
@@ -759,6 +762,25 @@ function PrecipAccumSettingRow(props: {
   );
 }
 
+function SnotelSettingRow(props: { snotelEnabled: boolean; onToggleSnotel: () => void }) {
+  const { snotelEnabled, onToggleSnotel } = props;
+  return (
+    <div className="setting-label-row">
+      <span className="setting-label">SNOTEL Mountain Snowpack</span>
+      <button
+        type="button"
+        className={`chip-toggle is-waves ${snotelEnabled ? 'is-on' : ''}`}
+        onClick={onToggleSnotel}
+        aria-pressed={snotelEnabled}
+        title="Official USDA NRCS SNOTEL live snow depth, SWE & % of 1991–2020 median across 919 Western US & Alaska mountain sites"
+      >
+        <Mountain size={12} aria-hidden="true" style={{ marginRight: 4, verticalAlign: -1 }} />
+        {snotelEnabled ? 'Live' : 'Off'}
+      </button>
+    </div>
+  );
+}
+
 function TropicalSettingRow(props: { tropicalEnabled: boolean; onToggleTropical: () => void }) {
   const { tropicalEnabled, onToggleTropical } = props;
   return (
@@ -816,6 +838,8 @@ function LayersSettingsTab(props: {
   onToggleFronts: () => void;
   metarsEnabled: boolean;
   onToggleMetars: () => void;
+  snotelEnabled: boolean;
+  onToggleSnotel: () => void;
   airQualityMode: AirQualityMode;
   onCycleAirQuality: () => void;
   precipAccumMode: PrecipAccumMode;
@@ -861,6 +885,8 @@ function LayersSettingsTab(props: {
     onToggleFronts,
     metarsEnabled,
     onToggleMetars,
+    snotelEnabled,
+    onToggleSnotel,
     airQualityMode,
     onCycleAirQuality,
     precipAccumMode,
@@ -1056,6 +1082,7 @@ function LayersSettingsTab(props: {
           precipAccumMode={precipAccumMode}
           onCyclePrecipAccum={onCyclePrecipAccum}
         />
+        <SnotelSettingRow snotelEnabled={snotelEnabled} onToggleSnotel={onToggleSnotel} />
         <TropicalSettingRow tropicalEnabled={tropicalEnabled} onToggleTropical={onToggleTropical} />
       </div>
     </div>
@@ -1208,6 +1235,8 @@ export default function SettingsPopover(props: SettingsPopoverProps) {
     onToggleFronts,
     metarsEnabled,
     onToggleMetars,
+    snotelEnabled,
+    onToggleSnotel,
     airQualityMode,
     onCycleAirQuality,
     precipAccumMode,
@@ -1360,6 +1389,8 @@ export default function SettingsPopover(props: SettingsPopoverProps) {
           onToggleFronts={onToggleFronts}
           metarsEnabled={metarsEnabled}
           onToggleMetars={onToggleMetars}
+          snotelEnabled={snotelEnabled}
+          onToggleSnotel={onToggleSnotel}
           airQualityMode={airQualityMode}
           onCycleAirQuality={onCycleAirQuality}
           precipAccumMode={precipAccumMode}

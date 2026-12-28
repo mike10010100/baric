@@ -123,6 +123,7 @@ interface TelemetryReadouts {
   waveReadout: string | null;
   aqReadout: string | null;
   accumReadout: string | null;
+  snotelReadout: string | null;
 }
 
 function buildTelemetryReadouts(
@@ -147,6 +148,7 @@ function buildTelemetryReadouts(
     waveReadout: formatWaveTelemetry(telemetry, units),
     aqReadout: formatAqTelemetry(telemetry),
     accumReadout: formatAccumTelemetry(telemetry, units),
+    snotelReadout: telemetry.snotelLabel ?? null,
   };
 }
 
@@ -159,7 +161,8 @@ function hasAnyReadout(r: TelemetryReadouts): boolean {
     r.buoyReadout ||
     r.waveReadout ||
     r.aqReadout ||
-    r.accumReadout,
+    r.accumReadout ||
+    r.snotelReadout,
   );
 }
 
@@ -209,6 +212,7 @@ function SingleSiteTelemetryPill(props: {
       {readouts.dewpointReadout && <span className="tel-buoy">{readouts.dewpointReadout}</span>}
       {readouts.aqReadout && <span className="tel-aq">{readouts.aqReadout}</span>}
       {readouts.accumReadout && <span className="tel-waves">{readouts.accumReadout}</span>}
+      {readouts.snotelReadout && <span className="tel-waves">{readouts.snotelReadout}</span>}
       {readouts.buoyReadout && <span className="tel-buoy">{readouts.buoyReadout}</span>}
       {readouts.waveReadout && <span className="tel-waves">{readouts.waveReadout}</span>}
       {readouts.pressureReadout && <span className="tel-pressure">{readouts.pressureReadout}</span>}
@@ -258,6 +262,7 @@ export function TelemetryBar({
     waveReadout,
     aqReadout,
     accumReadout,
+    snotelReadout,
   } = readouts;
   const ptype = telemetry.compositePrecipType ?? 'rain';
   const coverage = describeRadarCoverageAt(telemetry.lat, telemetry.lon, compositeMode);
@@ -330,6 +335,14 @@ export function TelemetryBar({
           title="Observed 24h / 72h Precipitation Accumulation (QPE) or Ground Snow Depth"
         >
           {accumReadout}
+        </span>
+      )}
+      {snotelReadout && (
+        <span
+          className="tel-waves"
+          title="Live USDA NRCS SNOTEL mountain snowpack station — click for full telemetry"
+        >
+          {snotelReadout}
         </span>
       )}
       {buoyReadout && (

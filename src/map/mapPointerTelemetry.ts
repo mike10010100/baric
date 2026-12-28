@@ -3,6 +3,7 @@ import { resolveRawMoment, selectSweepForMoment } from '../nexrad/level2Parser';
 import { applyStormRelativeVelocity, samplePolarTilt } from '../nexrad/polarMath';
 import type * as EchoTopsModule from '../providers/echoTops';
 import type * as MarineModule from '../providers/marine';
+import type * as SnotelModule from '../providers/snotel';
 import { sampleSteeringVectorAt } from '../providers/steeringFlow';
 import type * as TemperatureModule from '../providers/temperature';
 import { sampleCompositeAt } from '../providers/tileHarmonizer';
@@ -22,6 +23,7 @@ import {
   type MetarObservation,
   type PrecipAccumGrid,
   type SingleSiteProduct,
+  type SnotelObservation,
   type TemperatureGrid,
   type WindGrid,
   type WinterForecastGrid,
@@ -33,6 +35,8 @@ import {
   BUOYS_DOT,
   FORECAST_NDFD_FILL,
   METARS_DOT,
+  SNOTEL_DOT,
+  SNOTEL_LABEL,
   STATIONS_DOT,
   STATIONS_GLOW,
   STORM_CELLS_DOT,
@@ -54,6 +58,7 @@ export interface AlertHoverTip {
 
 export interface MouseMoveContext {
   buoysById: Map<string, BuoyObservation>;
+  snotelById?: Map<string, SnotelObservation>;
   windGrid: WindGrid | null;
   marineGrid: MarineGrid | null;
   tempGrid: TemperatureGrid | null;
@@ -61,6 +66,7 @@ export interface MouseMoveContext {
   accumGrid: PrecipAccumGrid | null;
   winterForecastGrid: WinterForecastGrid | null;
   marineMod: typeof MarineModule | null;
+  snotelMod?: typeof SnotelModule | null;
   tempMod: typeof TemperatureModule | null;
   echoTopsMod: typeof EchoTopsModule | null;
   winterForecastMod: typeof WinterForecastModule | null;
@@ -127,6 +133,26 @@ function tryHandleMetarClick(
     cur.onSelectMetar(metar);
   } else {
     cur.onMapClick(metar.lat, metar.lon);
+  }
+  return true;
+}
+
+function tryHandleSnotelClick(
+  map: maplibregl.Map,
+  point: maplibregl.Point,
+  cur: RadarMapProps,
+  snotelById?: Map<string, SnotelObservation>,
+): boolean {
+  if (!cur.snotelEnabled || !snotelById || !map.getLayer(SNOTEL_DOT)) return false;
+  const layers = map.getLayer(SNOTEL_LABEL) ? [SNOTEL_DOT, SNOTEL_LABEL] : [SNOTEL_DOT];
+  const snotelId = queryTopFeatureId(map, point, layers);
+  const obs = snotelId ? snotelById.get(snotelId) : undefined;
+  if (!obs) return false;
+  cur.onSelectStormCell(null);
+  if (cur.onSelectSnotel) {
+    cur.onSelectSnotel(obs);
+  } else {
+    cur.onMapClick(obs.lat, obs.lon);
   }
   return true;
 }
@@ -199,6 +225,7 @@ export function handleMapClickInteraction(
   cur: RadarMapProps,
   buoysById: Map<string, BuoyObservation>,
   metarsById?: Map<string, MetarObservation>,
+  snotelById?: Map<string, SnotelObservation>,
 ): void {
   if (cur.rhiMode && !cur.rhiBaseline) {
     cur.onRhiClick?.({ lat: e.lngLat.lat, lon: e.lngLat.lng });
@@ -226,6 +253,7 @@ export function handleMapClickInteraction(
   if (tryHandleTropicalClick(map, e.point, cur)) return;
   if (tryHandleStationOrBuoyClick(map, e.point, cur, buoysById)) return;
   if (metarsById && tryHandleMetarClick(map, e.point, cur, metarsById)) return;
+  if (tryHandleSnotelClick(map, e.point, cur, snotelById)) return;
   if (tryHandleAirNowClick(map, e.point, cur)) return;
 
   if (cur.overlays.nwsAlerts && map.getLayer(ALERTS_FILL)) {
@@ -242,28 +270,22 @@ export function handleMapClickInteraction(
 }
 
 function getInteractiveHoverLayers(map: maplibregl.Map, cur: RadarMapProps): string[] {
+  const candidates: Array<[boolean, string, string?]> = [
+    [Boolean(cur.tripOpen), TRIP_PTS_LAYER],
+    [cur.overlays.stormTracks, STORM_CELLS_DOT, STORM_CELLS_HALO],
+    [true, STATIONS_DOT],
+    [cur.wavesEnabled, BUOYS_DOT],
+    [Boolean(cur.metarsEnabled), METARS_DOT],
+    [Boolean(cur.snotelEnabled), SNOTEL_DOT],
+    [cur.airQualityMode === 'aqi', AIRNOW_MONITORS_DOT],
+    [Boolean(cur.tropicalEnabled), TROPICAL_EYES_SYMBOL],
+    [cur.overlays.nwsAlerts, ALERTS_FILL],
+  ];
   const layers: string[] = [];
-  if (cur.tripOpen && map.getLayer(TRIP_PTS_LAYER)) {
-    layers.push(TRIP_PTS_LAYER);
-  }
-  if (cur.overlays.stormTracks && map.getLayer(STORM_CELLS_DOT)) {
-    layers.push(STORM_CELLS_DOT, STORM_CELLS_HALO);
-  }
-  if (map.getLayer(STATIONS_DOT)) layers.push(STATIONS_DOT);
-  if (cur.wavesEnabled && map.getLayer(BUOYS_DOT)) {
-    layers.push(BUOYS_DOT);
-  }
-  if (cur.metarsEnabled && map.getLayer(METARS_DOT)) {
-    layers.push(METARS_DOT);
-  }
-  if (cur.airQualityMode === 'aqi' && map.getLayer(AIRNOW_MONITORS_DOT)) {
-    layers.push(AIRNOW_MONITORS_DOT);
-  }
-  if (cur.tropicalEnabled && map.getLayer(TROPICAL_EYES_SYMBOL)) {
-    layers.push(TROPICAL_EYES_SYMBOL);
-  }
-  if (cur.overlays.nwsAlerts && map.getLayer(ALERTS_FILL)) {
-    layers.push(ALERTS_FILL);
+  for (const [enabled, primary, secondary] of candidates) {
+    if (!enabled || !map.getLayer(primary)) continue;
+    layers.push(primary);
+    if (secondary) layers.push(secondary);
   }
   return layers;
 }
@@ -595,6 +617,21 @@ function sampleHoveredBuoy(
   return bid ? (buoysById.get(bid) ?? null) : null;
 }
 
+function sampleHoveredSnotelLabel(
+  map: maplibregl.Map,
+  point: maplibregl.Point,
+  cur: RadarMapProps,
+  ctx: MouseMoveContext,
+): string | null {
+  if (!cur.snotelEnabled || !ctx.snotelById || !ctx.snotelMod || !map.getLayer(SNOTEL_DOT)) {
+    return null;
+  }
+  const layers = map.getLayer(SNOTEL_LABEL) ? [SNOTEL_DOT, SNOTEL_LABEL] : [SNOTEL_DOT];
+  const sid = queryTopFeatureId(map, point, layers);
+  const obs = sid ? ctx.snotelById.get(sid) : undefined;
+  return obs ? ctx.snotelMod.formatSnotelHoverLabel(obs, cur.units) : null;
+}
+
 function buildCompositeTelemetry(
   map: maplibregl.Map,
   e: maplibregl.MapMouseEvent,
@@ -637,6 +674,7 @@ function buildCompositeTelemetry(
   const aqSample = sampleHoveredAirQuality(cur, ctx.aqGrid, lat, lon, forecastHour);
   const accumSample = sampleHoveredAccum(cur, ctx.accumGrid, lat, lon);
   const forecastAccumLabel = sampleHoveredForecastAccum(map, e.point, cur, ctx, lat, lon);
+  const snotelLabel = sampleHoveredSnotelLabel(map, e.point, cur, ctx);
   const hoveredBuoy = sampleHoveredBuoy(map, e.point, cur.wavesEnabled, ctx.buoysById);
 
   const { echoTopKft, echoTopSource } = resolveCursorEchoTop(
@@ -671,6 +709,7 @@ function buildCompositeTelemetry(
     accumRain72Mm: accumSample.rain72Mm,
     accumSnowDepthM: accumSample.snowDepthM,
     forecastAccumLabel,
+    snotelLabel,
     waveHeightM: hoveredBuoy?.waveHeightM ?? marineSample?.waveHeightM ?? null,
     wavePeriodS: hoveredBuoy?.dominantPeriodS ?? marineSample?.wavePeriodS ?? null,
     waveDirDeg: hoveredBuoy?.meanWaveDirDeg ?? marineSample?.waveDirDeg ?? null,

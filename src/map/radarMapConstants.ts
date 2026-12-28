@@ -20,6 +20,7 @@ import type {
   RadarStation,
   ResolvedTheme,
   SingleSiteProduct,
+  SnotelObservation,
   StormCellAttribute,
   StormMotionVector,
   StormTracksBundle,
@@ -76,6 +77,7 @@ export interface RadarMapProps {
   isobarsEnabled: boolean;
   frontsEnabled?: boolean;
   metarsEnabled?: boolean;
+  snotelEnabled?: boolean;
   airQualityMode?: AirQualityMode;
   precipAccumMode?: PrecipAccumMode;
   forecastAccumStep?: ForecastAccumStep;
@@ -149,6 +151,7 @@ export interface RadarMapProps {
   onMapClick: (lat: number, lon: number) => void;
   onSelectBuoy?: (buoy: BuoyObservation) => void;
   onSelectMetar?: (metar: MetarObservation) => void;
+  onSelectSnotel?: (obs: SnotelObservation) => void;
   onSelectTropicalCyclone?: (storm: TropicalCyclone) => void;
   onSelectStation: (station: RadarStation) => void;
   onSelectAlert: (alert: WeatherAlertFeature) => void;
@@ -215,6 +218,9 @@ export const METARS_SOURCE = 'baric-metars-src';
 export const METARS_WIND = 'baric-metars-wind';
 export const METARS_DOT = 'baric-metars-dot';
 export const METARS_LABEL = 'baric-metars-label';
+export const SNOTEL_SOURCE = 'baric-snotel-src';
+export const SNOTEL_DOT = 'baric-snotel-dot';
+export const SNOTEL_LABEL = 'baric-snotel-label';
 export const SWELL_ARROWS_SOURCE = 'baric-swell-arrows-src';
 export const SWELL_ARROWS_LAYER = 'baric-swell-arrows-layer';
 export const SWELL_ARROW_IMG_DARK = 'baric-swell-arrow-dark';

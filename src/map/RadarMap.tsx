@@ -13,6 +13,7 @@ import type { IsobarGeoJsonBundle } from '../providers/isobars';
 import type { IsobarWorkerRequest, IsobarWorkerResponse } from '../providers/isobarWorker';
 import type * as LightningModule from '../providers/lightning';
 import type * as MarineModule from '../providers/marine';
+import type * as SnotelModule from '../providers/snotel';
 import { sampleSteeringVectorAt, setSharedWindGrid } from '../providers/steeringFlow';
 import type * as TemperatureModule from '../providers/temperature';
 import { onTileFieldCached, registerBaricTileProtocol } from '../providers/tileHarmonizer';
@@ -34,6 +35,7 @@ import {
   type PrecipAccumMode,
   type RadarQualityState,
   type ResolvedTheme,
+  type SnotelObservation,
   type StormTracksBundle,
   type TempOverlayField,
   type TemperatureGrid,
@@ -990,6 +992,75 @@ function createMetarsRefreshController(deps: {
   };
 }
 
+function createSnotelRefreshController(deps: {
+  map: maplibregl.Map;
+  snotelRef: { current: SnotelObservation[] };
+  snotelByIdRef: { current: Map<string, SnotelObservation> };
+  snotelModRef: { current: typeof SnotelModule | null };
+  snotelAbortRef: { current: AbortController | null };
+  getLatest: () => RadarMapProps;
+}) {
+  return (cur: {
+    snotelEnabled?: boolean;
+    units: UnitPreferences;
+    theme: ResolvedTheme;
+    basemap: BasemapStyle;
+  }) => {
+    const mapTheme: ResolvedTheme = cur.basemap === 'vector' ? cur.theme : 'dark';
+    if (!cur.snotelEnabled) {
+      deps.snotelAbortRef.current?.abort();
+      deps.snotelAbortRef.current = null;
+      if (deps.snotelRef.current.length > 0) {
+        void import('./snotelOverlays').then(({ applySnotelToMap }) =>
+          applySnotelToMap(deps.map, null, false, mapTheme),
+        );
+      }
+      return;
+    }
+
+    const b = deps.map.getBounds();
+    const vp = {
+      west: b.getWest(),
+      south: b.getSouth(),
+      east: b.getEast(),
+      north: b.getNorth(),
+    };
+    const zoom = deps.map.getZoom();
+
+    deps.snotelAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    deps.snotelAbortRef.current = ctrl;
+
+    void Promise.all([import('../providers/snotel'), import('./snotelOverlays')])
+      .then(async ([snotelMod, { applySnotelToMap }]) => {
+        deps.snotelModRef.current = snotelMod;
+        if (deps.snotelRef.current.length > 0) {
+          applySnotelToMap(
+            deps.map,
+            snotelMod.buildSnotelGeoJson(deps.snotelRef.current, cur.units),
+            true,
+            mapTheme,
+          );
+        }
+        const obs = await snotelMod.fetchViewportSnotel(vp, zoom, ctrl.signal);
+        if (ctrl.signal.aborted) return;
+        deps.snotelRef.current = obs;
+        const byId = new Map<string, SnotelObservation>();
+        for (const item of obs) byId.set(item.triplet, item);
+        deps.snotelByIdRef.current = byId;
+        const latest = deps.getLatest();
+        const latestTheme: ResolvedTheme = latest.basemap === 'vector' ? latest.theme : 'dark';
+        applySnotelToMap(
+          deps.map,
+          snotelMod.buildSnotelGeoJson(obs, latest.units),
+          Boolean(latest.snotelEnabled),
+          latestTheme,
+        );
+      })
+      .catch(() => {});
+  };
+}
+
 interface AirQualityControllerDeps {
   map: maplibregl.Map;
   aqLayerRef: { current: AirQualityLayer | null };
@@ -1678,6 +1749,7 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
     isobarsEnabled,
     frontsEnabled = false,
     metarsEnabled = false,
+    snotelEnabled = false,
     airQualityMode = 'off',
     precipAccumMode = 'off',
     forecastAccumStep = 'total',
@@ -1784,6 +1856,10 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
   const metarsRef = useRef<MetarObservation[]>([]);
   const metarsByIdRef = useRef<Map<string, MetarObservation>>(new Map());
   const metarsAbortRef = useRef<AbortController | null>(null);
+  const snotelRef = useRef<SnotelObservation[]>([]);
+  const snotelByIdRef = useRef<Map<string, SnotelObservation>>(new Map());
+  const snotelModRef = useRef<typeof SnotelModule | null>(null);
+  const snotelAbortRef = useRef<AbortController | null>(null);
   const aqLayerRef = useRef<AirQualityLayer | null>(null);
   const aqGridRef = useRef<AirQualityGrid | null>(null);
   const smokeGeoRef = useRef<GeoJSON.FeatureCollection | null>(null);
@@ -1834,6 +1910,14 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
   const refreshMetarsRef = useRef<
     (input: {
       metarsEnabled?: boolean;
+      units: UnitPreferences;
+      theme: ResolvedTheme;
+      basemap: BasemapStyle;
+    }) => void
+  >(() => {});
+  const refreshSnotelRef = useRef<
+    (input: {
+      snotelEnabled?: boolean;
       units: UnitPreferences;
       theme: ResolvedTheme;
       basemap: BasemapStyle;
@@ -2086,6 +2170,16 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
     });
     refreshMetarsRef.current = refreshMetars;
 
+    const refreshSnotel = createSnotelRefreshController({
+      map,
+      snotelRef,
+      snotelByIdRef,
+      snotelModRef,
+      snotelAbortRef,
+      getLatest: () => latestRef.current,
+    });
+    refreshSnotelRef.current = refreshSnotel;
+
     const refreshAq = createAirQualityRefreshController({
       map,
       aqLayerRef,
@@ -2139,12 +2233,14 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
         latestRef.current,
         buoysByIdRef.current,
         metarsByIdRef.current,
+        snotelByIdRef.current,
       );
     });
 
     map.on('mousemove', (e) => {
       handleMapMouseMoveInteraction(map, e, latestRef.current, {
         buoysById: buoysByIdRef.current,
+        snotelById: snotelByIdRef.current,
         windGrid: windGridRef.current,
         marineGrid: marineGridRef.current,
         tempGrid: tempGridRef.current,
@@ -2152,6 +2248,7 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
         accumGrid: accumGridRef.current,
         winterForecastGrid: winterForecastGridRef.current,
         marineMod: marineModRef.current,
+        snotelMod: snotelModRef.current,
         tempMod: tempModRef.current,
         echoTopsMod: echoTopsModRef.current,
         winterForecastMod: winterForecastModRef.current,
@@ -2251,6 +2348,7 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
     const marineTimerRef = { current: null as number | null };
     const tempTimerRef = { current: null as number | null };
     const metarsTimerRef = { current: null as number | null };
+    const snotelTimerRef = { current: null as number | null };
     const aqTimerRef = { current: null as number | null };
     const accumTimerRef = { current: null as number | null };
     const scheduleDebounced = (
@@ -2303,6 +2401,12 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
           delayMs: 550,
         },
         {
+          enabled: Boolean(cur.snotelEnabled),
+          timerRef: snotelTimerRef,
+          run: () => refreshSnotel(latestRef.current),
+          delayMs: 600,
+        },
+        {
           enabled: Boolean(cur.airQualityMode && cur.airQualityMode !== 'off'),
           timerRef: aqTimerRef,
           run: () => refreshAq(latestRef.current),
@@ -2334,6 +2438,7 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
         marineTimerRef,
         tempTimerRef,
         metarsTimerRef,
+        snotelTimerRef,
         aqTimerRef,
         accumTimerRef,
       ]) {
@@ -2350,6 +2455,7 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
         tempAbortRef,
         frontsAbortRef,
         metarsAbortRef,
+        snotelAbortRef,
         aqAbortRef,
         accumAbortRef,
       ]) {
@@ -2478,6 +2584,7 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
           refreshTempRef.current(cur);
           refreshFrontsRef.current(cur);
           refreshMetarsRef.current(cur);
+          refreshSnotelRef.current(cur);
           refreshAqRef.current(cur);
           refreshAccumRef.current(cur);
           if (cur.tropicalEnabled && cur.tropicalBundle) {
@@ -2865,6 +2972,12 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
     if (!styleReadyRef.current) return;
     refreshMetarsRef.current({ metarsEnabled, units, theme, basemap });
   }, [metarsEnabled, units, theme, basemap]);
+
+  // 3b6b. Synchronize Official USDA NRCS SNOTEL Mountain Snowpack Telemetry
+  useEffect(() => {
+    if (!styleReadyRef.current) return;
+    refreshSnotelRef.current({ snotelEnabled, units, theme, basemap });
+  }, [snotelEnabled, units, theme, basemap]);
 
   // 3b7. Synchronize Global Air Quality (US AQI + NOAA NDGD Smoke Plumes) & UV Index layer
   useEffect(() => {
