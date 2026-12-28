@@ -146,12 +146,17 @@ export function computeTenDayRange(
   }
   let minC = Infinity;
   let maxC = -Infinity;
-  for (const d of daily) {
+  for (let i = 0; i < daily.length; i++) {
+    const d = daily[i];
     const ai = ensByDate.get(d.date);
     const sel = selectModelStatsForDay(ai, modelFilter);
     if (sel) {
       minC = Math.min(minC, sel.tempMinC.p10);
       maxC = Math.max(maxC, sel.tempMaxC.p90);
+      if (i === 0 && modelFilter === 'all') {
+        minC = Math.min(minC, d.tempMinC);
+        maxC = Math.max(maxC, d.tempMaxC);
+      }
     } else {
       minC = Math.min(minC, d.tempMinC);
       maxC = Math.max(maxC, d.tempMaxC);

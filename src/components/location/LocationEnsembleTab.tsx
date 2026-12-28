@@ -76,16 +76,22 @@ function computeBarPercents(
   day: DailyForecastPoint,
   sel: SelectedModelDayStats | null,
   tenDayRange: TenDayRange,
+  idx: number,
+  modelFilter: EnsembleModelFilter,
 ) {
-  const lowC = sel ? sel.tempMinC.p50 : day.tempMinC;
-  const highC = sel ? sel.tempMaxC.p50 : day.tempMaxC;
+  const anchorLocalToday = idx === 0 && modelFilter === 'all';
+  const lowC = sel && !anchorLocalToday ? sel.tempMinC.p50 : day.tempMinC;
+  const highC = sel && !anchorLocalToday ? sel.tempMaxC.p50 : day.tempMaxC;
   const barLeftPct = clampPct(((lowC - tenDayRange.minC) / tenDayRange.spanC) * 100);
   const barRightPct = Math.max(
     barLeftPct + 4,
     clampPct(((highC - tenDayRange.minC) / tenDayRange.spanC) * 100),
   );
   const p10LeftPct = sel
-    ? clampPct(((sel.tempMinC.p10 - tenDayRange.minC) / tenDayRange.spanC) * 100)
+    ? Math.min(
+        barLeftPct,
+        clampPct(((sel.tempMinC.p10 - tenDayRange.minC) / tenDayRange.spanC) * 100),
+      )
     : barLeftPct;
   const p90RightPct = sel
     ? Math.max(
@@ -403,6 +409,8 @@ function EnsembleDayRow(props: {
     day,
     sel,
     tenDayRange,
+    idx,
+    modelFilter,
   );
 
   const precipPct = sel

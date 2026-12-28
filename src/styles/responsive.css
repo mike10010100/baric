@@ -557,8 +557,8 @@
     min-width: 104px;
   }
 
-  .active-overlay-pills .temp-legend-scale {
-    min-width: 120px;
+  .active-overlay-pills .wave-legend-scale.temp-legend-scale {
+    min-width: 164px;
   }
 
   .split-pane-hud {

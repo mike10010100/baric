@@ -2,6 +2,7 @@ import type * as maplibregl from 'maplibre-gl';
 import type { PolarRadarLayer } from '../nexrad/PolarRadarLayer';
 import type { VolumetricRadarLayer } from '../nexrad/VolumetricRadarLayer';
 import type { IsobarGeoJsonBundle } from '../providers/isobars';
+import type { TempCityAnchor } from '../providers/temperature';
 import type { ResolvedTheme, UnitPreferences } from '../types/radar';
 import type { AirQualityLayer } from './AirQualityLayer';
 import type { GpuRadarLayer } from './GpuRadarLayer';
@@ -190,14 +191,31 @@ function setupCustomWebGlAndSwellLayers(
   addOptionalCustomLayer(map, layers.volumetricLayer);
 }
 
-function findFirstSymbolLayerId(
+const PLACE_SYMBOL_BEFORE_IDS = new Set([
+  'place_other',
+  'place_suburb',
+  'place_village',
+  'place_town',
+  'place_city',
+  'place_city_large',
+  'label_other',
+  'label_village',
+  'label_town',
+  'label_state',
+  'label_city',
+  'label_city_capital',
+]);
+
+function findTempLabelsBeforeId(
   map: maplibregl.Map,
   fallback: string | undefined,
 ): string | undefined {
   const layers = map.getStyle()?.layers;
   if (!layers) return fallback;
-  const firstSymbol = layers.find((l) => l.type === 'symbol');
-  return firstSymbol?.id ?? fallback;
+  const placeSym = layers.find((l) => l.type === 'symbol' && PLACE_SYMBOL_BEFORE_IDS.has(l.id));
+  if (placeSym) return placeSym.id;
+  const basemapSym = layers.find((l) => l.type === 'symbol' && !l.id.startsWith('baric-'));
+  return basemapSym?.id ?? fallback;
 }
 
 function setupTempLabelsLayer(
@@ -207,7 +225,7 @@ function setupTempLabelsLayer(
 ): void {
   if (map.getSource(TEMP_LABELS_SOURCE)) return;
   const isDark = theme === 'dark';
-  const beforeSymbol = findFirstSymbolLayerId(map, anchor);
+  const beforeSymbol = findTempLabelsBeforeId(map, anchor);
   map.addSource(TEMP_LABELS_SOURCE, { type: 'geojson', data: EMPTY_FC });
   map.addLayer(
     {
@@ -218,9 +236,12 @@ function setupTempLabelsLayer(
         visibility: 'none',
         'text-field': ['get', 'label'],
         'text-font': ['Noto Sans Bold'],
-        'text-size': ['interpolate', ['linear'], ['zoom'], 3, 10.5, 7, 12, 10, 13],
+        'text-size': ['interpolate', ['linear'], ['zoom'], 3, 10.5, 7, 11.5, 10, 12.5],
+        'text-anchor': 'top',
+        'text-offset': [0, 1.35],
         'text-allow-overlap': false,
-        'text-padding': 42,
+        'text-padding': 2,
+        'symbol-sort-key': ['coalesce', ['get', 'priority'], 50],
         'symbol-avoid-edges': true,
       },
       paint: {
@@ -230,7 +251,7 @@ function setupTempLabelsLayer(
           isDark ? '#bae6fd' : '#0369a1',
           isDark ? '#fff7ed' : '#0f172a',
         ],
-        'text-halo-color': isDark ? 'rgba(6, 13, 26, 0.92)' : 'rgba(255, 255, 255, 0.96)',
+        'text-halo-color': isDark ? 'rgba(6, 13, 26, 0.94)' : 'rgba(255, 255, 255, 0.96)',
         'text-halo-width': 2.2,
       },
     },
@@ -1274,6 +1295,122 @@ export function applyBuoysToMap(
   if (map.getLayer(BUOYS_LABEL)) {
     map.setLayoutProperty(BUOYS_LABEL, 'visibility', hasData ? 'visible' : 'none');
   }
+}
+
+const CITY_ANCHOR_LAYER_PRIORITIES = new Map<string, number>([
+  ['place_city_large', 10],
+  ['label_city_capital', 10],
+  ['place_city', 20],
+  ['label_city', 20],
+  ['place_town', 35],
+  ['label_town', 35],
+  ['place_village', 55],
+  ['label_village', 55],
+]);
+
+function resolveCityAnchorPriority(
+  layerId: string,
+  props: Record<string, unknown> | undefined,
+): number {
+  const base = CITY_ANCHOR_LAYER_PRIORITIES.get(layerId) ?? 50;
+  const rawRank = props?.rank;
+  const rankBoost =
+    typeof rawRank === 'number' && Number.isFinite(rawRank)
+      ? Math.max(0, Math.min(12, Math.round(rawRank)))
+      : 6;
+  return base + rankBoost;
+}
+
+function insertCityAnchorFeature(
+  dedup: Map<string, TempCityAnchor>,
+  feat: maplibregl.MapGeoJSONFeature,
+): void {
+  if (feat.geometry.type !== 'Point') return;
+  const [lon, lat] = feat.geometry.coordinates;
+  if (!Number.isFinite(lat) || !Number.isFinite(lon)) return;
+  const key = `${lat.toFixed(2)},${lon.toFixed(2)}`;
+  const priority = resolveCityAnchorPriority(feat.layer.id, feat.properties);
+  const prev = dedup.get(key);
+  if (!prev || priority < prev.priority) {
+    dedup.set(key, { lat, lon, priority });
+  }
+}
+
+function resolveSourcePlacePriority(
+  props: Record<string, unknown> | undefined,
+  zoom: number,
+): number | null {
+  const cls = props?.class;
+  if (cls !== 'city' && cls !== 'town' && cls !== 'village') return null;
+  if (cls === 'town' && zoom < 5.5) return null;
+  if (cls === 'village' && zoom < 9) return null;
+  const isCap = typeof props?.capital === 'number' && props.capital <= 4;
+  const base = cls === 'city' ? (isCap ? 10 : 20) : cls === 'town' ? 35 : 55;
+  const rawRank = props?.rank;
+  const rankBoost =
+    typeof rawRank === 'number' && Number.isFinite(rawRank)
+      ? Math.max(0, Math.min(12, Math.round(rawRank)))
+      : 6;
+  return base + rankBoost;
+}
+
+function collectSourceCityAnchors(map: maplibregl.Map): TempCityAnchor[] {
+  if (!map.getSource('openmaptiles')) return [];
+  let features: maplibregl.GeoJSONFeature[];
+  try {
+    features = map.querySourceFeatures('openmaptiles', { sourceLayer: 'place' });
+  } catch {
+    return [];
+  }
+  const b = map.getBounds();
+  const zoom = map.getZoom();
+  const dedup = new Map<string, TempCityAnchor>();
+  for (const feat of features) {
+    if (feat.geometry.type !== 'Point') continue;
+    const [lon, lat] = feat.geometry.coordinates;
+    if (lat < b.getSouth() || lat > b.getNorth() || lon < b.getWest() || lon > b.getEast()) {
+      continue;
+    }
+    const priority = resolveSourcePlacePriority(feat.properties, zoom);
+    if (priority === null) continue;
+    const key = `${lat.toFixed(2)},${lon.toFixed(2)}`;
+    const prev = dedup.get(key);
+    if (!prev || priority < prev.priority) dedup.set(key, { lat, lon, priority });
+  }
+  return Array.from(dedup.values())
+    .toSorted((a, b2) => a.priority - b2.priority)
+    .slice(0, 200);
+}
+
+/**
+ * Extracts visible city/town points from the active vector basemap so temperature
+ * labels align directly beneath city dots worldwide, falling back to loaded vector
+ * place tiles during cold start before initial symbol placement completes.
+ */
+export function collectRenderedCityAnchors(map: maplibregl.Map): TempCityAnchor[] {
+  const activeLayers: string[] = [];
+  for (const id of CITY_ANCHOR_LAYER_PRIORITIES.keys()) {
+    if (map.getLayer(id)) activeLayers.push(id);
+  }
+  if (activeLayers.length === 0) return [];
+
+  let features: maplibregl.MapGeoJSONFeature[];
+  try {
+    features = map.queryRenderedFeatures({ layers: activeLayers });
+  } catch {
+    features = [];
+  }
+
+  const dedup = new Map<string, TempCityAnchor>();
+  for (const feat of features) {
+    insertCityAnchorFeature(dedup, feat);
+  }
+  if (dedup.size > 0) {
+    return Array.from(dedup.values())
+      .toSorted((a, b) => a.priority - b.priority)
+      .slice(0, 200);
+  }
+  return collectSourceCityAnchors(map);
 }
 
 export function applyTempLabelsToMap(

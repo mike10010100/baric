@@ -982,8 +982,17 @@
 }
 
 .hour-col.is-day-break {
+  position: relative;
+}
+
+.hour-col.is-day-break::before {
+  content: '';
+  position: absolute;
+  left: -2.5px;
+  top: 4px;
+  bottom: 4px;
   border-left: 1px dashed var(--border-strong);
-  padding-left: 4px;
+  pointer-events: none;
 }
 
 .hour-temp {

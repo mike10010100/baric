@@ -3,7 +3,13 @@
  * (TopBar, TelemetryBar, Timeline legends) so heavy data fetchers & WebGL2 layers
  * (`satellite.ts`, `marine.ts`, `temperature.ts`, `lightning.ts`) remain strictly lazy-loaded.
  */
-import type { ResolvedTheme, SatelliteMode, UnitPreferences, UnitsSystem } from '../types/radar';
+import type {
+  ResolvedTheme,
+  SatelliteMode,
+  TempOverlayField,
+  UnitPreferences,
+  UnitsSystem,
+} from '../types/radar';
 import { resolveUnitPreferences } from '../utils/units';
 
 export type ActiveSatelliteMode = Exclude<SatelliteMode, 'off'>;
@@ -175,6 +181,59 @@ export const TEMP_GRADIENT_CSS =
 
 export const DEWPOINT_GRADIENT_CSS =
   'linear-gradient(to right, #64748b 0%, #a8a29e 25%, #38bdf8 45%, #14b8a6 60%, #22c55e 70%, #eab308 78%, #f97316 88%, #d946ef 100%)';
+
+export interface OverlayLegendTick {
+  label: string;
+  pct: number;
+}
+
+function linearScalePct(valC: number, minC: number, maxC: number): number {
+  return Math.round(((valC - minC) / (maxC - minC)) * 1000) / 10;
+}
+
+/**
+ * Returns exact scale-aligned ticks (`pct` in 0..100 matching `TemperatureLayer.ts`
+ * and `TEMP_GRADIENT_CSS` / `DEWPOINT_GRADIENT_CSS`) so freezing `32°F / 0°C` sits
+ * directly under cyan and warm `75°F` sits directly under yellow at every viewport width.
+ */
+export function resolveTempLegendTicks(
+  field: TempOverlayField,
+  units: UnitPreferences,
+): OverlayLegendTick[] {
+  const isF = units.temp === 'F';
+  if (field === 'dewpoint') {
+    return isF
+      ? [
+          { label: '14°', pct: 0 },
+          { label: '32°', pct: linearScalePct(0, DEWPOINT_MIN_C, DEWPOINT_MAX_C) },
+          { label: '50°', pct: linearScalePct(10, DEWPOINT_MIN_C, DEWPOINT_MAX_C) },
+          { label: '68°', pct: linearScalePct(20, DEWPOINT_MIN_C, DEWPOINT_MAX_C) },
+          { label: '86°F', pct: 100 },
+        ]
+      : [
+          { label: '-10°', pct: 0 },
+          { label: '0°', pct: linearScalePct(0, DEWPOINT_MIN_C, DEWPOINT_MAX_C) },
+          { label: '10°', pct: linearScalePct(10, DEWPOINT_MIN_C, DEWPOINT_MAX_C) },
+          { label: '20°', pct: linearScalePct(20, DEWPOINT_MIN_C, DEWPOINT_MAX_C) },
+          { label: '30°C', pct: 100 },
+        ];
+  }
+  return isF
+    ? [
+        { label: '-30°', pct: 0 },
+        { label: '5°', pct: linearScalePct(-15, TEMP_MIN_C, TEMP_MAX_C) },
+        { label: '32°', pct: linearScalePct(0, TEMP_MIN_C, TEMP_MAX_C) },
+        { label: '75°', pct: linearScalePct((75 - 32) * (5 / 9), TEMP_MIN_C, TEMP_MAX_C) },
+        { label: '110°F', pct: 100 },
+      ]
+    : [
+        { label: '-35°', pct: 0 },
+        { label: '-15°', pct: linearScalePct(-15, TEMP_MIN_C, TEMP_MAX_C) },
+        { label: '0°', pct: linearScalePct(0, TEMP_MIN_C, TEMP_MAX_C) },
+        { label: '25°', pct: linearScalePct(25, TEMP_MIN_C, TEMP_MAX_C) },
+        { label: '45°C', pct: 100 },
+      ];
+}
 
 export interface DewpointComfort {
   label: string;

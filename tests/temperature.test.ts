@@ -1,10 +1,12 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   buildTempLabelsGeoJson,
   describeDewpointComfort,
+  fetchTemperatureGrid,
   sampleTemperatureAt,
   tempGridCoversViewport,
 } from '../src/providers/temperature';
+import { resolveTempLegendTicks } from '../src/providers/overlayMeta';
 import { IMPERIAL_UNIT_PREFS, METRIC_UNIT_PREFS } from '../src/utils/units';
 import type { TemperatureGrid } from '../src/types/radar';
 
@@ -96,5 +98,86 @@ describe('surface temperature gradient grid and sampling', () => {
     expect(describeDewpointComfort(20).label).toBe('Muggy');
     expect(describeDewpointComfort(22.5).label).toBe('Oppressive');
     expect(describeDewpointComfort(26).label).toBe('Sweltering');
+  });
+
+  it('anchors map temperature labels to city coordinates when city anchors are provided', () => {
+    const grid = makeTempGrid();
+    const fc = buildTempLabelsGeoJson(grid, 0, IMPERIAL_UNIT_PREFS, 'temp', [
+      { lat: 34.0, lon: -118.0, priority: 12 }, // exact center = 20°C = 68°F
+      { lat: 33.0, lon: -119.0, priority: 24 }, // SW corner = 16°C = 61°F
+      { lat: 48.0, lon: -122.0, priority: 10 }, // outside grid -> skipped
+    ]);
+    expect(fc.features).toHaveLength(2);
+    expect(fc.features[0].geometry).toEqual({ type: 'Point', coordinates: [-118, 34] });
+    expect(fc.features[0].properties).toMatchObject({
+      label: '68°',
+      priority: 12,
+      anchored: 1,
+      freezing: 0,
+    });
+    expect(fc.features[1].properties).toMatchObject({
+      label: '61°',
+      priority: 24,
+      anchored: 1,
+    });
+  });
+
+  it('positions temperature and dew point legend ticks at exact colormap percentages', () => {
+    const tempF = resolveTempLegendTicks('temp', IMPERIAL_UNIT_PREFS);
+    expect(tempF.map((t) => t.label)).toEqual(['-30°', '5°', '32°', '75°', '110°F']);
+    expect(tempF.find((t) => t.label === '32°')?.pct).toBeCloseTo(43.8, 1);
+    expect(tempF.find((t) => t.label === '75°')?.pct).toBeCloseTo(73.6, 1);
+
+    const tempC = resolveTempLegendTicks('temp', METRIC_UNIT_PREFS);
+    expect(tempC.find((t) => t.label === '0°')?.pct).toBeCloseTo(43.8, 1);
+
+    const dpF = resolveTempLegendTicks('dewpoint', IMPERIAL_UNIT_PREFS);
+    expect(dpF.map((t) => t.pct)).toEqual([0, 25, 50, 75, 100]);
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('recovers cleanly when an inflight grid request is aborted before a replacement starts', async () => {
+    let calls = 0;
+    const fetchMock = vi.fn<(url: string, init?: RequestInit) => Promise<Response>>(
+      (_url, init) => {
+        calls++;
+        if (calls === 1) {
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => {
+              reject(new DOMException('Aborted', 'AbortError'));
+            });
+          });
+        }
+        return Promise.resolve(
+          new Response(
+            JSON.stringify(
+              Array.from({ length: 182 }, () => ({
+                hourly: {
+                  temperature_2m: [10, 11, 12, 13, 14, 15, 16],
+                  dew_point_2m: [4, 4, 4, 4, 4, 4, 4],
+                },
+              })),
+            ),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          ),
+        );
+      },
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const vp = { west: -75.5, south: 40.0, east: -73.0, north: 41.5 };
+    const ctrl1 = new AbortController();
+    const p1 = fetchTemperatureGrid(vp, ctrl1.signal).catch(() => null);
+    ctrl1.abort();
+    const ctrl2 = new AbortController();
+    const grid = await fetchTemperatureGrid(vp, ctrl2.signal);
+    await p1;
+
+    expect(calls).toBe(2);
+    expect(grid.hasData).toBe(true);
+    expect(sampleTemperatureAt(grid, 40.7, -74.0, 0)).toBeCloseTo(10, 2);
   });
 });

@@ -144,6 +144,11 @@
   box-sizing: border-box;
 }
 
+html {
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+}
+
 html,
 body,
 #root {
@@ -519,10 +524,6 @@ body,
   flex-shrink: 0;
 }
 
-.temp-legend-scale {
-  min-width: 152px;
-}
-
 .active-overlay-pill.is-waves {
   gap: 8px;
   padding: 5px 6px 5px 10px;
@@ -631,6 +632,10 @@ body,
   min-width: 128px;
 }
 
+.wave-legend-scale.temp-legend-scale {
+  min-width: 176px;
+}
+
 .wave-legend-bar {
   display: block;
   height: 5px;
@@ -648,6 +653,30 @@ body,
   font-variant-numeric: tabular-nums;
   color: var(--text-muted);
   line-height: 1;
+}
+
+.wave-legend-ticks.is-positioned {
+  position: relative;
+  display: block;
+  height: 10px;
+}
+
+.wave-legend-ticks.is-positioned > span {
+  position: absolute;
+  top: 0;
+  white-space: nowrap;
+}
+
+.wave-legend-ticks.is-positioned > span.is-start {
+  left: 0;
+}
+
+.wave-legend-ticks.is-positioned > span.is-mid {
+  transform: translateX(-50%);
+}
+
+.wave-legend-ticks.is-positioned > span.is-end {
+  right: 0;
 }
 
 .overlay-pill-close {

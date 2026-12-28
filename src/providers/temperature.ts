@@ -46,7 +46,10 @@ const MAX_CACHE_ENTRIES = 16;
 const FORECAST_HOURS = 7; // Live + 6h synced to Baric's Future timeline
 
 const gridCache = new Map<string, TemperatureGrid>();
-const inflightGrids = new Map<string, Promise<TemperatureGrid>>();
+const inflightGrids = new Map<
+  string,
+  { promise: Promise<TemperatureGrid>; signal?: AbortSignal }
+>();
 
 let rateLimitedUntilMs = 0;
 let rateLimitStrikeCount = 0;
@@ -312,7 +315,7 @@ export async function fetchTemperatureGrid(
   }
 
   const inflight = inflightGrids.get(key);
-  if (inflight) return inflight;
+  if (inflight && !inflight.signal?.aborted) return inflight.promise;
 
   if (Date.now() < rateLimitedUntilMs || isOpenMeteoCoolingDown('forecast')) {
     return cached ?? emptyTempGrid(west, south, east, north, cols, rows);
@@ -346,11 +349,13 @@ export async function fetchTemperatureGrid(
     return grid;
   })();
 
-  inflightGrids.set(key, work);
+  inflightGrids.set(key, { promise: work, signal });
   try {
     return await work;
   } finally {
-    inflightGrids.delete(key);
+    if (inflightGrids.get(key)?.promise === work) {
+      inflightGrids.delete(key);
+    }
   }
 }
 
@@ -435,6 +440,38 @@ export function sampleTemperatureAt(
   return wSum > 0.01 ? tSum / wSum : null;
 }
 
+export interface TempCityAnchor {
+  lat: number;
+  lon: number;
+  priority: number;
+}
+
+function buildAnchoredTempFeatures(
+  grid: TemperatureGrid,
+  hourFloat: number,
+  units: UnitPreferences | UnitsSystem,
+  field: TempOverlayField,
+  cityAnchors: readonly TempCityAnchor[],
+): GeoJSON.Feature[] {
+  const features: GeoJSON.Feature[] = [];
+  for (const anchor of cityAnchors) {
+    const valC = sampleTemperatureAt(grid, anchor.lat, anchor.lon, hourFloat, field);
+    if (valC === null) continue;
+    features.push({
+      type: 'Feature',
+      geometry: { type: 'Point', coordinates: [wrapLon180(anchor.lon), anchor.lat] },
+      properties: {
+        label: formatTempDeg(valC, units),
+        tempC: Math.round(valC * 10) / 10,
+        freezing: field === 'temp' && valC <= 0 ? 1 : 0,
+        priority: anchor.priority,
+        anchored: 1,
+      },
+    });
+  }
+  return features;
+}
+
 function appendTempRowFeatures(
   features: GeoJSON.Feature[],
   grid: TemperatureGrid,
@@ -463,25 +500,37 @@ function appendTempRowFeatures(
         label: formatTempDeg(valC, units),
         tempC: Math.round(valC * 10) / 10,
         freezing: field === 'temp' && valC <= 0 ? 1 : 0,
+        priority: 99,
+        anchored: 0,
       },
     });
   }
 }
 
 /**
- * Builds crisp MapLibre Point GeoJSON temperature or dew point labels (`68°`, `84°`) across the active grid.
+ * Builds crisp MapLibre Point GeoJSON temperature or dew point labels (`68°`, `84°`).
+ * When rendered basemap city anchors are supplied, samples exact city coordinates so
+ * numbers sit cleanly underneath city dots instead of floating over empty fields or ocean.
  */
 export function buildTempLabelsGeoJson(
   grid: TemperatureGrid | null,
   hourFloat: number,
   units: UnitPreferences | UnitsSystem,
   field: TempOverlayField = 'temp',
+  cityAnchors?: readonly TempCityAnchor[],
 ): GeoJSON.FeatureCollection {
   if (!grid || !grid.hasData) {
     return { type: 'FeatureCollection', features: [] };
   }
   const arr = resolveGridFieldArray(grid, field);
   if (!arr) return { type: 'FeatureCollection', features: [] };
+
+  if (cityAnchors && cityAnchors.length > 0) {
+    const anchored = buildAnchoredTempFeatures(grid, hourFloat, units, field, cityAnchors);
+    if (anchored.length > 0) {
+      return { type: 'FeatureCollection', features: anchored };
+    }
+  }
 
   const clampedHour = clamp(hourFloat, 0, Math.max(0, grid.hours - 1));
   const h0 = Math.floor(clampedHour);
