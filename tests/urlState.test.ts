@@ -100,14 +100,20 @@ describe('URL hash state parsing and serialization', () => {
     expect(parsed.map?.center).toEqual([-87.63, 41.88]);
   });
 
-  it('roundtrips Dew Point map overlay via &temp=dew', () => {
-    const state = makeDefaultState({ tempEnabled: true, tempField: 'dewpoint' });
+  it('roundtrips Dew Point map overlay via &temp=dew and SNOTEL via &snotel=1', () => {
+    const state = makeDefaultState({
+      tempEnabled: true,
+      tempField: 'dewpoint',
+      snotelEnabled: true,
+    });
     const hash = serializeUrlHash(state);
     expect(hash).toContain('temp=dew');
+    expect(hash).toContain('snotel=1');
 
     const parsed = parseUrlHash(hash);
     expect(parsed.tempEnabled).toBe(true);
     expect(parsed.tempField).toBe('dewpoint');
+    expect(parsed.snotelEnabled).toBe(true);
 
     const aliasParsed = parseUrlHash('#map=6.00/29.95/-90.07&temp=dewpoint');
     expect(aliasParsed.tempEnabled).toBe(true);

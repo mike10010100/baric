@@ -251,6 +251,41 @@ export interface MetarObservation {
   priority: number;
 }
 
+export interface SnotelDailyPoint {
+  date: string;
+  snowDepthIn: number | null;
+  sweIn: number | null;
+  sweMedianIn: number | null;
+  tempF: number | null;
+}
+
+export interface SnotelStationMeta {
+  triplet: string;
+  stationId: string;
+  state: string;
+  name: string;
+  county: string | null;
+  elevationFt: number;
+  lat: number;
+  lon: number;
+}
+
+export interface SnotelObservation extends SnotelStationMeta {
+  observedAt: string | null;
+  snowDepthIn: number | null;
+  snowDepth24hDeltaIn: number | null;
+  snowDepth72hDeltaIn: number | null;
+  sweIn: number | null;
+  swe24hDeltaIn: number | null;
+  sweMedianIn: number | null;
+  swePctMedian: number | null;
+  tempF: number | null;
+  medianPeakMonth: number | null;
+  medianPeakDay: number | null;
+  medianPeakSweIn: number | null;
+  dailyHistory: SnotelDailyPoint[];
+}
+
 export interface PointMarineSummary {
   waveHeightM: number;
   waveDirDeg: number | null;
@@ -388,6 +423,8 @@ export interface CursorTelemetry {
   accumSnowDepthM?: number | null;
   /** Formatted 72h or 6h Forecast Snow / Ice / QPF hover readout (US NDFD or Global Open-Meteo) */
   forecastAccumLabel?: string | null;
+  /** Live USDA NRCS SNOTEL station hover readout when SNOTEL snowpack layer is active */
+  snotelLabel?: string | null;
   wavePeriodS?: number | null;
   waveDirDeg?: number | null;
   swellHeightM?: number | null;

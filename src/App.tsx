@@ -15,6 +15,7 @@ import {
   CloudRain,
   Compass,
   Droplets,
+  Mountain,
   Plane,
   Snowflake,
   Sun,
@@ -63,6 +64,7 @@ import {
   SatelliteMode,
   SearchResult,
   SingleSiteProduct,
+  SnotelObservation,
   StormTracksBundle,
   TdwrProduct,
   TempOverlayField,
@@ -555,10 +557,51 @@ function ForecastStepButtons({
   );
 }
 
+function SnotelLegendPill({ onHide }: { onHide: () => void }) {
+  return (
+    <div
+      className="active-overlay-pill glass-pill is-waves"
+      aria-label="USDA SNOTEL snowpack percent of 1991–2020 median scale"
+    >
+      <Mountain size={12} aria-hidden="true" />
+      <span className="wave-legend-title">SNOTEL · % Med</span>
+      <span className="overlay-swatch-row">
+        <span className="overlay-swatch-item">
+          <span className="overlay-swatch-dot" style={{ background: '#ef4444' }} />
+          &lt;50%
+        </span>
+        <span className="overlay-swatch-item">
+          <span className="overlay-swatch-dot" style={{ background: '#f97316' }} />
+          75%
+        </span>
+        <span className="overlay-swatch-item">
+          <span className="overlay-swatch-dot" style={{ background: '#22c55e' }} />
+          100%
+        </span>
+        <span className="overlay-swatch-item">
+          <span className="overlay-swatch-dot" style={{ background: '#38bdf8' }} />
+          125%+
+        </span>
+      </span>
+      <button
+        type="button"
+        className="overlay-pill-close"
+        onClick={onHide}
+        aria-label="Hide USDA SNOTEL snowpack overlay"
+        title="Hide SNOTEL Snowpack"
+      >
+        <X size={11} aria-hidden="true" />
+      </button>
+    </div>
+  );
+}
+
 function PrecipAccumLegendPill({
   mode,
   step,
   units,
+  snotelEnabled,
+  onToggleSnotel,
   onSelectMode,
   onChangeStep,
   onHide,
@@ -566,6 +609,8 @@ function PrecipAccumLegendPill({
   mode: Exclude<PrecipAccumMode, 'off'>;
   step: ForecastAccumStep;
   units: UnitPreferences;
+  snotelEnabled: boolean;
+  onToggleSnotel: () => void;
   onSelectMode: (m: Exclude<PrecipAccumMode, 'off'>) => void;
   onChangeStep: (s: ForecastAccumStep) => void;
   onHide: () => void;
@@ -613,6 +658,15 @@ function PrecipAccumLegendPill({
         }
       >
         {isFcst ? 'Past' : 'Fcst'}
+      </button>
+      <button
+        type="button"
+        className={`overlay-pill-mode-btn${snotelEnabled ? ' is-current' : ''}`}
+        onClick={onToggleSnotel}
+        aria-pressed={snotelEnabled}
+        title="Layer official USDA NRCS SNOTEL live snowpack stations on the map"
+      >
+        SNOTEL
       </button>
       <button
         type="button"
@@ -682,6 +736,7 @@ function hasAnyOverlayPillActive(flags: {
   wavesEnabled: boolean;
   frontsEnabled: boolean;
   metarsEnabled: boolean;
+  snotelEnabled: boolean;
   airQualityMode: AirQualityMode;
   precipAccumMode: PrecipAccumMode;
   tropicalEnabled: boolean;
@@ -692,6 +747,7 @@ function hasAnyOverlayPillActive(flags: {
     flags.wavesEnabled ||
     flags.frontsEnabled ||
     flags.metarsEnabled ||
+    flags.snotelEnabled ||
     flags.airQualityMode !== 'off' ||
     flags.precipAccumMode !== 'off' ||
     flags.tropicalEnabled ||
@@ -784,6 +840,7 @@ function ActiveOverlayPills({
   wavesEnabled,
   frontsEnabled,
   metarsEnabled,
+  snotelEnabled,
   airQualityMode,
   precipAccumMode,
   forecastAccumStep,
@@ -797,6 +854,8 @@ function ActiveOverlayPills({
   onHideWaves,
   onHideFronts,
   onHideMetars,
+  onToggleSnotel,
+  onHideSnotel,
   onSwapAirQuality,
   onHideAirQuality,
   onSelectPrecipAccum,
@@ -812,6 +871,7 @@ function ActiveOverlayPills({
   wavesEnabled: boolean;
   frontsEnabled: boolean;
   metarsEnabled: boolean;
+  snotelEnabled: boolean;
   airQualityMode: AirQualityMode;
   precipAccumMode: PrecipAccumMode;
   forecastAccumStep: ForecastAccumStep;
@@ -825,6 +885,8 @@ function ActiveOverlayPills({
   onHideWaves: () => void;
   onHideFronts: () => void;
   onHideMetars: () => void;
+  onToggleSnotel: () => void;
+  onHideSnotel: () => void;
   onSwapAirQuality: () => void;
   onHideAirQuality: () => void;
   onSelectPrecipAccum: (m: Exclude<PrecipAccumMode, 'off'>) => void;
@@ -840,6 +902,7 @@ function ActiveOverlayPills({
     wavesEnabled,
     frontsEnabled,
     metarsEnabled,
+    snotelEnabled,
     airQualityMode,
     precipAccumMode,
     tropicalEnabled,
@@ -919,11 +982,14 @@ function ActiveOverlayPills({
           mode={precipAccumMode}
           step={forecastAccumStep}
           units={units}
+          snotelEnabled={snotelEnabled}
+          onToggleSnotel={onToggleSnotel}
           onSelectMode={onSelectPrecipAccum}
           onChangeStep={onChangeForecastAccumStep}
           onHide={onHidePrecipAccum}
         />
       )}
+      {snotelEnabled && <SnotelLegendPill onHide={onHideSnotel} />}
       {tropicalEnabled && (
         <TropicalLegendPill
           bundle={tropicalBundle}
@@ -970,12 +1036,78 @@ function ActiveOverlayPills({
   );
 }
 
+interface InitialAppDefaults {
+  view3D: boolean;
+  terrainExaggeration: number;
+  buildings3D: boolean;
+  stormRelief3D: boolean;
+  estimatedRelief3D: boolean;
+  compositeMode: CompositeMode;
+  winterPrecip: boolean;
+  palette: PaletteId;
+  windEnabled: boolean;
+  windAltitude: WindAltitude;
+  isobarsEnabled: boolean;
+  frontsEnabled: boolean;
+  metarsEnabled: boolean;
+  snotelEnabled: boolean;
+  airQualityMode: AirQualityMode;
+  precipAccumMode: PrecipAccumMode;
+  forecastAccumStep: ForecastAccumStep;
+  tropicalEnabled: boolean;
+  tempEnabled: boolean;
+  tempField: TempOverlayField;
+  wavesEnabled: boolean;
+  liquidFlow: boolean;
+  minDbz: number;
+  stormBloom: boolean;
+}
+
+const DEFAULT_APP_INIT: InitialAppDefaults = {
+  view3D: false,
+  terrainExaggeration: 1.35,
+  buildings3D: true,
+  stormRelief3D: true,
+  estimatedRelief3D: false,
+  compositeMode: 'unified',
+  winterPrecip: true,
+  palette: 'atmospheric',
+  windEnabled: false,
+  windAltitude: '10m',
+  isobarsEnabled: false,
+  frontsEnabled: false,
+  metarsEnabled: false,
+  snotelEnabled: false,
+  airQualityMode: 'off',
+  precipAccumMode: 'off',
+  forecastAccumStep: 'total',
+  tropicalEnabled: false,
+  tempEnabled: false,
+  tempField: 'temp',
+  wavesEnabled: false,
+  liquidFlow: true,
+  minDbz: 0,
+  stormBloom: false,
+};
+
+function resolveInitialAppDefaults(initialUrl: ParsedUrlState): InitialAppDefaults {
+  const result: InitialAppDefaults = { ...DEFAULT_APP_INIT };
+  for (const key of Object.keys(DEFAULT_APP_INIT) as Array<keyof InitialAppDefaults>) {
+    const val = initialUrl[key];
+    if (val !== undefined) {
+      (result as unknown as Record<string, unknown>)[key] = val;
+    }
+  }
+  return result;
+}
+
 export default function App() {
   const [initialUrl] = useState<ParsedUrlState>(() => parseUrlHash(window.location.hash));
   const [initialSavedLoc] = useState(readSavedLocation);
   const [initialCamera] = useState<CameraView>(() =>
     resolveInitialCamera(initialUrl, initialSavedLoc),
   );
+  const [initDefaults] = useState(() => resolveInitialAppDefaults(initialUrl));
 
   const [cameraCommand, setCameraCommand] = useState<CameraCommand | null>(null);
   const [cameraView, setCameraView] = useState<CameraView>(initialCamera);
@@ -983,22 +1115,18 @@ export default function App() {
   const userInteractedCameraRef = useRef(initialUrl.hasCameraOverride);
   const urlDirtyRef = useRef(initialUrl.hasAnyParam);
 
-  const [view3D, setView3D] = useState<boolean>(() => initialUrl.view3D ?? false);
+  const [view3D, setView3D] = useState<boolean>(initDefaults.view3D);
   const [terrainExaggeration, setTerrainExaggeration] = useState<number>(
-    () => initialUrl.terrainExaggeration ?? 1.35,
+    initDefaults.terrainExaggeration,
   );
-  const [buildings3D, setBuildings3D] = useState<boolean>(() => initialUrl.buildings3D ?? true);
-  const [stormRelief3D, setStormRelief3D] = useState<boolean>(
-    () => initialUrl.stormRelief3D ?? true,
-  );
+  const [buildings3D, setBuildings3D] = useState<boolean>(initDefaults.buildings3D);
+  const [stormRelief3D, setStormRelief3D] = useState<boolean>(initDefaults.stormRelief3D);
   const [estimatedRelief3D, setEstimatedRelief3D] = useState<boolean>(
-    () => initialUrl.estimatedRelief3D ?? false,
+    initDefaults.estimatedRelief3D,
   );
-  const [compositeMode, setCompositeMode] = useState<CompositeMode>(
-    () => initialUrl.compositeMode ?? 'unified',
-  );
-  const [winterPrecip, setWinterPrecip] = useState<boolean>(() => initialUrl.winterPrecip ?? true);
-  const [palette, setPalette] = useState<PaletteId>(() => initialUrl.palette ?? 'atmospheric');
+  const [compositeMode, setCompositeMode] = useState<CompositeMode>(initDefaults.compositeMode);
+  const [winterPrecip, setWinterPrecip] = useState<boolean>(initDefaults.winterPrecip);
+  const [palette, setPalette] = useState<PaletteId>(initDefaults.palette);
   const [radarOpacity, setRadarOpacity] = useState(0.85);
   const [cloudOpacity, setCloudOpacity] = useState(1.0);
   const [smoothRadar, setSmoothRadar] = useState(true);
@@ -1006,43 +1134,30 @@ export default function App() {
     resolveInitialRegion(initialUrl, initialCamera),
   );
 
-  const [windEnabled, setWindEnabled] = useState<boolean>(() => initialUrl.windEnabled ?? false);
-  const [windAltitude, setWindAltitude] = useState<WindAltitude>(
-    () => initialUrl.windAltitude ?? '10m',
-  );
-  const [isobarsEnabled, setIsobarsEnabled] = useState<boolean>(
-    () => initialUrl.isobarsEnabled ?? false,
-  );
-  const [frontsEnabled, setFrontsEnabled] = useState<boolean>(
-    () => initialUrl.frontsEnabled ?? false,
-  );
-  const [metarsEnabled, setMetarsEnabled] = useState<boolean>(
-    () => initialUrl.metarsEnabled ?? false,
-  );
-  const [airQualityMode, setAirQualityMode] = useState<AirQualityMode>(
-    () => initialUrl.airQualityMode ?? 'off',
-  );
+  const [windEnabled, setWindEnabled] = useState<boolean>(initDefaults.windEnabled);
+  const [windAltitude, setWindAltitude] = useState<WindAltitude>(initDefaults.windAltitude);
+  const [isobarsEnabled, setIsobarsEnabled] = useState<boolean>(initDefaults.isobarsEnabled);
+  const [frontsEnabled, setFrontsEnabled] = useState<boolean>(initDefaults.frontsEnabled);
+  const [metarsEnabled, setMetarsEnabled] = useState<boolean>(initDefaults.metarsEnabled);
+  const [snotelEnabled, setSnotelEnabled] = useState<boolean>(initDefaults.snotelEnabled);
+  const [airQualityMode, setAirQualityMode] = useState<AirQualityMode>(initDefaults.airQualityMode);
   const [precipAccumMode, setPrecipAccumMode] = useState<PrecipAccumMode>(
-    () => initialUrl.precipAccumMode ?? 'off',
+    initDefaults.precipAccumMode,
   );
   const [forecastAccumStep, setForecastAccumStep] = useState<ForecastAccumStep>(
-    () => initialUrl.forecastAccumStep ?? 'total',
+    initDefaults.forecastAccumStep,
   );
-  const [tropicalEnabled, setTropicalEnabled] = useState<boolean>(
-    () => initialUrl.tropicalEnabled ?? false,
-  );
+  const [tropicalEnabled, setTropicalEnabled] = useState<boolean>(initDefaults.tropicalEnabled);
   const [tropicalBundle, setTropicalBundle] = useState<TropicalCyclonesBundle | null>(null);
   const [selectedTropicalCyclone, setSelectedTropicalCyclone] = useState<TropicalCyclone | null>(
     null,
   );
-  const [tempEnabled, setTempEnabled] = useState<boolean>(() => initialUrl.tempEnabled ?? false);
-  const [tempField, setTempField] = useState<TempOverlayField>(
-    () => initialUrl.tempField ?? 'temp',
-  );
-  const [wavesEnabled, setWavesEnabled] = useState<boolean>(() => initialUrl.wavesEnabled ?? false);
-  const [liquidFlow, setLiquidFlow] = useState<boolean>(() => initialUrl.liquidFlow ?? true);
-  const [minDbz, setMinDbz] = useState<number>(() => initialUrl.minDbz ?? 0);
-  const [stormBloom, setStormBloom] = useState<boolean>(() => initialUrl.stormBloom ?? false);
+  const [tempEnabled, setTempEnabled] = useState<boolean>(initDefaults.tempEnabled);
+  const [tempField, setTempField] = useState<TempOverlayField>(initDefaults.tempField);
+  const [wavesEnabled, setWavesEnabled] = useState<boolean>(initDefaults.wavesEnabled);
+  const [liquidFlow, setLiquidFlow] = useState<boolean>(initDefaults.liquidFlow);
+  const [minDbz, setMinDbz] = useState<number>(initDefaults.minDbz);
+  const [stormBloom, setStormBloom] = useState<boolean>(initDefaults.stormBloom);
   const [overlays, setOverlays] = useState<OverlayState>(() =>
     buildInitialOverlayState(initialUrl),
   );
@@ -1206,6 +1321,7 @@ export default function App() {
     selectedStormCell,
     selectedBuoy,
     selectedMetar,
+    selectedSnotel,
     pointWeather,
     weatherLoading,
     weatherError,
@@ -1366,6 +1482,7 @@ export default function App() {
       isobarsEnabled,
       frontsEnabled,
       metarsEnabled,
+      snotelEnabled,
       airQualityMode,
       precipAccumMode,
       forecastAccumStep,
@@ -1407,6 +1524,7 @@ export default function App() {
       isobarsEnabled,
       frontsEnabled,
       metarsEnabled,
+      snotelEnabled,
       airQualityMode,
       precipAccumMode,
       forecastAccumStep,
@@ -1690,6 +1808,15 @@ export default function App() {
     [inspectPoint, tripClip],
   );
 
+  const handleSelectSnotel = useCallback(
+    (obs: SnotelObservation) => {
+      if (tripClip.clipRecording) return;
+      tripClip.dismissTripAndClip();
+      inspectPoint(obs.lat, obs.lon, `${obs.name}, ${obs.state}`, null, null, null, obs);
+    },
+    [inspectPoint, tripClip],
+  );
+
   const handleSelectScanKey = useCallback(
     (key: string) => {
       const idx = level2Scans.findIndex((s) => s.key === key);
@@ -1837,6 +1964,7 @@ export default function App() {
         wavesEnabled,
         frontsEnabled,
         metarsEnabled,
+        snotelEnabled,
         airQualityMode,
         precipAccumMode,
         tropicalEnabled,
@@ -1898,6 +2026,8 @@ export default function App() {
         onToggleFronts={() => setFrontsEnabled((v) => !v)}
         metarsEnabled={metarsEnabled}
         onToggleMetars={() => setMetarsEnabled((v) => !v)}
+        snotelEnabled={snotelEnabled}
+        onToggleSnotel={() => setSnotelEnabled((v) => !v)}
         airQualityMode={airQualityMode}
         onCycleAirQuality={handleCycleAirQuality}
         precipAccumMode={precipAccumMode}
@@ -1977,6 +2107,7 @@ export default function App() {
             isobarsEnabled={isobarsEnabled}
             frontsEnabled={frontsEnabled}
             metarsEnabled={metarsEnabled}
+            snotelEnabled={snotelEnabled}
             airQualityMode={airQualityMode}
             precipAccumMode={precipAccumMode}
             forecastAccumStep={forecastAccumStep}
@@ -2050,6 +2181,7 @@ export default function App() {
             onMapClick={handleMapClick}
             onSelectBuoy={handleSelectBuoy}
             onSelectMetar={handleSelectMetar}
+            onSelectSnotel={handleSelectSnotel}
             onSelectTropicalCyclone={(storm) => {
               closeLocationInspector();
               setSelectedTropicalCyclone(storm);
@@ -2112,6 +2244,7 @@ export default function App() {
           wavesEnabled={wavesEnabled}
           frontsEnabled={frontsEnabled}
           metarsEnabled={metarsEnabled}
+          snotelEnabled={snotelEnabled}
           airQualityMode={airQualityMode}
           precipAccumMode={precipAccumMode}
           forecastAccumStep={forecastAccumStep}
@@ -2125,6 +2258,8 @@ export default function App() {
           onHideWaves={() => setWavesEnabled(false)}
           onHideFronts={() => setFrontsEnabled(false)}
           onHideMetars={() => setMetarsEnabled(false)}
+          onToggleSnotel={() => setSnotelEnabled((v) => !v)}
+          onHideSnotel={() => setSnotelEnabled(false)}
           onSwapAirQuality={() => setAirQualityMode((m) => (m === 'aqi' ? 'uv' : 'aqi'))}
           onHideAirQuality={() => setAirQualityMode('off')}
           onSelectPrecipAccum={setPrecipAccumMode}
@@ -2187,6 +2322,8 @@ export default function App() {
             onToggleFronts={() => setFrontsEnabled((v) => !v)}
             metarsEnabled={metarsEnabled}
             onToggleMetars={() => setMetarsEnabled((v) => !v)}
+            snotelEnabled={snotelEnabled}
+            onToggleSnotel={() => setSnotelEnabled((v) => !v)}
             airQualityMode={airQualityMode}
             onCycleAirQuality={handleCycleAirQuality}
             precipAccumMode={precipAccumMode}
@@ -2305,6 +2442,7 @@ export default function App() {
             precipEta={pointPrecipEta}
             selectedBuoy={selectedBuoy}
             selectedMetar={selectedMetar}
+            selectedSnotel={selectedSnotel}
             wavesEnabled={wavesEnabled}
             metarsEnabled={metarsEnabled}
             compositeMode={compositeMode}

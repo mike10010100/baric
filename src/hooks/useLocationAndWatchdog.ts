@@ -36,6 +36,7 @@ import type {
   PointWeather,
   RadarStation,
   SavedLocation,
+  SnotelObservation,
   StormCellAttribute,
   StormTracksBundle,
   TimelineFrame,
@@ -200,6 +201,7 @@ export function useLocationAndWatchdog({
   const [selectedStormCell, setSelectedStormCell] = useState<StormCellAttribute | null>(null);
   const [selectedBuoy, setSelectedBuoy] = useState<BuoyObservation | null>(null);
   const [selectedMetar, setSelectedMetar] = useState<MetarObservation | null>(null);
+  const [selectedSnotel, setSelectedSnotel] = useState<SnotelObservation | null>(null);
 
   const [pointWeather, setPointWeather] = useState<PointWeather | null>(null);
   const [weatherLoading, setWeatherLoading] = useState(false);
@@ -355,6 +357,7 @@ export function useLocationAndWatchdog({
     setSelectedStormCell(null);
     setSelectedBuoy(null);
     setSelectedMetar(null);
+    setSelectedSnotel(null);
     setPointWeather(null);
     setSelectedPin(null);
     setSelectedPinTargetTimeMs(null);
@@ -369,6 +372,7 @@ export function useLocationAndWatchdog({
       buoyOverride: BuoyObservation | null = null,
       metarOverride: MetarObservation | null = null,
       targetTimeMs: number | null = null,
+      snotelOverride: SnotelObservation | null = null,
     ) => {
       if (!isValidCoords(lat, lon)) return;
       const settingsPop = document.getElementById('baric-settings-popover');
@@ -382,6 +386,7 @@ export function useLocationAndWatchdog({
       setSelectedStormCell(null);
       setSelectedBuoy(buoyOverride);
       setSelectedMetar(metarOverride);
+      setSelectedSnotel(snotelOverride);
       setSelectedPin({ lat, lon });
       setSelectedPinTargetTimeMs(targetTimeMs);
       setWeatherLoading(true);
@@ -777,6 +782,7 @@ export function useLocationAndWatchdog({
     selectedStormCell: stormTracksEnabled ? selectedStormCell : null,
     selectedBuoy,
     selectedMetar,
+    selectedSnotel,
     pointWeather,
     weatherLoading,
     weatherError,

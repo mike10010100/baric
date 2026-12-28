@@ -43,6 +43,8 @@ interface ProDockProps {
   onToggleFronts: () => void;
   metarsEnabled: boolean;
   onToggleMetars: () => void;
+  snotelEnabled: boolean;
+  onToggleSnotel: () => void;
   airQualityMode: AirQualityMode;
   onCycleAirQuality: () => void;
   precipAccumMode: PrecipAccumMode;
@@ -163,6 +165,8 @@ export function ProDock(props: ProDockProps) {
     onToggleFronts,
     metarsEnabled,
     onToggleMetars,
+    snotelEnabled,
+    onToggleSnotel,
     airQualityMode,
     onCycleAirQuality,
     precipAccumMode,
@@ -441,6 +445,8 @@ export function ProDock(props: ProDockProps) {
         onToggleFronts={onToggleFronts}
         metarsEnabled={metarsEnabled}
         onToggleMetars={onToggleMetars}
+        snotelEnabled={snotelEnabled}
+        onToggleSnotel={onToggleSnotel}
         airQualityMode={airQualityMode}
         onCycleAirQuality={onCycleAirQuality}
         precipAccumMode={precipAccumMode}

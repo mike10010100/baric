@@ -25,6 +25,7 @@ import type {
   MetarObservation,
   PointWeather,
   RadarStation,
+  SnotelObservation,
   UnitPreferences,
 } from '../../types/radar';
 import { AirColumnCard } from '../AirColumnCard';
@@ -33,12 +34,14 @@ import { LocationAccumCard } from './LocationAccumCard';
 import { LocationAirQualityCard } from './LocationAirQualityCard';
 import { LocationMarineCard } from './LocationMarineCard';
 import { LocationMetarCard } from './LocationMetarCard';
+import { LocationSnotelCard } from './LocationSnotelCard';
 import { fmtDist, fmtTemp, fmtWind, type PeakHourInfo } from './locationFormatters';
 
 interface LocationHourlyTabProps {
   weather: PointWeather;
   selectedBuoy: BuoyObservation | null;
   selectedMetar: MetarObservation | null;
+  selectedSnotel?: SnotelObservation | null;
   wavesEnabled: boolean;
   metarsEnabled: boolean;
   compositeMode: CompositeMode;
@@ -257,6 +260,7 @@ export function LocationHourlyTab(props: LocationHourlyTabProps) {
     weather,
     selectedBuoy,
     selectedMetar,
+    selectedSnotel = null,
     wavesEnabled,
     metarsEnabled,
     compositeMode,
@@ -304,6 +308,8 @@ export function LocationHourlyTab(props: LocationHourlyTabProps) {
         units={units}
         nowMs={nowMs}
       />
+
+      <LocationSnotelCard weather={weather} selectedSnotel={selectedSnotel} units={units} />
 
       <LocationAccumCard weather={weather} units={units} />
 

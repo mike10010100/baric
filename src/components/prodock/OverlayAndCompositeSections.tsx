@@ -7,6 +7,7 @@ import {
   Compass,
   Flame,
   Layers,
+  Mountain,
   Plane,
   Radar,
   Radio,
@@ -52,6 +53,8 @@ interface OverlayAndCompositeSectionsProps {
   onToggleFronts: () => void;
   metarsEnabled: boolean;
   onToggleMetars: () => void;
+  snotelEnabled: boolean;
+  onToggleSnotel: () => void;
   airQualityMode: AirQualityMode;
   onCycleAirQuality: () => void;
   precipAccumMode: PrecipAccumMode;
@@ -124,6 +127,8 @@ function WindAndShadersSection(props: {
   onToggleFronts: () => void;
   metarsEnabled: boolean;
   onToggleMetars: () => void;
+  snotelEnabled: boolean;
+  onToggleSnotel: () => void;
   airQualityMode: AirQualityMode;
   onCycleAirQuality: () => void;
   precipAccumMode: PrecipAccumMode;
@@ -156,6 +161,8 @@ function WindAndShadersSection(props: {
     onToggleFronts,
     metarsEnabled,
     onToggleMetars,
+    snotelEnabled,
+    onToggleSnotel,
     airQualityMode,
     onCycleAirQuality,
     precipAccumMode,
@@ -261,6 +268,14 @@ function WindAndShadersSection(props: {
                   : precipAccumMode === 'snow'
                     ? 'Snow Depth'
                     : 'Snow · Rain'}
+        </OverlayToggleChip>
+        <OverlayToggleChip
+          active={snotelEnabled}
+          onClick={onToggleSnotel}
+          variant="is-waves"
+          title="Official USDA NRCS SNOTEL live snow depth, SWE & % of 1991–2020 median across Western US & Alaska mountains"
+        >
+          <Mountain size={13} aria-hidden="true" /> SNOTEL
         </OverlayToggleChip>
         <OverlayToggleChip
           active={tropicalEnabled}
@@ -460,6 +475,8 @@ export function OverlayAndCompositeSections(props: OverlayAndCompositeSectionsPr
     onToggleFronts,
     metarsEnabled,
     onToggleMetars,
+    snotelEnabled,
+    onToggleSnotel,
     airQualityMode,
     onCycleAirQuality,
     precipAccumMode,
@@ -518,6 +535,8 @@ export function OverlayAndCompositeSections(props: OverlayAndCompositeSectionsPr
         onToggleFronts={onToggleFronts}
         metarsEnabled={metarsEnabled}
         onToggleMetars={onToggleMetars}
+        snotelEnabled={snotelEnabled}
+        onToggleSnotel={onToggleSnotel}
         airQualityMode={airQualityMode}
         onCycleAirQuality={onCycleAirQuality}
         precipAccumMode={precipAccumMode}
