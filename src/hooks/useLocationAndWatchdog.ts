@@ -188,6 +188,7 @@ export function useLocationAndWatchdog({
   const [selectedPin, setSelectedPin] = useState<{ lat: number; lon: number } | null>(
     initialPin ?? null,
   );
+  const [selectedPinTargetTimeMs, setSelectedPinTargetTimeMs] = useState<number | null>(null);
   const [savedLocations, setSavedLocations] = useState<SavedLocation[]>(loadSavedLocations);
   const [radarCacheTick, setRadarCacheTick] = useState(0);
 
@@ -356,6 +357,7 @@ export function useLocationAndWatchdog({
     setSelectedMetar(null);
     setPointWeather(null);
     setSelectedPin(null);
+    setSelectedPinTargetTimeMs(null);
     setWeatherError(null);
   }, []);
 
@@ -366,6 +368,7 @@ export function useLocationAndWatchdog({
       labelOverride?: string,
       buoyOverride: BuoyObservation | null = null,
       metarOverride: MetarObservation | null = null,
+      targetTimeMs: number | null = null,
     ) => {
       if (!isValidCoords(lat, lon)) return;
       const settingsPop = document.getElementById('baric-settings-popover');
@@ -380,6 +383,7 @@ export function useLocationAndWatchdog({
       setSelectedBuoy(buoyOverride);
       setSelectedMetar(metarOverride);
       setSelectedPin({ lat, lon });
+      setSelectedPinTargetTimeMs(targetTimeMs);
       setWeatherLoading(true);
       setWeatherError(null);
       fetchPointWeather(lat, lon, stations, labelOverride)
@@ -763,6 +767,7 @@ export function useLocationAndWatchdog({
     userLocation,
     locating,
     selectedPin,
+    selectedPinTargetTimeMs,
     savedLocations,
     alertsList,
     alertsGeoJson,

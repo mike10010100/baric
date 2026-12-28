@@ -28,6 +28,7 @@ import type {
   TimelineFrame,
   TripCorridorEvaluation,
   TripEndpoint,
+  TripWaypointForecast,
   TropicalCyclone,
   TropicalCyclonesBundle,
   UnitPreferences,
@@ -139,6 +140,7 @@ export interface RadarMapProps {
   tripActiveWaypointIdx?: number | null;
   onToggleTripOpen?: () => void;
   onTripMapPick?: (lat: number, lon: number) => void;
+  onSelectTripWaypoint?: (wp: TripWaypointForecast) => void;
   clipOpen?: boolean;
   clipRecording?: boolean;
   onToggleClipOpen?: () => void;

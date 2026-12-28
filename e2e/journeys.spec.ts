@@ -1117,10 +1117,44 @@ test.describe('Trip Corridor, Nerd Dock & Measure journeys', () => {
     await plus2hBtn.click();
     await expect(plus2hBtn).toHaveAttribute('aria-pressed', 'true');
 
+    // Tap first milepost to expand inline arrival-time details
+    const firstMilepostBtn = mileposts.getByRole('listitem').first().locator('.trip-wp-main-btn');
+    await firstMilepostBtn.click();
+    await expect(firstMilepostBtn).toHaveAttribute('aria-expanded', 'true');
+    const inlineDetail = mileposts.locator('.trip-wp-detail-card');
+    await expect(inlineDetail).toBeVisible();
+    await expect(inlineDetail.getByText('Visibility')).toBeVisible();
+
     const plus72hBtn = tripPanel.getByRole('button', { name: '+72h', exact: true });
     await plus72hBtn.click();
     await expect(plus72hBtn).toHaveAttribute('aria-pressed', 'true');
     await expect(tripPanel.getByText(/Days 3–6 synoptic rough plan/i)).toBeVisible();
+
+    // Minimize Trip panel to view radar map with route kept live, then reopen cleanly
+    await tripPanel
+      .getByRole('button', { name: 'Minimize Trip planner to view radar map' })
+      .click();
+    await expect(tripPanel).toBeHidden();
+    const collapsedBar = page.getByRole('region', { name: 'Minimized Trip Corridor' });
+    await expect(collapsedBar).toBeVisible();
+    await expect(collapsedBar).toContainText('Denver → Boulder');
+    await collapsedBar.getByRole('button', { name: 'Reopen Trip Corridor details' }).click();
+    await expect(tripPanel).toBeVisible();
+
+    // Open full forecast for a +72h waypoint -> lands on 10-Day tab with Trip arrival day expanded + <- Trip return button
+    await mileposts
+      .getByRole('button', { name: /Inspect full 10-day weather and sounding at Boulder/i })
+      .click();
+    const locDrawer = page.getByRole('complementary', { name: 'Local weather details' });
+    await expect(locDrawer).toBeVisible();
+    await expect(locDrawer.getByRole('tab', { name: /10-Day/i })).toHaveAttribute(
+      'aria-selected',
+      'true',
+    );
+    await expect(locDrawer.locator('.five-day-row-btn[aria-expanded="true"]')).toHaveCount(1);
+    await locDrawer.getByRole('button', { name: 'Return to Trip Corridor planner' }).click();
+    await expect(locDrawer).toBeHidden();
+    await expect(tripPanel).toBeVisible();
 
     // Toggle 72h Snow forecast overlay and sync 6h slice to departure slider
     const fcstMapGroup = tripPanel.getByRole('group', { name: '72-hour forecast map overlays' });

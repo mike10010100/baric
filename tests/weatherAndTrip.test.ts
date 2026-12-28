@@ -286,11 +286,13 @@ function makeOpenMeteoRouteHourly(hours = 24, tempC = 15) {
     hourly: {
       time: times,
       temperature_2m: new Array<number>(hours).fill(tempC),
+      dew_point_2m: new Array<number>(hours).fill(tempC - 4),
       precipitation_probability: new Array<number>(hours).fill(15),
       precipitation: new Array<number>(hours).fill(0),
       snowfall: new Array<number>(hours).fill(0),
       weather_code: new Array<number>(hours).fill(1),
       wind_speed_10m: new Array<number>(hours).fill(20),
+      wind_direction_10m: new Array<number>(hours).fill(285),
       wind_gusts_10m: new Array<number>(hours).fill(28),
       visibility: new Array<number>(hours).fill(16_000),
       temperature_925hPa: new Array<number>(hours).fill(tempC - 3),
@@ -1084,6 +1086,21 @@ describe('tripCorridor — route fetching, sampling, fallback, hazard classifica
     );
     expect(extendedEval.isExtendedHorizon).toBe(true);
     expect(extendedEval.recommendation?.bestOffsetHours).toBe(18);
+    expect(extendedEval.waypoints[0].temp850C).toBeCloseTo(-11, 1);
+    expect(extendedEval.waypoints[0].temp925C).toBeCloseTo(-7, 1);
+
+    // Dew point & circular wind direction interpolation when present
+    const richSlice = makeHourlySlice(startMs, 6, () => ({ tempC: 2 }));
+    richSlice.dewpointC = [0, -2, -2, -2, -2, -2];
+    richSlice.windDirectionDeg = [350, 10, 10, 10, 10, 10];
+    const richEval = evaluateTripCorridor(
+      makeRawCorridor([richSlice, richSlice], { durationSec: 3600 }),
+      startMs + 1800_000,
+      [],
+      'imperial',
+    );
+    expect(richEval.waypoints[0].dewpointC).toBeCloseTo(-1, 1);
+    expect(richEval.waypoints[0].windDirectionDeg).toBeCloseTo(0, 0);
   });
 
   it('fetches, caches, groups, and throttles 7-day extended surface hourly forecasts cleanly', async () => {

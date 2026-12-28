@@ -101,11 +101,13 @@ function parseHourlySlice(rawHourly: Record<string, unknown> | undefined): TripH
   const arr = (key: string): unknown[] =>
     Array.isArray(rawHourly?.[key]) ? (rawHourly[key] as unknown[]) : [];
   const tempRaw = arr('temperature_2m');
+  const dewRaw = arr('dew_point_2m');
   const probRaw = arr('precipitation_probability');
   const precipRaw = arr('precipitation');
   const snowRaw = arr('snowfall');
   const codeRaw = arr('weather_code');
   const windRaw = arr('wind_speed_10m');
+  const windDirRaw = arr('wind_direction_10m');
   const gustRaw = arr('wind_gusts_10m');
   const visRaw = arr('visibility');
   const t925Raw = arr('temperature_925hPa');
@@ -113,25 +115,31 @@ function parseHourlySlice(rawHourly: Record<string, unknown> | undefined): TripH
 
   const n = timesMs.length;
   const tempC: number[] = new Array(n);
+  const dewpointC: number[] = new Array(n);
   const precipProb: number[] = new Array(n);
   const precipMm: number[] = new Array(n);
   const snowfallCm: number[] = new Array(n);
   const weatherCode: number[] = new Array(n);
   const windSpeedKmh: number[] = new Array(n);
+  const windDirectionDeg: number[] = new Array(n);
   const windGustKmh: number[] = new Array(n);
   const visibilityM: number[] = new Array(n);
   const temp925C: number[] = new Array(n);
   const temp850C: number[] = new Array(n);
+  const hasDew = dewRaw.length > 0;
+  const hasWindDir = windDirRaw.length > 0;
 
   for (let i = 0; i < n; i++) {
     const tc = finiteOr(tempRaw[i], 10);
     tempC[i] = tc;
+    dewpointC[i] = finiteOr(dewRaw[i], tc - 3);
     precipProb[i] = Math.max(0, Math.min(100, finiteOr(probRaw[i], 0)));
     precipMm[i] = Math.max(0, finiteOr(precipRaw[i], 0));
     snowfallCm[i] = Math.max(0, finiteOr(snowRaw[i], 0));
     weatherCode[i] = finiteOr(codeRaw[i], 0);
     const ws = Math.max(0, finiteOr(windRaw[i], 0));
     windSpeedKmh[i] = ws;
+    windDirectionDeg[i] = ((finiteOr(windDirRaw[i], 0) % 360) + 360) % 360;
     windGustKmh[i] = Math.max(ws, finiteOr(gustRaw[i], ws));
     visibilityM[i] = Math.max(100, finiteOr(visRaw[i], 20_000));
     temp925C[i] = finiteOr(t925Raw[i], tc - 3);
@@ -141,11 +149,13 @@ function parseHourlySlice(rawHourly: Record<string, unknown> | undefined): TripH
   return {
     timesMs,
     tempC,
+    ...(hasDew ? { dewpointC } : {}),
     precipProb,
     precipMm,
     snowfallCm,
     weatherCode,
     windSpeedKmh,
+    ...(hasWindDir ? { windDirectionDeg } : {}),
     windGustKmh,
     visibilityM,
     temp925C,
@@ -354,7 +364,7 @@ export async function fetchTripCorridor(
   const lons = rawWaypoints.map((w) => w.lon.toFixed(4)).join(',');
   const omUrl =
     `https://api.open-meteo.com/v1/forecast?latitude=${lats}&longitude=${lons}` +
-    `&hourly=temperature_2m,precipitation_probability,precipitation,snowfall,weather_code,wind_speed_10m,wind_gusts_10m,visibility,temperature_925hPa,temperature_850hPa` +
+    `&hourly=temperature_2m,dew_point_2m,precipitation_probability,precipitation,snowfall,weather_code,wind_speed_10m,wind_direction_10m,wind_gusts_10m,visibility,temperature_925hPa,temperature_850hPa` +
     `&forecast_days=7&timezone=UTC`;
 
   const omRes = await fetchWithTimeout(omUrl, { signal }, 11_000);
@@ -404,17 +414,37 @@ export async function fetchTripCorridor(
   return bundle;
 }
 
+function lerpOptional(arr: number[] | undefined, i: number, frac: number): number | undefined {
+  if (!arr || i + 1 >= arr.length) return undefined;
+  return arr[i] + (arr[i + 1] - arr[i]) * frac;
+}
+
+function lerpOptionalAngle(arr: number[] | undefined, i: number, frac: number): number | undefined {
+  if (!arr || i + 1 >= arr.length) return undefined;
+  const a = arr[i];
+  const delta = ((((arr[i + 1] - a) % 360) + 540) % 360) - 180;
+  return (((a + delta * frac) % 360) + 360) % 360;
+}
+
+function pickInterpolatedWmoCode(c0: number, c1: number, frac: number): number {
+  if (c0 >= 51 && c1 < 51 && frac < 0.75) return c0;
+  if (c1 >= 51 && c0 < 51 && frac > 0.25) return c1;
+  return frac >= 0.5 ? c1 : c0;
+}
+
 /** Interpolate a single waypoint's hourly forecast at exact UTC timestamp `targetMs`. */
 function sampleHourlyAtMs(slice: TripHourlySlice, targetMs: number) {
   const n = slice.timesMs.length;
   if (n === 0) {
     return {
       tempC: 10,
+      dewpointC: undefined as number | undefined,
       precipProb: 0,
       precipMm: 0,
       snowfallCm: 0,
       weatherCode: 0,
       windSpeedKmh: 0,
+      windDirectionDeg: undefined as number | undefined,
       windGustKmh: 0,
       visibilityM: 20_000,
       temp925C: 7,
@@ -424,11 +454,13 @@ function sampleHourlyAtMs(slice: TripHourlySlice, targetMs: number) {
   if (targetMs <= slice.timesMs[0]) {
     return {
       tempC: slice.tempC[0],
+      dewpointC: slice.dewpointC?.[0],
       precipProb: slice.precipProb[0],
       precipMm: slice.precipMm[0],
       snowfallCm: slice.snowfallCm[0],
       weatherCode: slice.weatherCode[0],
       windSpeedKmh: slice.windSpeedKmh[0],
+      windDirectionDeg: slice.windDirectionDeg?.[0],
       windGustKmh: slice.windGustKmh[0],
       visibilityM: slice.visibilityM[0],
       temp925C: slice.temp925C[0],
@@ -439,11 +471,13 @@ function sampleHourlyAtMs(slice: TripHourlySlice, targetMs: number) {
   if (targetMs >= slice.timesMs[last]) {
     return {
       tempC: slice.tempC[last],
+      dewpointC: slice.dewpointC?.[last],
       precipProb: slice.precipProb[last],
       precipMm: slice.precipMm[last],
       snowfallCm: slice.snowfallCm[last],
       weatherCode: slice.weatherCode[last],
       windSpeedKmh: slice.windSpeedKmh[last],
+      windDirectionDeg: slice.windDirectionDeg?.[last],
       windGustKmh: slice.windGustKmh[last],
       visibilityM: slice.visibilityM[last],
       temp925C: slice.temp925C[last],
@@ -457,22 +491,17 @@ function sampleHourlyAtMs(slice: TripHourlySlice, targetMs: number) {
   const t1 = slice.timesMs[i + 1];
   const frac = t1 > t0 ? Math.max(0, Math.min(1, (targetMs - t0) / (t1 - t0))) : 0;
   const lerp = (a: number, b: number) => a + (b - a) * frac;
-  const codeIdx = frac >= 0.5 ? i + 1 : i;
-  // Prefer active precip/storm code if either bracketing hour has active weather
-  const code =
-    slice.weatherCode[i] >= 51 && slice.weatherCode[i + 1] < 51 && frac < 0.75
-      ? slice.weatherCode[i]
-      : slice.weatherCode[i + 1] >= 51 && slice.weatherCode[i] < 51 && frac > 0.25
-        ? slice.weatherCode[i + 1]
-        : slice.weatherCode[codeIdx];
+  const code = pickInterpolatedWmoCode(slice.weatherCode[i], slice.weatherCode[i + 1], frac);
 
   return {
     tempC: lerp(slice.tempC[i], slice.tempC[i + 1]),
+    dewpointC: lerpOptional(slice.dewpointC, i, frac),
     precipProb: lerp(slice.precipProb[i], slice.precipProb[i + 1]),
     precipMm: lerp(slice.precipMm[i], slice.precipMm[i + 1]),
     snowfallCm: lerp(slice.snowfallCm[i], slice.snowfallCm[i + 1]),
     weatherCode: code,
     windSpeedKmh: lerp(slice.windSpeedKmh[i], slice.windSpeedKmh[i + 1]),
+    windDirectionDeg: lerpOptionalAngle(slice.windDirectionDeg, i, frac),
     windGustKmh: lerp(slice.windGustKmh[i], slice.windGustKmh[i + 1]),
     visibilityM: lerp(slice.visibilityM[i], slice.visibilityM[i + 1]),
     temp925C: lerp(slice.temp925C[i], slice.temp925C[i + 1]),
@@ -663,13 +692,17 @@ export function evaluateTripCorridor(
       elapsedSec: wp.elapsedSec,
       arrivalMs: wpArrivalMs,
       tempC: sample.tempC,
+      dewpointC: sample.dewpointC,
       precipProb: Math.round(sample.precipProb),
       precipMm: sample.precipMm,
       snowfallCm: sample.snowfallCm,
       weatherCode: sample.weatherCode,
       windSpeedKmh: sample.windSpeedKmh,
+      windDirectionDeg: sample.windDirectionDeg,
       windGustKmh: sample.windGustKmh,
       visibilityM: sample.visibilityM,
+      temp925C: sample.temp925C,
+      temp850C: sample.temp850C,
       hasWarmNoseIce,
       tier,
       color,

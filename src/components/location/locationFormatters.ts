@@ -181,3 +181,31 @@ export function matchNwsPeriodsForDate(
   if (!periods || periods.length === 0) return [];
   return periods.filter((p) => p.startTime.startsWith(dateStr)).slice(0, 2);
 }
+
+export function findClosestHourlyIdx(
+  hours: HourlyForecastPoint[],
+  targetTimeMs: number | null | undefined,
+  maxDiffMs = 90 * 60_000,
+): number | null {
+  if (targetTimeMs == null || !Number.isFinite(targetTimeMs) || hours.length === 0) return null;
+  let bestIdx = -1;
+  let bestDiff = Infinity;
+  for (let i = 0; i < hours.length; i++) {
+    const t = Date.parse(hours[i].time);
+    if (!Number.isFinite(t)) continue;
+    const diff = Math.abs(t - targetTimeMs);
+    if (diff < bestDiff) {
+      bestDiff = diff;
+      bestIdx = i;
+    }
+  }
+  return bestIdx >= 0 && bestDiff <= maxDiffMs ? bestIdx : null;
+}
+
+export function formatLocalIsoDate(ms: number): string {
+  const dt = new Date(ms);
+  const y = dt.getFullYear();
+  const m = String(dt.getMonth() + 1).padStart(2, '0');
+  const d = String(dt.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}

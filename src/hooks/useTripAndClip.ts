@@ -49,7 +49,14 @@ export interface UseTripAndClipOptions {
   wavesEnabled: boolean;
   resolvedTheme: ResolvedTheme;
   onCloseLocationInspector: () => void;
-  onInspectPoint: (lat: number, lon: number) => void;
+  onInspectPoint: (
+    lat: number,
+    lon: number,
+    labelOverride?: string,
+    buoyOverride?: null,
+    metarOverride?: null,
+    targetTimeMs?: number | null,
+  ) => void;
   onFlyToCamera: (cmd: CameraCommand) => void;
   onUserInteractedCamera: () => void;
   onSetView3D: (value: boolean) => void;
@@ -223,6 +230,7 @@ export function useTripAndClip({
   const [measureSpeedPresetIdx, setMeasureSpeedPresetIdx] = useState(0);
 
   const [tripOpen, setTripOpen] = useState(false);
+  const [tripMinimized, setTripMinimized] = useState(false);
   const [tripOrigin, setTripOrigin] = useState<TripEndpoint | null>(null);
   const [tripDestination, setTripDestination] = useState<TripEndpoint | null>(null);
   const [tripPickingSlot, setTripPickingSlot] = useState<TripPickSlot>(null);
@@ -384,9 +392,19 @@ export function useTripAndClip({
   }, []);
 
   const handleToggleTripOpen = useCallback(() => {
+    if (tripOpen && tripMinimized) {
+      setMeasureMode(false);
+      setMeasurePoints([]);
+      setMeasurePreview(null);
+      setClipOpen(false);
+      onCloseLocationInspector();
+      setTripMinimized(false);
+      return;
+    }
     setTripOpen((prev) => {
       const next = !prev;
       if (next) {
+        setTripMinimized(false);
         setMeasureMode(false);
         setMeasurePoints([]);
         setMeasurePreview(null);
@@ -401,11 +419,13 @@ export function useTripAndClip({
           });
         }
       } else {
+        setTripMinimized(false);
         setTripPickingSlot(null);
+        setTripActiveWaypointIdx(null);
       }
       return next;
     });
-  }, [onCloseLocationInspector, tripOrigin, userLocation]);
+  }, [onCloseLocationInspector, tripMinimized, tripOpen, tripOrigin, userLocation]);
 
   const handlePlanTripToPoint = useCallback(
     (lat: number, lon: number, label: string) => {
@@ -425,6 +445,7 @@ export function useTripAndClip({
       } else if (!tripOrigin) {
         setTripPickingSlot('origin');
       }
+      setTripMinimized(false);
       setTripOpen(true);
     },
     [onCloseLocationInspector, tripOrigin, userLocation],
@@ -449,32 +470,66 @@ export function useTripAndClip({
     setTripDestination(tripOrigin);
   }, [tripOrigin, tripDestination]);
 
+  const handleMinimizeTrip = useCallback(() => {
+    setTripPickingSlot(null);
+    setTripMinimized(true);
+  }, []);
+
+  const handleRestoreTrip = useCallback(() => {
+    onCloseLocationInspector();
+    setTripMinimized(false);
+  }, [onCloseLocationInspector]);
+
+  const handleClearActiveWaypoint = useCallback(() => {
+    setTripActiveWaypointIdx(null);
+  }, []);
+
   const handleSelectTripWaypoint = useCallback(
     (wp: TripWaypointForecast) => {
+      const isClosing = tripActiveWaypointIdx === wp.index;
+      setTripActiveWaypointIdx(isClosing ? null : wp.index);
+      if (isClosing) return;
+      onUserInteractedCamera();
+      onFlyToCamera({
+        center: [wp.lon, wp.lat],
+        zoom: Math.max(6.8, cameraViewRef.current.zoom),
+        bottomSheetPadding: !tripMinimized,
+        nonce: Date.now(),
+      });
+    },
+    [cameraViewRef, onFlyToCamera, onUserInteractedCamera, tripActiveWaypointIdx, tripMinimized],
+  );
+
+  const handleSelectMapTripWaypoint = useCallback(
+    (wp: TripWaypointForecast) => {
+      onCloseLocationInspector();
       setTripActiveWaypointIdx(wp.index);
       onUserInteractedCamera();
       onFlyToCamera({
         center: [wp.lon, wp.lat],
         zoom: Math.max(6.8, cameraViewRef.current.zoom),
-        bottomSheetPadding: true,
+        bottomSheetPadding: !tripMinimized,
         nonce: Date.now(),
       });
     },
-    [cameraViewRef, onFlyToCamera, onUserInteractedCamera],
+    [cameraViewRef, onCloseLocationInspector, onFlyToCamera, onUserInteractedCamera, tripMinimized],
   );
 
   const handleInspectTripWaypointWeather = useCallback(
     (wp: TripWaypointForecast) => {
-      setTripOpen(false);
+      setTripMinimized(true);
       setTripPickingSlot(null);
-      onInspectPoint(wp.lat, wp.lon);
+      setTripActiveWaypointIdx(wp.index);
+      onInspectPoint(wp.lat, wp.lon, wp.label, null, null, wp.arrivalMs);
     },
     [onInspectPoint],
   );
 
   const handleCloseTrip = useCallback(() => {
     setTripOpen(false);
+    setTripMinimized(false);
     setTripPickingSlot(null);
+    setTripActiveWaypointIdx(null);
   }, []);
 
   const handleToggleClipOpen = useCallback(() => {
@@ -513,14 +568,14 @@ export function useTripAndClip({
   );
 
   const dismissTripAndClip = useCallback(() => {
-    if (tripOpen) {
-      setTripOpen(false);
+    if (tripOpen && !tripMinimized) {
+      setTripMinimized(true);
       setTripPickingSlot(null);
     }
     if (clipOpen) {
       setClipOpen(false);
     }
-  }, [tripOpen, clipOpen]);
+  }, [tripOpen, tripMinimized, clipOpen]);
 
   const measureSpeedOptions = useMemo(
     () => buildMeasureSpeedOptions(measureSteering, units),
@@ -543,6 +598,7 @@ export function useTripAndClip({
     handleResetMeasure,
     handleCycleMeasureSpeed,
     tripOpen,
+    tripMinimized,
     tripOrigin,
     setTripOrigin,
     tripDestination,
@@ -561,7 +617,11 @@ export function useTripAndClip({
     handlePlanTripToPoint,
     handleTripMapPick,
     handleSwapTripEndpoints,
+    handleMinimizeTrip,
+    handleRestoreTrip,
+    handleClearActiveWaypoint,
     handleSelectTripWaypoint,
+    handleSelectMapTripWaypoint,
     handleInspectTripWaypointWeather,
     handleCloseTrip,
     clipOpen,

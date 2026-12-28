@@ -150,6 +150,7 @@ export function RadarMap(props: RadarMapProps) {
           tripActiveWaypointIdx={props.tripActiveWaypointIdx}
           onToggleTripOpen={props.onToggleTripOpen}
           onTripMapPick={props.onTripMapPick}
+          onSelectTripWaypoint={props.onSelectTripWaypoint}
           clipOpen={props.clipOpen}
           onToggleClipOpen={props.onToggleClipOpen}
           cameraCommand={props.cameraCommand}

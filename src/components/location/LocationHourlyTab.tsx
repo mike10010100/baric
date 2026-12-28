@@ -42,6 +42,8 @@ interface LocationHourlyTabProps {
   wavesEnabled: boolean;
   metarsEnabled: boolean;
   compositeMode: CompositeMode;
+  focusKey?: string;
+  defaultSelectedHourIdx?: number | null;
   units: UnitPreferences;
   nowMs: number;
   dryWindow: DryWindowSummary | null;
@@ -143,7 +145,8 @@ function MetricsGrid(props: { weather: PointWeather; units: UnitPreferences }) {
 }
 
 function Next24HoursSection(props: {
-  locKey: string;
+  selectionKey: string;
+  defaultSelectedHourIdx: number | null;
   hours24: PointWeather['hourly'];
   hasAirColumnLength: number;
   peakHourInfo: PeakHourInfo | null;
@@ -153,7 +156,8 @@ function Next24HoursSection(props: {
   onJumpToSoundingHour: (hourIdx: number) => void;
 }) {
   const {
-    locKey,
+    selectionKey,
+    defaultSelectedHourIdx,
     hours24,
     hasAirColumnLength,
     peakHourInfo,
@@ -165,8 +169,9 @@ function Next24HoursSection(props: {
   const [selectedHourState, setSelectedHourState] = useState<{
     key: string;
     idx: number | null;
-  }>({ key: locKey, idx: null });
-  const selectedHourIdx = selectedHourState.key === locKey ? selectedHourState.idx : null;
+  }>({ key: '', idx: null });
+  const selectedHourIdx =
+    selectedHourState.key === selectionKey ? selectedHourState.idx : defaultSelectedHourIdx;
 
   if (hours24.length === 0) return null;
   const selectedHour =
@@ -188,7 +193,7 @@ function Next24HoursSection(props: {
                 className={`hourly-peak-pill is-wet is-clickable ${
                   peakHourInfo.isSnow ? 'is-snow' : ''
                 }`}
-                onClick={() => setSelectedHourState({ key: locKey, idx: peakHourInfo.idx })}
+                onClick={() => setSelectedHourState({ key: selectionKey, idx: peakHourInfo.idx })}
                 title="Inspect peak precipitation hour details"
               >
                 {peakHourInfo.label}
@@ -226,7 +231,7 @@ function Next24HoursSection(props: {
         ariaLabel="24-hour temperature and precipitation forecast"
         railRef={hourlyRailRef}
         onSelectHour={(idx) =>
-          setSelectedHourState({ key: locKey, idx: selectedHourIdx === idx ? null : idx })
+          setSelectedHourState({ key: selectionKey, idx: selectedHourIdx === idx ? null : idx })
         }
       />
       {selectedHour && selectedHourIdx !== null ? (
@@ -238,7 +243,7 @@ function Next24HoursSection(props: {
               ? () => onJumpToSoundingHour(selectedHourIdx)
               : undefined
           }
-          onClose={() => setSelectedHourState({ key: locKey, idx: null })}
+          onClose={() => setSelectedHourState({ key: selectionKey, idx: null })}
         />
       ) : (
         <span className="hourly-tap-hint">Tap any hour for wind, precip &amp; sounding</span>
@@ -255,6 +260,8 @@ export function LocationHourlyTab(props: LocationHourlyTabProps) {
     wavesEnabled,
     metarsEnabled,
     compositeMode,
+    focusKey,
+    defaultSelectedHourIdx = null,
     units,
     nowMs,
     dryWindow,
@@ -338,7 +345,8 @@ export function LocationHourlyTab(props: LocationHourlyTabProps) {
 
       {/* Full 24-Hour Interactive Precip & Temp Timeline */}
       <Next24HoursSection
-        locKey={locKey}
+        selectionKey={focusKey ?? locKey}
+        defaultSelectedHourIdx={defaultSelectedHourIdx}
         hours24={hours24}
         hasAirColumnLength={weather.airColumn?.length ?? 0}
         peakHourInfo={peakHourInfo}
