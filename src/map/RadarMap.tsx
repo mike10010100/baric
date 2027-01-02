@@ -1,5 +1,5 @@
 import { Suspense, lazy, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { Route, Ruler, Video, X } from 'lucide-react';
+import { X } from 'lucide-react';
 import * as maplibregl from 'maplibre-gl';
 import maplibreWorkerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url';
 import 'maplibre-gl/dist/maplibre-gl.css';
@@ -69,6 +69,7 @@ import {
   handleMapMouseMoveInteraction,
   type AlertHoverTip,
 } from './mapPointerTelemetry';
+import { MapUtilityControls } from './MapUtilityControls';
 import { MapZoomControls } from './MapZoomControls';
 import type { MapZoomStepper } from './mapZoomController';
 import {
@@ -159,6 +160,10 @@ export function RadarMap(props: RadarMapProps) {
           onSelectTripWaypoint={props.onSelectTripWaypoint}
           clipOpen={props.clipOpen}
           onToggleClipOpen={props.onToggleClipOpen}
+          onLocateMe={props.onLocateMe}
+          hasUserLocation={props.hasUserLocation}
+          locating={props.locating}
+          activeLayersCount={props.activeLayersCount}
           cameraCommand={props.cameraCommand}
           zoomCommand={props.zoomCommand}
           onMapClick={props.onMapClick}
@@ -1497,6 +1502,10 @@ interface MapHudOverlaysProps {
   clipOpen?: boolean;
   clipRecording?: boolean;
   onToggleClipOpen?: () => void;
+  onLocateMe?: () => void;
+  hasUserLocation?: boolean;
+  locating?: boolean;
+  activeLayersCount?: number;
   tripOpen?: boolean;
   onToggleTripOpen?: () => void;
   measureMode: boolean;
@@ -1510,73 +1519,6 @@ interface MapHudOverlaysProps {
   atMaxZoom: boolean;
   onZoomIn: () => void;
   onZoomOut: () => void;
-}
-
-function MapUtilityButtons(props: {
-  clipOpen?: boolean;
-  clipRecording?: boolean;
-  onToggleClipOpen?: () => void;
-  tripOpen?: boolean;
-  onToggleTripOpen?: () => void;
-  measureMode: boolean;
-  onToggleMeasureMode?: () => void;
-}) {
-  if (!props.onToggleClipOpen && !props.onToggleTripOpen && !props.onToggleMeasureMode) {
-    return null;
-  }
-  return (
-    <div className="canvas-utility-row">
-      {props.onToggleClipOpen && (
-        <button
-          type="button"
-          className={`map-util-btn glass-pill ${props.clipOpen ? 'is-on' : ''} ${props.clipRecording ? 'is-recording' : ''}`}
-          onClick={props.onToggleClipOpen}
-          aria-pressed={Boolean(props.clipOpen)}
-          aria-label={
-            props.clipOpen ? 'Close Storm Clip exporter' : 'Record 3D Storm Clip or save snapshot'
-          }
-          title="Record 3D Storm Clip or save HD PNG"
-        >
-          <Video size={15} aria-hidden="true" />
-          <span className="map-util-lbl">Clip</span>
-        </button>
-      )}
-      {props.onToggleTripOpen && (
-        <button
-          type="button"
-          className={`map-util-btn glass-pill ${props.tripOpen ? 'is-on' : ''}`}
-          onClick={props.onToggleTripOpen}
-          aria-pressed={Boolean(props.tripOpen)}
-          aria-label={
-            props.tripOpen
-              ? 'Close Trip Corridor weather planner'
-              : 'Plan time-shifted Trip Corridor weather'
-          }
-          title="Time-shifted Trip / Commute Corridor Weather"
-        >
-          <Route size={15} aria-hidden="true" />
-          <span className="map-util-lbl">Trip</span>
-        </button>
-      )}
-      {props.onToggleMeasureMode && (
-        <button
-          type="button"
-          className={`map-util-btn glass-pill ${props.measureMode ? 'is-on' : ''}`}
-          onClick={props.onToggleMeasureMode}
-          aria-pressed={props.measureMode}
-          aria-label={
-            props.measureMode
-              ? 'Exit distance and storm ETA ruler'
-              : 'Measure distance and storm ETA (M)'
-          }
-          title="Measure distance & storm ETA (M)"
-        >
-          <Ruler size={15} aria-hidden="true" />
-          <span className="map-util-lbl">Measure</span>
-        </button>
-      )}
-    </div>
-  );
 }
 
 function MapHudOverlays(props: MapHudOverlaysProps) {
@@ -1635,7 +1577,7 @@ function MapHudOverlays(props: MapHudOverlaysProps) {
         </svg>
       </div>
       <div className="canvas-utility-stack">
-        <MapUtilityButtons
+        <MapUtilityControls
           clipOpen={props.clipOpen}
           clipRecording={props.clipRecording}
           onToggleClipOpen={props.onToggleClipOpen}
@@ -1643,6 +1585,10 @@ function MapHudOverlays(props: MapHudOverlaysProps) {
           onToggleTripOpen={props.onToggleTripOpen}
           measureMode={props.measureMode}
           onToggleMeasureMode={props.onToggleMeasureMode}
+          onLocateMe={props.onLocateMe}
+          hasUserLocation={props.hasUserLocation}
+          locating={props.locating}
+          activeLayersCount={props.activeLayersCount}
         />
         <div className="canvas-nav-row">
           <button
@@ -1934,6 +1880,10 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
     clipOpen,
     clipRecording,
     onToggleClipOpen,
+    onLocateMe,
+    hasUserLocation,
+    locating,
+    activeLayersCount,
     cameraCommand,
     zoomCommand,
   } = props;
@@ -3524,6 +3474,10 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
         clipOpen={clipOpen}
         clipRecording={clipRecording}
         onToggleClipOpen={onToggleClipOpen}
+        onLocateMe={onLocateMe}
+        hasUserLocation={hasUserLocation}
+        locating={locating}
+        activeLayersCount={activeLayersCount}
         tripOpen={tripOpen}
         onToggleTripOpen={onToggleTripOpen}
         measureMode={measureMode}

@@ -343,10 +343,21 @@ body,
 }
 
 .canvas-utility-row,
-.canvas-nav-row {
+.canvas-nav-row,
+.canvas-tools-anchor {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+}
+
+.mobile-fab-btn {
+  display: none;
+}
+
+@media (pointer: coarse) {
+  .map-zoom-group {
+    display: none;
+  }
 }
 
 .map-zoom-group {

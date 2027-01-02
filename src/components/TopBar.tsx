@@ -17,6 +17,7 @@ import { ActionsRail } from './topbar/ActionsRail';
 import { SearchCluster } from './topbar/SearchCluster';
 
 const LazySettingsPopover = lazy(() => import('./topbar/SettingsPopover'));
+const LazyMobileLayersSheet = lazy(() => import('./topbar/MobileLayersSheet'));
 
 interface TopBarProps {
   view3D: boolean;
@@ -208,8 +209,10 @@ export function TopBar(props: TopBarProps) {
   } = props;
 
   const settingsPopoverRef = useRef<HTMLDivElement | null>(null);
+  const layersSheetRef = useRef<HTMLDivElement | null>(null);
   const [settingsMounted, setSettingsMounted] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [layersMounted, setLayersMounted] = useState(false);
 
   useEffect(() => {
     const pop = settingsPopoverRef.current;
@@ -229,8 +232,27 @@ export function TopBar(props: TopBarProps) {
     };
   }, []);
 
+  useEffect(() => {
+    const sheet = layersSheetRef.current;
+    if (!sheet) return undefined;
+    const onToggle = (ev: Event) => {
+      const open = (ev as ToggleEvent).newState === 'open';
+      document.documentElement.classList.toggle('baric-layers-open', open);
+      if (open) setLayersMounted(true);
+    };
+    sheet.addEventListener('toggle', onToggle);
+    return () => {
+      sheet.removeEventListener('toggle', onToggle);
+      document.documentElement.classList.remove('baric-layers-open');
+    };
+  }, []);
+
   const hideSettingsPopover = () => {
     settingsPopoverRef.current?.hidePopover?.();
+  };
+
+  const hideLayersSheet = () => {
+    layersSheetRef.current?.hidePopover?.();
   };
 
   return (
@@ -355,6 +377,47 @@ export function TopBar(props: TopBarProps) {
               onToggleTropical={onToggleTropical}
               telemetryEnabled={telemetryEnabled}
               onToggleTelemetry={onToggleTelemetry}
+            />
+          </Suspense>
+        )}
+      </div>
+
+      <div
+        ref={layersSheetRef}
+        id="baric-mobile-layers-sheet"
+        popover="auto"
+        role="dialog"
+        aria-labelledby="baric-layers-title"
+        className="mobile-layers-sheet glass-surface"
+      >
+        {layersMounted && (
+          <Suspense fallback={null}>
+            <LazyMobileLayersSheet
+              satelliteMode={satelliteMode}
+              onToggleClouds={onToggleClouds}
+              onCycleSatelliteMode={onCycleSatelliteMode}
+              windEnabled={windEnabled}
+              windAltitude={windAltitude}
+              onToggleWind={onToggleWind}
+              onCycleWindAltitude={onCycleWindAltitude}
+              isobarsEnabled={isobarsEnabled}
+              onToggleIsobars={onToggleIsobars}
+              tempEnabled={tempEnabled}
+              onToggleTemp={onToggleTemp}
+              wavesEnabled={wavesEnabled}
+              onToggleWaves={onToggleWaves}
+              alertsCount={alertsCount}
+              alertsEnabled={alertsEnabled}
+              onToggleAlerts={onToggleAlerts}
+              view3D={view3D}
+              onToggle3D={onToggle3D}
+              basemap={basemap}
+              basemapLoading={basemapLoading}
+              onCycleBasemap={onCycleBasemap}
+              proMode={proMode}
+              onTogglePro={onTogglePro}
+              onShareView={onShareView}
+              onHideSheet={hideLayersSheet}
             />
           </Suspense>
         )}

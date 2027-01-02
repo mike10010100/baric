@@ -761,7 +761,9 @@ test.describe('Mobile, Search & Settings journeys', () => {
       await page.goto('/#map=7.20/39.328/-120.183&pin=39.328,-120.183', {
         waitUntil: 'domcontentloaded',
       });
-      await waitForMapReady(page);
+      await expect(page.locator('canvas.maplibregl-canvas').first()).toBeVisible();
+      const openSearchBtn = page.getByRole('button', { name: 'Open location search' });
+      await expect(openSearchBtn).toBeVisible();
 
       const drawer = page.getByRole('complementary', { name: 'Local weather details' });
       await expect(drawer).toBeVisible();
@@ -810,9 +812,50 @@ test.describe('Mobile, Search & Settings journeys', () => {
       await alertCenter.getByRole('button', { name: 'Close My Weather Alerts' }).click();
       await expect(alertCenter).toBeHidden();
 
-      // Close Location Drawer via mobile close button and re-verify zero overflow
+      // Close Location Drawer via mobile close button and exercise new mobile-first chrome
       await drawer.getByRole('button', { name: 'Close weather details' }).click();
       await expect(drawer).toBeHidden();
+
+      // Zoom +/- buttons are hidden on mobile viewports (pinch-to-zoom is primary)
+      await expect(page.getByRole('group', { name: 'Map zoom controls' })).toBeHidden();
+
+      // Bottom-right Locate button stays one tap away in thumb reach
+      await expectWithinViewport(
+        page.getByRole('button', { name: 'Locate me on map' }),
+        viewport,
+        'Mobile Locate button',
+      );
+
+      // Expand split top-left Search corner pill and collapse cleanly
+      await openSearchBtn.click();
+      const mobileSearchInput = page.getByRole('combobox', {
+        name: 'Search city, ZIP code, or radar station',
+      });
+      await expectWithinViewport(mobileSearchInput, viewport, 'Expanded mobile search');
+      await page.getByRole('button', { name: 'Close search' }).click();
+      await expect(mobileSearchInput).toBeHidden();
+      await expect(openSearchBtn).toBeVisible();
+
+      // Open Mobile Layers bottom sheet from thumb rail, toggle Wind, and confirm badge count
+      await page.getByRole('button', { name: 'Open map layers' }).click();
+      const layersSheet = page.getByRole('dialog', { name: 'Map Layers' });
+      await expectWithinViewport(layersSheet, viewport, 'MobileLayersSheet');
+      const mobileWindBtn = layersSheet.getByRole('button', { name: 'Wind streamlines overlay' });
+      await expect(mobileWindBtn).toHaveAttribute('aria-pressed', 'false');
+      await mobileWindBtn.click();
+      await expect(mobileWindBtn).toHaveAttribute('aria-pressed', 'true');
+      await layersSheet.getByRole('button', { name: 'Close map layers' }).click();
+      await expect(layersSheet).toBeHidden();
+      await expect(page.getByRole('button', { name: 'Open map layers, 1 active' })).toBeVisible();
+
+      // Expand Tools speed-dial (Clip, Trip, Measure) and collapse cleanly
+      await page.getByRole('button', { name: 'Open map tools: Clip, Trip, and Measure' }).click();
+      const mobileMeasureBtn = page.getByRole('button', {
+        name: 'Measure distance and storm ETA (M)',
+      });
+      await expectWithinViewport(mobileMeasureBtn, viewport, 'Mobile Measure tool');
+      await page.getByRole('button', { name: 'Close map tools' }).click();
+      await expect(mobileMeasureBtn).toBeHidden();
 
       const overflowAfterClose = await page.evaluate(() => ({
         scrollWidth: document.documentElement.scrollWidth,

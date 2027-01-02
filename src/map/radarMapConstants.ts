@@ -151,6 +151,10 @@ export interface RadarMapProps {
   clipOpen?: boolean;
   clipRecording?: boolean;
   onToggleClipOpen?: () => void;
+  onLocateMe?: () => void;
+  hasUserLocation?: boolean;
+  locating?: boolean;
+  activeLayersCount?: number;
   mapCaptureRef?: MutableRefObject<MapCaptureHandle | null>;
   cameraCommand: CameraCommand | null;
   zoomCommand?: ZoomCommand | null;

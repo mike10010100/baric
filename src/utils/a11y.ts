@@ -51,13 +51,16 @@ export function hasOpenBlockingOverlay(): boolean {
   if (typeof document === 'undefined') return false;
   if (document.querySelector('dialog[open]')) return true;
   if (document.querySelector('[role="menu"]')) return true;
-  const pop = document.getElementById('baric-settings-popover');
-  try {
-    if (pop && (pop.matches(':popover-open') || pop.classList.contains(':popover-open'))) {
-      return true;
+  for (const id of ['baric-settings-popover', 'baric-mobile-layers-sheet']) {
+    const pop = document.getElementById(id);
+    if (!pop) continue;
+    try {
+      if (pop.matches(':popover-open') || pop.classList.contains(':popover-open')) {
+        return true;
+      }
+    } catch {
+      if (pop.classList.contains(':popover-open')) return true;
     }
-  } catch {
-    if (pop?.classList.contains(':popover-open')) return true;
   }
   return false;
 }

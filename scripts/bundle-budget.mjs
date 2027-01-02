@@ -39,6 +39,7 @@ const LAZY_ONLY_PRELOAD_PREFIXES = [
   'LocationDrawer-',
   'ProDock-',
   'SettingsPopover-',
+  'MobileLayersSheet-',
   'AlertCenterPanel-',
   'StormReliefLayer-',
   'StormColumns3DLayer-',

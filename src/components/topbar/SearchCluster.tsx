@@ -287,10 +287,12 @@ export function SearchCluster(props: SearchClusterProps) {
   const [query, setQuery] = useState('');
   const [results, setResults] = useState<SearchResult[]>([]);
   const [searchOpen, setSearchOpen] = useState(false);
+  const [mobileExpanded, setMobileExpanded] = useState(false);
   const [activeResultIdx, setActiveResultIdx] = useState(-1);
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const searchWrapRef = useRef<HTMLDivElement | null>(null);
+  const clusterRef = useRef<HTMLDivElement | null>(null);
 
   // Global "/" shortcut focuses search
   useEffect(() => {
@@ -298,9 +300,11 @@ export function SearchCluster(props: SearchClusterProps) {
       const active = document.activeElement as HTMLElement | null;
       if (e.key === '/' && !isEditableElement(active)) {
         e.preventDefault();
-        searchInputRef.current?.focus();
+        setMobileExpanded(true);
+        window.requestAnimationFrame(() => searchInputRef.current?.focus());
       } else if (e.key === 'Escape') {
         setSearchOpen(false);
+        setMobileExpanded(false);
         searchInputRef.current?.blur();
       }
     };
@@ -312,14 +316,16 @@ export function SearchCluster(props: SearchClusterProps) {
   useEffect(() => {
     const onPointerDown = (e: PointerEvent) => {
       const target = e.target as Node;
-      if (searchWrapRef.current && !searchWrapRef.current.contains(target)) {
+      if (clusterRef.current && !clusterRef.current.contains(target)) {
         setSearchOpen(false);
+        setMobileExpanded(false);
       }
     };
     const onFocusIn = (e: FocusEvent) => {
       const target = e.target as Node | null;
-      if (target && searchWrapRef.current && !searchWrapRef.current.contains(target)) {
+      if (target && clusterRef.current && !clusterRef.current.contains(target)) {
         setSearchOpen(false);
+        setMobileExpanded(false);
       }
     };
     window.addEventListener('pointerdown', onPointerDown);
@@ -370,6 +376,7 @@ export function SearchCluster(props: SearchClusterProps) {
 
   const closeSearch = (clearQuery: boolean) => {
     setSearchOpen(false);
+    setMobileExpanded(false);
     if (clearQuery) setQuery('');
     setActiveResultIdx(-1);
     searchInputRef.current?.blur();
@@ -456,8 +463,25 @@ export function SearchCluster(props: SearchClusterProps) {
     : 'Locate me on map';
 
   return (
-    <div className="glass-pill brand-search-cluster">
+    <div
+      ref={clusterRef}
+      className={`glass-pill brand-search-cluster ${mobileExpanded ? 'is-mobile-search-open' : ''}`}
+    >
       <BrandMark statusLabel={statusLabel} isLoading={isLoading} />
+
+      <button
+        type="button"
+        className="icon-btn mobile-search-trigger"
+        onClick={() => {
+          setMobileExpanded(true);
+          setSearchOpen(true);
+          window.requestAnimationFrame(() => searchInputRef.current?.focus());
+        }}
+        aria-label="Open location search"
+        title="Search city, ZIP, or radar (/)"
+      >
+        <Search size={16} aria-hidden="true" />
+      </button>
 
       <span className="pill-divider" aria-hidden="true" />
 
@@ -529,6 +553,16 @@ export function SearchCluster(props: SearchClusterProps) {
           />
         )}
       </div>
+
+      <button
+        type="button"
+        className="icon-btn mobile-search-close-btn"
+        onClick={() => closeSearch(false)}
+        aria-label="Close search"
+        title="Close search"
+      >
+        <X size={16} aria-hidden="true" />
+      </button>
 
       <button
         type="button"

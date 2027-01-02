@@ -880,7 +880,7 @@ dialog::backdrop {
 
 @media (max-width: 820px) {
   .darksky-banner-region {
-    top: calc(114px + env(safe-area-inset-top, 0px));
+    top: var(--mobile-below-topbar);
     max-width: calc(100vw - 16px);
   }
 
