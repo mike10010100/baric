@@ -1,4 +1,5 @@
 import type { AgencyDecoderKind } from '../data/palettes';
+import { findBestLocalSuperResStation } from '../data/stations';
 import type { CompositeMode, TimelineFrame } from '../types/radar';
 import { fetchWithTimeout, safeParseJson } from '../utils/fetchWithTimeout';
 import {
@@ -28,6 +29,8 @@ export interface UpstreamTileTask {
   isMultiClass?: boolean;
   /** True for lower-resolution fallback layers (only paints pixels where higher-priority radar is empty) */
   isFallback?: boolean;
+  /** True for local US super-resolution single-site radar (150 m TDWR / 250 m WSR-88D) fused with MRMS QC */
+  isSuperRes?: boolean;
   /** Explicit multi-tier merge priority: 0 = primary agency, 1 = regional community radar fill, 2 = global satellite fallback */
   fillTier?: 0 | 1 | 2;
   /** Optional normalized [0..1] crop rect when overzooming a capped-maxzoom parent tile (e.g., RainViewer, JMA, or NOAA ERR) */
@@ -1100,6 +1103,46 @@ function appendNoaaRadarTasks(
   }
 }
 
+function appendLocalSuperResTask(
+  tasks: UpstreamTileTask[],
+  geo: GeoBounds,
+  bbox: [number, number, number, number],
+  regionalTimeParams: Record<string, string>,
+  z: number,
+  resPx: number,
+  autoHiRes: boolean,
+): void {
+  if (!autoHiRes || (z < 9 && !(z === 8 && resPx >= 512))) return;
+  const inUsBounds =
+    intersects(geo, BOUNDS.usConus) ||
+    intersects(geo, BOUNDS.alaska) ||
+    intersects(geo, BOUNDS.hawaii) ||
+    intersects(geo, BOUNDS.carib);
+  if (!inUsBounds) return;
+
+  const midLat = (geo.south + geo.north) / 2;
+  const midLon = (geo.west + geo.east) / 2;
+  const match = findBestLocalSuperResStation(midLat, midLon);
+  if (!match) return;
+
+  const code = match.station.id.toLowerCase();
+  const layer = match.kind === 'tdwr' ? `${code}_bref1` : `${code}_sr_bref`;
+  tasks.push({
+    id: `noaa-superres-${code}`,
+    agency: 'NOAA',
+    url: buildWmsUrl(
+      `https://opengeo.ncep.noaa.gov/geoserver/${code}/${layer}/ows`,
+      layer,
+      bbox,
+      regionalTimeParams,
+      resPx,
+    ),
+    decoder: 'opengeo-bref',
+    isSuperRes: true,
+    fillTier: 0,
+  });
+}
+
 function appendEuropeanRadarTasks(
   tasks: UpstreamTileTask[],
   geo: GeoBounds,
@@ -1265,6 +1308,7 @@ function appendUnifiedOrUsNoaaTasks(
   timeIso: string,
   resPx: number,
   winterPrecip: boolean,
+  autoHiRes: boolean,
 ): void {
   const timeParams: Record<string, string> = timeIso ? { TIME: timeIso } : {};
   const regionalTimeParams: Record<string, string> = timeIso
@@ -1279,6 +1323,7 @@ function appendUnifiedOrUsNoaaTasks(
     resPx,
     mode === 'unified' && winterPrecip,
   );
+  appendLocalSuperResTask(tasks, geo, bbox, regionalTimeParams, z, resPx, autoHiRes);
   if (mode !== 'unified') return;
   appendEuropeanRadarTasks(tasks, geo, bbox, resPx);
   if (z >= 4 && intersects(geo, BOUNDS.jma)) {
@@ -1296,6 +1341,7 @@ export function resolveUpstreamTasks(
   iemOffset: string,
   resPx = 512,
   winterPrecip = true,
+  autoHiRes = true,
 ): UpstreamTileTask[] {
   const geo = tileToGeoBounds(z, x, y);
   if (timeIso.startsWith('hrrr:')) {
@@ -1308,7 +1354,19 @@ export function resolveUpstreamTasks(
   switch (mode) {
     case 'unified':
     case 'us-noaa':
-      appendUnifiedOrUsNoaaTasks(tasks, mode, geo, bbox, z, x, y, timeIso, resPx, winterPrecip);
+      appendUnifiedOrUsNoaaTasks(
+        tasks,
+        mode,
+        geo,
+        bbox,
+        z,
+        x,
+        y,
+        timeIso,
+        resPx,
+        winterPrecip,
+        autoHiRes,
+      );
       return tasks;
     case 'canada-eccc':
       appendCanadaCompanionTasks(tasks, geo, bbox, timeIso, resPx, winterPrecip);

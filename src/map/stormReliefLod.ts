@@ -122,8 +122,8 @@ export function selectStableLodTiles(input: ViewportLodInput): LodTileCoord[] {
   };
 
   // Match MapLibre's tileSize: 1024 native center zoom & foreground ceiling
-  const baseZ = Math.max(1, Math.min(8, Math.floor(zoom) - 1));
-  const maxAllowedZ = Math.max(2, Math.min(8, Math.floor(zoom) + 1));
+  const baseZ = Math.max(1, Math.min(10, Math.floor(zoom) - 1));
+  const maxAllowedZ = Math.max(2, Math.min(10, Math.floor(zoom) + 1));
   const minAllowedZ = Math.max(1, Math.floor(zoom) - 4);
 
   const cachedByKey = new Map<string, CachedTilePresence>();

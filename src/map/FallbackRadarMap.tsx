@@ -542,6 +542,7 @@ export default function FallbackRadarMap(props: FallbackRadarMapProps) {
         activeFrame.iemOffset,
         256,
         false,
+        false,
       ).filter((task) => !task.isPrecipMask);
 
       for (const task of tasks) {

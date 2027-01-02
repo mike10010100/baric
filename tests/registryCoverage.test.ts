@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { decodeAgencyPixel } from '../src/data/palettes';
+import { findBestLocalSuperResStation } from '../src/data/stations';
 import { describeRadarCoverageAt, resolveUpstreamTasks } from '../src/providers/registry';
 
 function latLonToTile(z: number, lat: number, lon: number): { x: number; y: number } {
@@ -101,5 +102,88 @@ describe('global multi-agency radar routing and zoom continuity', () => {
     expect(c10_15).toBeLessThan(c40plus);
     expect(c10_15).toBeCloseTo(0.56, 1);
     expect(c40plus).toBeCloseTo(0.82, 1);
+  });
+
+  it('selects nearest 150 m TDWR or 250 m WSR-88D super-res station and escalates progressively by zoom', () => {
+    // Las Vegas is within 75 km of FAA TDWR TLAS -> 150 m
+    const vegas = findBestLocalSuperResStation(36.17, -115.14);
+    expect(vegas).not.toBeNull();
+    expect(vegas?.station.id).toBe('TLAS');
+    expect(vegas?.kind).toBe('tdwr');
+    expect(vegas?.resolutionLabel).toBe('150m');
+
+    // Wichita, KS near KICT (outside any TDWR 75 km dome) -> 250 m WSR-88D
+    const wichita = findBestLocalSuperResStation(37.65, -97.44);
+    expect(wichita).not.toBeNull();
+    expect(wichita?.station.id).toBe('KICT');
+    expect(wichita?.kind).toBe('wsr88d');
+    expect(wichita?.resolutionLabel).toBe('250m');
+
+    // Outside US coverage -> null
+    expect(findBestLocalSuperResStation(51.5, -0.1)).toBeNull();
+    expect(findBestLocalSuperResStation(35.68, 139.76)).toBeNull();
+
+    // Progressive zoom escalation in Las Vegas:
+    // z=7 (512px) -> MRMS composite only (no super-res)
+    const lv7 = latLonToTile(7, 36.17, -115.14);
+    expect(
+      resolveUpstreamTasks('unified', 7, lv7.x, lv7.y, '', '', 512, true, true).some(
+        (t) => t.isSuperRes,
+      ),
+    ).toBe(false);
+
+    // z=8 @ 256px (loop) -> MRMS composite only; z=8 @ 512px (paused HD) -> adds TLAS 150 m super-res
+    const lv8 = latLonToTile(8, 36.17, -115.14);
+    expect(
+      resolveUpstreamTasks('unified', 8, lv8.x, lv8.y, '', '', 256, true, true).some(
+        (t) => t.isSuperRes,
+      ),
+    ).toBe(false);
+    const lv8Hi = resolveUpstreamTasks('unified', 8, lv8.x, lv8.y, '', '', 512, true, true);
+    const sr8 = lv8Hi.find((t) => t.isSuperRes);
+    expect(sr8).toBeDefined();
+    expect(sr8?.id).toBe('noaa-superres-tlas');
+    expect(sr8?.url).toContain('/geoserver/tlas/tlas_bref1/ows?');
+    expect(sr8?.decoder).toBe('opengeo-bref');
+
+    // z=9 @ 256px (loop) -> adds super-res too, with TIME window for historical loop frames
+    const lv9 = latLonToTile(9, 36.17, -115.14);
+    const lv9Loop = resolveUpstreamTasks(
+      'unified',
+      9,
+      lv9.x,
+      lv9.y,
+      '2026-12-27T18:00:00Z',
+      '',
+      256,
+      true,
+      true,
+    );
+    const sr9 = lv9Loop.find((t) => t.isSuperRes);
+    expect(sr9?.url).toContain('tlas_bref1');
+    expect(sr9?.url).toContain('TIME=');
+
+    // z=10 over WSR-88D (Wichita KICT) uses {code}_sr_bref
+    const ict10 = latLonToTile(10, 37.65, -97.44);
+    const sr10 = resolveUpstreamTasks(
+      'unified',
+      10,
+      ict10.x,
+      ict10.y,
+      '',
+      '',
+      512,
+      true,
+      true,
+    ).find((t) => t.isSuperRes);
+    expect(sr10?.id).toBe('noaa-superres-kict');
+    expect(sr10?.url).toContain('/geoserver/kict/kict_sr_bref/ows?');
+
+    // Disabling autoHiRes suppresses super-res at all zooms
+    expect(
+      resolveUpstreamTasks('unified', 10, lv9.x * 2, lv9.y * 2, '', '', 512, true, false).some(
+        (t) => t.isSuperRes,
+      ),
+    ).toBe(false);
   });
 });

@@ -65,6 +65,7 @@ export interface RadarMapProps {
   estimatedRelief3D: boolean;
   compositeMode: CompositeMode;
   winterPrecip: boolean;
+  autoHiRes?: boolean;
   palette: PaletteId;
   radarOpacity: number;
   cloudOpacity?: number;

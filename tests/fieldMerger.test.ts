@@ -165,4 +165,112 @@ describe('fieldMerger pure multi-tier pixel fusion', () => {
       TELEMETRY_SAMPLE_GRID * TELEMETRY_SAMPLE_GRID,
     );
   });
+
+  it('fuses single-site super-res with MRMS-gated clutter scrubbing, halo carving, and beam-blockage rescue', () => {
+    const resPx = 32;
+    const pixelCount = resPx * resPx;
+    const mrmsBuf = new Uint8ClampedArray(pixelCount * 4);
+    const srBuf = new Uint8ClampedArray(pixelCount * 4);
+
+    const setPx = (
+      buf: Uint8ClampedArray,
+      x: number,
+      y: number,
+      r: number,
+      g: number,
+      b: number,
+    ) => {
+      const o = (y * resPx + x) * 4;
+      buf[o] = r;
+      buf[o + 1] = g;
+      buf[o + 2] = b;
+      buf[o + 3] = 255;
+    };
+
+    // Pixel (4, 4): MRMS moderate rain (v63 ~ 22) upgraded by super-res heavy core (v63 ~ 51)
+    setPx(mrmsBuf, 4, 4, 45, 214, 85);
+    setPx(srBuf, 4, 4, 245, 18, 12);
+
+    // Pixel (4, 5): soft MRMS halo (v63 ~ 9 <= 12) where super-res is clear -> carved to 0
+    setPx(mrmsBuf, 4, 5, 80, 133, 183);
+
+    // Pixel (12, 12): MRMS storm >15 dBZ (v63 ~ 22 > 12) where super-res is beam-blocked (clear) -> MRMS preserved!
+    setPx(mrmsBuf, 12, 12, 45, 214, 85);
+
+    // Pixel (28, 28): far outside MRMS gate — weak clear-air clutter (v63 ~ 9 < 18) -> scrubbed to 0!
+    setPx(srBuf, 28, 28, 80, 133, 183);
+
+    // Pixel (28, 4): far outside MRMS gate — newborn convective core (v63 ~ 51 >= 18) -> passed through!
+    setPx(srBuf, 28, 4, 245, 18, 12);
+
+    const tasks: UpstreamTileTask[] = [
+      makeTask({ id: 'noaa-opengeo-conus', decoder: 'opengeo-bref', fillTier: 0 }),
+      makeTask({
+        id: 'noaa-superres-tlas',
+        decoder: 'opengeo-bref',
+        fillTier: 0,
+        isSuperRes: true,
+      }),
+    ];
+
+    const merged = mergeUpstreamTaskPixels(
+      tasks,
+      [
+        { pixels: mrmsBuf, ok: true },
+        { pixels: srBuf, ok: true },
+      ],
+      resPx,
+    );
+
+    expect(merged.cacheable).toBe(true);
+    expect(merged.packedField).not.toBeNull();
+    const field = merged.packedField!;
+
+    // (4, 4) upgraded to super-res heavy core (~51)
+    expect(field[4 * resPx + 4] & PRECIP_INTENSITY_MASK).toBeGreaterThan(45);
+    // (4, 5) soft MRMS halo carved to 0
+    expect(field[5 * resPx + 4]).toBe(0);
+    // (12, 12) beam-blocked MRMS storm preserved (~22)
+    expect(field[12 * resPx + 12] & PRECIP_INTENSITY_MASK).toBeGreaterThan(18);
+    // (28, 28) clear-air ground clutter scrubbed
+    expect(field[28 * resPx + 28]).toBe(0);
+    // (28, 4) newborn convective core passes through
+    expect(field[4 * resPx + 28] & PRECIP_INTENSITY_MASK).toBeGreaterThan(45);
+
+    // Fallback: if super-res fails, MRMS still renders cleanly
+    const srFailed = mergeUpstreamTaskPixels(
+      tasks,
+      [
+        { pixels: mrmsBuf, ok: true },
+        { pixels: null, ok: false },
+      ],
+      resPx,
+    );
+    expect(srFailed.packedField).not.toBeNull();
+    expect(srFailed.packedField![4 * resPx + 4] & PRECIP_INTENSITY_MASK).toBeGreaterThan(18);
+
+    // Fallback: if MRMS fails, super-res still renders standalone without crashing
+    const mrmsFailed = mergeUpstreamTaskPixels(
+      tasks,
+      [
+        { pixels: null, ok: false },
+        { pixels: srBuf, ok: true },
+      ],
+      resPx,
+    );
+    expect(mrmsFailed.packedField).not.toBeNull();
+    expect(mrmsFailed.packedField![4 * resPx + 4] & PRECIP_INTENSITY_MASK).toBeGreaterThan(45);
+
+    // If MRMS fails AND super-res is empty, mark uncacheable so MRMS retries
+    const mrmsFailedEmptySr = mergeUpstreamTaskPixels(
+      tasks,
+      [
+        { pixels: null, ok: false },
+        { pixels: null, ok: true },
+      ],
+      resPx,
+    );
+    expect(mrmsFailedEmptySr.packedField).toBeNull();
+    expect(mrmsFailedEmptySr.cacheable).toBe(false);
+  });
 });

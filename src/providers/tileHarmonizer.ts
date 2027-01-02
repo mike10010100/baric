@@ -126,6 +126,10 @@ export function getFieldCacheVersion(): number {
   return fieldCacheVersion;
 }
 
+function buildFlagsTag(winterPrecip: boolean, autoHiRes = true): string {
+  return `${winterPrecip ? 'w1' : 'w0'}${autoHiRes ? '' : 'h0'}`;
+}
+
 export function buildFieldCacheKey(
   mode: CompositeMode,
   resPx: number,
@@ -135,8 +139,9 @@ export function buildFieldCacheKey(
   x: number,
   y: number,
   winterPrecip = true,
+  autoHiRes = true,
 ): string {
-  const wFlag = winterPrecip ? 'w1' : 'w0';
+  const wFlag = buildFlagsTag(winterPrecip, autoHiRes);
   return `${mode}/${wFlag}/${resPx}/${timeIso || 'live'}/${iemOffset || 'now'}/${z}/${x}/${y}`;
 }
 
@@ -149,8 +154,11 @@ export function getCachedTileField(
   x: number,
   y: number,
   winterPrecip = true,
+  autoHiRes = true,
 ): CachedField | undefined {
-  return fieldCache.get(buildFieldCacheKey(mode, resPx, timeIso, iemOffset, z, x, y, winterPrecip));
+  return fieldCache.get(
+    buildFieldCacheKey(mode, resPx, timeIso, iemOffset, z, x, y, winterPrecip, autoHiRes),
+  );
 }
 
 export interface CachedTilePresence {
@@ -179,12 +187,14 @@ export function getCachedTilePresenceForFrame(
   iemOffset: string,
   winterPrecip = true,
   includeCanada = false,
+  autoHiRes = true,
 ): CachedTilePresence[] {
   if (presenceMemoVersion !== fieldCacheVersion) {
     presenceMemo.clear();
     presenceMemoVersion = fieldCacheVersion;
   }
-  const wFlag = winterPrecip ? 'w1' : 'w0';
+  const wFlag = buildFlagsTag(winterPrecip, autoHiRes);
+  const caWFlag = winterPrecip ? 'w1' : 'w0';
   const tTag = `${timeIso || 'live'}/${iemOffset || 'now'}/`;
   const memoKey = `${mode}|${wFlag}|${tTag}|${includeCanada ? 1 : 0}`;
   const memoHit = presenceMemo.get(memoKey);
@@ -192,7 +202,7 @@ export function getCachedTilePresenceForFrame(
 
   const prefixes = [`${mode}/${wFlag}/256/${tTag}`, `${mode}/${wFlag}/512/${tTag}`];
   if (includeCanada && mode === 'unified') {
-    prefixes.push(`canada-eccc/${wFlag}/256/${tTag}`);
+    prefixes.push(`canada-eccc/${caWFlag}/256/${tTag}`);
   }
 
   // Track best state per coord: if EITHER primary (256/512) OR canada has echoes, empty = false.
@@ -232,8 +242,16 @@ export function getCachedTileCoordsForFrame(
   iemOffset: string,
   winterPrecip = true,
   includeCanada = false,
+  autoHiRes = true,
 ): Array<{ z: number; x: number; y: number }> {
-  return getCachedTilePresenceForFrame(mode, timeIso, iemOffset, winterPrecip, includeCanada)
+  return getCachedTilePresenceForFrame(
+    mode,
+    timeIso,
+    iemOffset,
+    winterPrecip,
+    includeCanada,
+    autoHiRes,
+  )
     .filter((t) => !t.empty)
     .map(({ z, x, y }) => ({ z, x, y }));
 }
@@ -247,6 +265,7 @@ export function getNeighborTileFieldsWithKnown(
   x: number,
   y: number,
   winterPrecip = true,
+  autoHiRes = true,
 ): { ring: Array<Uint8Array | undefined>; knownMask: number } {
   const n = 2 ** z;
   const ring: Array<Uint8Array | undefined> = new Array(9);
@@ -261,7 +280,7 @@ export function getNeighborTileFieldsWithKnown(
         continue;
       }
       const entry = fieldCache.get(
-        buildFieldCacheKey(mode, resPx, timeIso, iemOffset, z, nx, ny, winterPrecip),
+        buildFieldCacheKey(mode, resPx, timeIso, iemOffset, z, nx, ny, winterPrecip, autoHiRes),
       );
       if (entry !== undefined) {
         knownMask |= 1 << idx;
@@ -283,9 +302,19 @@ export function getNeighborTileFields(
   x: number,
   y: number,
   winterPrecip = true,
+  autoHiRes = true,
 ): Array<Uint8Array | undefined> {
-  return getNeighborTileFieldsWithKnown(mode, resPx, timeIso, iemOffset, z, x, y, winterPrecip)
-    .ring;
+  return getNeighborTileFieldsWithKnown(
+    mode,
+    resPx,
+    timeIso,
+    iemOffset,
+    z,
+    x,
+    y,
+    winterPrecip,
+    autoHiRes,
+  ).ring;
 }
 
 export function getCachedFlowRgba(flowKey: string): CachedFlowRgba | undefined {
@@ -805,6 +834,7 @@ interface ParsedBaricTileUrl {
   paletteId: PaletteId;
   resPx: number;
   winterPrecip: boolean;
+  autoHiRes: boolean;
   timeIso: string;
   iemOffset: string;
   z: number;
@@ -820,7 +850,9 @@ function parseBaricTileUrl(url: string): ParsedBaricTileUrl | null {
   const mode = parts[0] as CompositeMode;
   const paletteId = (parts[1] as PaletteId) || 'atmospheric';
   const resPx = Math.min(512, Math.max(128, parseInt(parts[2], 10) || 512));
-  const winterPrecip = parts[3] !== 'w0';
+  const flagsPart = parts[3] || 'w1';
+  const winterPrecip = !flagsPart.startsWith('w0');
+  const autoHiRes = !flagsPart.endsWith('h0');
   const timeIso = safeDecodeComponent(parts[4] === 'live' ? '' : parts[4]);
   const iemOffset = safeDecodeComponent(parts[5] === 'now' ? '' : parts[5]);
   const z = parseInt(parts[6], 10);
@@ -840,7 +872,7 @@ function parseBaricTileUrl(url: string): ParsedBaricTileUrl | null {
     return null;
   }
 
-  return { mode, paletteId, resPx, winterPrecip, timeIso, iemOffset, z, x, y };
+  return { mode, paletteId, resPx, winterPrecip, autoHiRes, timeIso, iemOffset, z, x, y };
 }
 
 interface ParsedNowcastPayload {
@@ -877,6 +909,7 @@ async function loadNowcastRing(
   winterPrecip: boolean,
   fetchFullRing: boolean,
   signal: AbortSignal,
+  autoHiRes = true,
 ): Promise<Array<Uint8Array | undefined>> {
   const n = 2 ** z;
   const ring: Array<Uint8Array | undefined> = new Array(9);
@@ -902,6 +935,7 @@ async function loadNowcastRing(
             winterPrecip,
             signal,
             false,
+            autoHiRes,
           )
             .then((entry) => {
               if (entry && !entry.empty && entry.packedField) {
@@ -914,7 +948,7 @@ async function loadNowcastRing(
         );
       } else {
         const cachedNbr = fieldCache.get(
-          buildFieldCacheKey(mode, nowRes, iso, '', z, nx, ny, winterPrecip),
+          buildFieldCacheKey(mode, nowRes, iso, '', z, nx, ny, winterPrecip, autoHiRes),
         );
         if (cachedNbr && !cachedNbr.empty && cachedNbr.packedField) {
           ring[idx] = cachedNbr.packedField;
@@ -971,8 +1005,9 @@ async function runNowcastOnMainThread(
   fieldKey: string,
   reqGen: number,
 ): Promise<{ data: ImageBitmap }> {
-  const { mode, paletteId, winterPrecip, timeIso, z, x, y } = parsed;
+  const { mode, paletteId, winterPrecip, autoHiRes, timeIso, z, x, y } = parsed;
   const wTag = winterPrecip ? 'w1' : 'w0';
+  const flowTag = buildFlagsTag(winterPrecip, autoHiRes);
   const nowRes = 256;
   const padPx = Math.round(nowRes * PAD_RATIO);
   const echoTopPadded = echoTopInfo
@@ -990,7 +1025,7 @@ async function runNowcastOnMainThread(
       const prevPadded = buildPaddedField(prevRing, nowRes, padPx);
       const flow = estimatePaddedOpticalFlow(prevPadded, currPadded, prior);
       flowRgbaCache.set(
-        `padflow:${mode}/${wTag}/${nowRes}/${nowcast.prevIso || 'live'}->${nowcast.baseIso || 'live'}/${z}/${x}/${y}`,
+        `padflow:${mode}/${flowTag}/${nowRes}/${nowcast.prevIso || 'live'}->${nowcast.baseIso || 'live'}/${z}/${x}/${y}`,
         { rgba: encodeFlowToRgba(flow), dim: flow.dim, hasMotion: flow.hasMotion },
       );
       advected = advectPaddedNowcastField(currPadded, flow, nowcast.scale, decay, {
@@ -1107,7 +1142,7 @@ async function handleNowcastProtocolRequest(
   reqGen: number,
   signal: AbortSignal,
 ): Promise<{ data: ImageBitmap }> {
-  const { mode, paletteId, winterPrecip, timeIso, z, x, y } = parsed;
+  const { mode, paletteId, winterPrecip, autoHiRes, timeIso, z, x, y } = parsed;
   const wTag = winterPrecip ? 'w1' : 'w0';
   const nowcast = parseNowcastPayload(timeIso);
   const wantHrrr = Boolean(
@@ -1129,6 +1164,7 @@ async function handleNowcastProtocolRequest(
       winterPrecip,
       fetchFullRing,
       signal,
+      autoHiRes,
     ),
     loadNowcastRing(
       mode,
@@ -1141,6 +1177,7 @@ async function handleNowcastProtocolRequest(
       winterPrecip,
       fetchFullRing,
       signal,
+      autoHiRes,
     ),
     wantHrrr
       ? ensureFieldCached(
@@ -1155,6 +1192,7 @@ async function handleNowcastProtocolRequest(
           winterPrecip,
           signal,
           false,
+          autoHiRes,
         ).catch((err) => {
           if (signal.aborted || isAbortError(err)) throw err;
           return null;
@@ -1240,11 +1278,21 @@ export function registerBaricTileProtocol(): void {
       return { data: await createEmptyBitmap() };
     }
 
-    const { mode, paletteId, resPx, winterPrecip, timeIso, iemOffset, z, x, y } = parsed;
+    const { mode, paletteId, resPx, winterPrecip, autoHiRes, timeIso, iemOffset, z, x, y } = parsed;
     const reqGen = cacheGeneration;
 
     // Palette-independent cache key: switching palettes or re-looping hits RAM with 0 network!
-    const fieldKey = buildFieldCacheKey(mode, resPx, timeIso, iemOffset, z, x, y, winterPrecip);
+    const fieldKey = buildFieldCacheKey(
+      mode,
+      resPx,
+      timeIso,
+      iemOffset,
+      z,
+      x,
+      y,
+      winterPrecip,
+      autoHiRes,
+    );
     const cached = fieldCache.get(fieldKey);
     if (cached) {
       if (cached.empty || !cached.packedField) {
@@ -1269,6 +1317,8 @@ export function registerBaricTileProtocol(): void {
       paletteId,
       winterPrecip,
       abortController.signal,
+      true,
+      autoHiRes,
     );
     if (!entry || entry.empty) {
       return { data: await createEmptyBitmap() };
@@ -1463,11 +1513,22 @@ async function ensureFieldCached(
   winterPrecip: boolean,
   signal: AbortSignal,
   wantDirectBitmap = true,
+  autoHiRes = true,
 ): Promise<EnsuredFieldResult | null> {
   if (signal.aborted) {
     throw new DOMException('Aborted', 'AbortError');
   }
-  const fieldKey = buildFieldCacheKey(mode, resPx, timeIso, iemOffset, z, x, y, winterPrecip);
+  const fieldKey = buildFieldCacheKey(
+    mode,
+    resPx,
+    timeIso,
+    iemOffset,
+    z,
+    x,
+    y,
+    winterPrecip,
+    autoHiRes,
+  );
   const wTag = winterPrecip ? 'w1' : 'w0';
   const cached = fieldCache.get(fieldKey);
   if (cached) return cached;
@@ -1510,7 +1571,17 @@ async function ensureFieldCached(
           throw new DOMException('Aborted', 'AbortError');
         }
       }
-      const tasks = resolveUpstreamTasks(mode, z, x, y, timeIso, iemOffset, resPx, winterPrecip);
+      const tasks = resolveUpstreamTasks(
+        mode,
+        z,
+        x,
+        y,
+        timeIso,
+        iemOffset,
+        resPx,
+        winterPrecip,
+        autoHiRes,
+      );
       if (tasks.length === 0) {
         return finalizeRenderedTile(
           null,
@@ -1589,8 +1660,9 @@ export function buildBaricTileUrl(
   iemOffset: string,
   resPx: 256 | 512 = 512,
   winterPrecip = true,
+  autoHiRes = true,
 ): string {
-  const wFlag = winterPrecip ? 'w1' : 'w0';
+  const wFlag = buildFlagsTag(winterPrecip, autoHiRes);
   const t = timeIso ? encodeURIComponent(timeIso) : 'live';
   const iem = iemOffset ? encodeURIComponent(iemOffset) : 'now';
   return `baric-tile://${mode}/${palette}/${resPx}/${wFlag}/${t}/${iem}/{z}/{x}/{y}`;
@@ -1632,7 +1704,9 @@ function sampleCachedTileAtZ(
 
   for (const mode of FINE_SAMPLE_MODES) {
     for (const resPx of FINE_SAMPLE_RESOLUTIONS) {
-      const entry = fieldCache.get(buildFieldCacheKey(mode, resPx, '', '', z, x, y, winterPrecip));
+      const entry =
+        fieldCache.get(buildFieldCacheKey(mode, resPx, '', '', z, x, y, winterPrecip, true)) ??
+        fieldCache.get(buildFieldCacheKey(mode, resPx, '', '', z, x, y, winterPrecip, false));
       if (!entry) continue;
       anyCovered = true;
       if (
@@ -1679,9 +1753,9 @@ export function sampleLiveFieldFineAt(
   ) {
     return { covered: false, dbz: 0, precipType: 'rain' };
   }
-  const baseZ = Math.min(8, Math.max(2, Math.floor(zoom)));
+  const baseZ = Math.min(10, Math.max(2, Math.floor(zoom)));
   const zCandidates = Array.from(
-    new Set([baseZ, Math.min(8, baseZ + 1), Math.max(2, baseZ - 1), 6, 5, 4, 3]),
+    new Set([baseZ, Math.min(10, baseZ + 1), Math.max(2, baseZ - 1), 8, 6, 5, 4, 3]),
   );
   const latRad = (lat * Math.PI) / 180;
   const mercY = (1 - Math.log(Math.tan(latRad) + 1 / Math.cos(latRad)) / Math.PI) / 2;
@@ -1716,9 +1790,9 @@ export function sampleCompositeAt(
   }
   const zCandidates = Array.from(
     new Set([
-      Math.min(8, Math.max(1, Math.floor(zoom) - 1)),
-      Math.min(8, Math.max(1, Math.floor(zoom))),
-      Math.min(8, Math.max(1, Math.ceil(zoom))),
+      Math.min(10, Math.max(1, Math.floor(zoom) - 1)),
+      Math.min(10, Math.max(1, Math.floor(zoom))),
+      Math.min(10, Math.max(1, Math.ceil(zoom))),
       3,
       4,
       2,

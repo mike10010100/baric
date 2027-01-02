@@ -609,6 +609,7 @@ export interface StormReliefConfig {
   terrainExaggeration: number;
   compositeMode: CompositeMode;
   winterPrecip: boolean;
+  autoHiRes?: boolean;
   palette: PaletteId;
   opacity: number;
   smooth: boolean;
@@ -663,6 +664,7 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
     terrainExaggeration: 1.35,
     compositeMode: 'unified',
     winterPrecip: true,
+    autoHiRes: true,
     palette: 'atmospheric',
     opacity: 0.84,
     smooth: true,
@@ -680,7 +682,7 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
 
   setConfig(next: StormReliefConfig): void {
     const maxIdx = Math.max(0, next.frames.length - 1);
-    const sig = `${next.enabled}|${next.estimatedOutsideConus}|${next.terrainExaggeration.toFixed(2)}|${next.compositeMode}|${next.winterPrecip}|${next.palette}|${next.opacity.toFixed(3)}|${next.smooth}|${next.minDbz}|${next.stormBloom}|${next.theme}|${next.isPlaying}|${next.liquidFlow}|${next.frames.length}|${next.frames[0]?.id ?? ''}|${next.frames[maxIdx]?.id ?? ''}`;
+    const sig = `${next.enabled}|${next.estimatedOutsideConus}|${next.terrainExaggeration.toFixed(2)}|${next.compositeMode}|${next.winterPrecip}|${next.autoHiRes ?? true}|${next.palette}|${next.opacity.toFixed(3)}|${next.smooth}|${next.minDbz}|${next.stormBloom}|${next.theme}|${next.isPlaying}|${next.liquidFlow}|${next.frames.length}|${next.frames[0]?.id ?? ''}|${next.frames[maxIdx]?.id ?? ''}`;
     if (sig === this.lastConfigSig) return;
     this.lastConfigSig = sig;
 
@@ -919,6 +921,7 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
     const frame = this.config.frames[frameIdx];
     const mode = this.config.compositeMode;
     const winter = this.config.winterPrecip;
+    const autoHiRes = this.config.autoHiRes ?? true;
     const includeCanada = mode === 'unified' && frame.kind !== 'hrrr';
     const cached = getCachedTilePresenceForFrame(
       mode,
@@ -926,6 +929,7 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
       frame.iemOffset,
       winter,
       includeCanada,
+      autoHiRes,
     );
     if (cached.length === 0) return [];
 
@@ -1286,7 +1290,8 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
     const cfg = this.config;
     const mode = cfg.compositeMode;
     const winter = cfg.winterPrecip;
-    const wTag = winter ? 'w1' : 'w0';
+    const autoHiRes = cfg.autoHiRes ?? true;
+    const wTag = `${winter ? 'w1' : 'w0'}${autoHiRes ? '' : 'h0'}`;
 
     const { ring: ringB, knownMask: knownB } = getNeighborTileFieldsWithKnown(
       mode,
@@ -1297,6 +1302,7 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
       tile.srcX,
       tile.srcY,
       winter,
+      autoHiRes,
     );
     const caPairB =
       mode === 'unified' && frameB.kind !== 'hrrr'
@@ -1353,14 +1359,35 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
     const frameA = cfg.frames[idxA];
     const mode = cfg.compositeMode;
     const winter = cfg.winterPrecip;
-    const wTag = winter ? 'w1' : 'w0';
+    const autoHiRes = cfg.autoHiRes ?? true;
+    const wTag = `${winter ? 'w1' : 'w0'}${autoHiRes ? '' : 'h0'}`;
     const { z, x, y, srcZ, srcX, srcY } = tile;
 
     const entryA =
       (!cfg.isPlaying
-        ? getCachedTileField(mode, 512, frameA.isoTime, frameA.iemOffset, srcZ, srcX, srcY, winter)
+        ? getCachedTileField(
+            mode,
+            512,
+            frameA.isoTime,
+            frameA.iemOffset,
+            srcZ,
+            srcX,
+            srcY,
+            winter,
+            autoHiRes,
+          )
         : undefined) ??
-      getCachedTileField(mode, 256, frameA.isoTime, frameA.iemOffset, srcZ, srcX, srcY, winter);
+      getCachedTileField(
+        mode,
+        256,
+        frameA.isoTime,
+        frameA.iemOffset,
+        srcZ,
+        srcX,
+        srcY,
+        winter,
+        autoHiRes,
+      );
     const caA =
       mode === 'unified' && frameA.kind !== 'hrrr'
         ? getCachedTileField(
@@ -1376,7 +1403,17 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
         : undefined;
 
     const entryB = wantMorph
-      ? getCachedTileField(mode, 256, frameB.isoTime, frameB.iemOffset, srcZ, srcX, srcY, winter)
+      ? getCachedTileField(
+          mode,
+          256,
+          frameB.isoTime,
+          frameB.iemOffset,
+          srcZ,
+          srcX,
+          srcY,
+          winter,
+          autoHiRes,
+        )
       : undefined;
     const caB =
       wantMorph && mode === 'unified' && frameB.kind !== 'hrrr'
@@ -1416,6 +1453,7 @@ export class StormReliefLayer implements maplibregl.CustomLayerInterface {
       srcX,
       srcY,
       winter,
+      autoHiRes,
     );
     const caPairA =
       mode === 'unified' && frameA.kind !== 'hrrr'

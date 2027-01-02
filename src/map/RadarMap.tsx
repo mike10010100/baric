@@ -1803,6 +1803,7 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
     estimatedRelief3D,
     compositeMode,
     winterPrecip,
+    autoHiRes = true,
     palette,
     radarOpacity,
     cloudOpacity = 1,
@@ -2884,6 +2885,7 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
     const compositeInput: CompositeSyncInput = {
       compositeMode,
       winterPrecip,
+      autoHiRes,
       palette,
       radarOpacity,
       cloudOpacity,
@@ -2932,6 +2934,7 @@ function WebGLRadarMap(props: WebGLRadarMapProps) {
   }, [
     compositeMode,
     winterPrecip,
+    autoHiRes,
     palette,
     radarOpacity,
     cloudOpacity,

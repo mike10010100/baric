@@ -15,6 +15,7 @@ import type {
 
 const SCHEME_KEY = 'baric:color-scheme';
 const BASEMAP_KEY = 'baric:basemap';
+const AUTO_HIRES_KEY = 'baric:auto-hires';
 const LEGACY_SCHEME_KEYS = ['oktas:color-scheme', 'radome:color-scheme'] as const;
 
 interface BeforeInstallPromptEvent extends Event {
@@ -56,6 +57,14 @@ function readInitialBasemap(): BasemapStyle {
   return 'vector';
 }
 
+function readInitialAutoHiRes(): boolean {
+  try {
+    return localStorage.getItem(AUTO_HIRES_KEY) !== '0';
+  } catch {
+    return true;
+  }
+}
+
 function getSystemPrefersDark(): boolean {
   return window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? true;
 }
@@ -72,6 +81,7 @@ export function useThemeAndPreferences(initialBasemap?: BasemapStyle) {
   );
   const [basemapLoading, setBasemapLoading] = useState(false);
   const [units, setUnits] = useState<UnitPreferences>(loadUnitPreferences);
+  const [autoHiRes, setAutoHiRes] = useState<boolean>(readInitialAutoHiRes);
   const [telemetryEnabled, setTelemetryEnabledState] = useState<boolean>(isTelemetryEnabled);
   const [isStandalonePwa, setIsStandalonePwa] = useState<boolean>(isRunningStandalone);
   const [installPromptEvent, setInstallPromptEvent] = useState<BeforeInstallPromptEvent | null>(
@@ -183,6 +193,19 @@ export function useThemeAndPreferences(initialBasemap?: BasemapStyle) {
     }
   }, [installPromptEvent]);
 
+  const handleToggleAutoHiRes = useCallback(() => {
+    setAutoHiRes((prev) => {
+      const next = !prev;
+      try {
+        if (next) localStorage.removeItem(AUTO_HIRES_KEY);
+        else localStorage.setItem(AUTO_HIRES_KEY, '0');
+      } catch {
+        // Ignore storage failures
+      }
+      return next;
+    });
+  }, []);
+
   const handleToggleTelemetry = useCallback(() => {
     setTelemetryEnabledState((prev) => {
       const next = !prev;
@@ -203,6 +226,8 @@ export function useThemeAndPreferences(initialBasemap?: BasemapStyle) {
     setBasemapLoading,
     units,
     setUnits,
+    autoHiRes,
+    handleToggleAutoHiRes,
     telemetryEnabled,
     handleToggleTelemetry,
     isStandalonePwa,
