@@ -28,6 +28,7 @@ import {
 export interface CompositeSyncInput {
   compositeMode: CompositeMode;
   winterPrecip: boolean;
+  autoHiRes?: boolean;
   palette: PaletteId;
   radarOpacity: number;
   cloudOpacity?: number;
@@ -162,7 +163,7 @@ function recreateCompositeRasterLayer(
     type: 'raster',
     tiles: [tileUrl],
     tileSize: 1024,
-    maxzoom: 8,
+    maxzoom: 10,
   });
   map.addLayer(
     {
@@ -199,6 +200,7 @@ function syncPrimaryCompositePool(
     compositeMode,
     palette,
     winterPrecip,
+    autoHiRes = true,
   } = props;
   const prevUrls = refs.frameUrlsRef.current;
 
@@ -219,6 +221,7 @@ function syncPrimaryCompositePool(
       frame.iemOffset,
       256,
       winterPrecip,
+      autoHiRes,
     );
     nextUrls.push(tileUrl);
 
@@ -275,7 +278,14 @@ function syncHiresActiveLayer(
   effectiveOpacity: number,
   compositePlaying: boolean,
 ): void {
-  const { frames, activeFrameIndex, compositeMode, palette, winterPrecip } = props;
+  const {
+    frames,
+    activeFrameIndex,
+    compositeMode,
+    palette,
+    winterPrecip,
+    autoHiRes = true,
+  } = props;
   const activeFrame = frames[activeFrameIndex];
   const wantHires = !compositePlaying && activeFrame != null && activeFrame.kind === 'observed';
 
@@ -293,6 +303,7 @@ function syncHiresActiveLayer(
     activeFrame.iemOffset,
     512,
     winterPrecip,
+    autoHiRes,
   );
   if (refs.hiresUrlRef.current !== hiUrl || !map.getLayer(HIRES_ACTIVE)) {
     refs.hiresLoadedRef.current = false;
@@ -302,7 +313,7 @@ function syncHiresActiveLayer(
       type: 'raster',
       tiles: [hiUrl],
       tileSize: 1024,
-      maxzoom: 8,
+      maxzoom: 10,
     });
     map.addLayer(
       {
@@ -599,6 +610,20 @@ function updateCompositeRasterOpacities(
   );
 }
 
+function shouldEnableGpuRadar(
+  props: CompositeSyncInput,
+  compositePlaying: boolean,
+  zoom: number,
+): boolean {
+  if (props.compositeMode === 'us-ptype') return false;
+  return (
+    (compositePlaying && props.liquidFlow) ||
+    props.minDbz > 0 ||
+    (props.stormBloom && props.theme === 'dark') ||
+    (props.smoothRadar && zoom >= 9.0)
+  );
+}
+
 export function syncGpuAndReliefVisibility(
   map: maplibregl.Map,
   layers: {
@@ -625,16 +650,14 @@ export function syncGpuAndReliefVisibility(
     ? Math.max(0, Math.min(1, (map.getPitch() - 3) / 16))
     : 0;
   const groundOpacity = effectiveOpacity * (1 - 0.14 * reliefPitchBlend);
-  const wantGpu =
-    props.compositeMode !== 'us-ptype' &&
-    ((compositePlaying && props.liquidFlow) ||
-      props.minDbz > 0 ||
-      (props.stormBloom && props.theme === 'dark'));
+  const autoHiRes = props.autoHiRes ?? true;
+  const wantGpu = shouldEnableGpuRadar(props, compositePlaying, map.getZoom());
 
   layers.gpu.setConfig({
     enabled: wantGpu,
     compositeMode: props.compositeMode,
     winterPrecip: props.winterPrecip,
+    autoHiRes,
     palette: props.palette,
     opacity: groundOpacity,
     smooth: props.smoothRadar,
@@ -651,6 +674,7 @@ export function syncGpuAndReliefVisibility(
     terrainExaggeration: props.terrainExaggeration,
     compositeMode: props.compositeMode,
     winterPrecip: props.winterPrecip,
+    autoHiRes,
     palette: props.palette,
     opacity: effectiveOpacity,
     smooth: props.smoothRadar,

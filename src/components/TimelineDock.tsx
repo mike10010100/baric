@@ -12,7 +12,7 @@ import type {
   WindAltitude,
 } from '../types/radar';
 import { TimelineLegend } from './timeline/TimelineLegend';
-import { TimelineStatusPills } from './timeline/TimelineStatusPills';
+import { TimelineStatusPills, type ActiveSuperResInfo } from './timeline/TimelineStatusPills';
 import { deriveTimelineViewModel, type TimelineViewModel } from './timeline/timelineModel';
 
 interface TimelineDockProps {
@@ -24,6 +24,7 @@ interface TimelineDockProps {
   isPlaying: boolean;
   readyCount: number;
   radarQuality: RadarQualityState;
+  superResInfo?: ActiveSuperResInfo | null;
   speed: number;
   onTogglePlay: () => void;
   onPrimeLoop?: () => void;
@@ -180,6 +181,7 @@ export function TimelineDock(props: TimelineDockProps) {
     isPlaying,
     readyCount,
     radarQuality,
+    superResInfo,
     speed,
     onTogglePlay,
     onPrimeLoop,
@@ -376,6 +378,7 @@ export function TimelineDock(props: TimelineDockProps) {
               framesCount={frames.length}
               readyCount={readyCount}
               radarQuality={radarQuality}
+              superResInfo={superResInfo}
               level2Scans={level2Scans}
               level2ReadyCount={level2ReadyIndices.length}
               onJumpLive={() => handleSelectIdx(vm.targetLiveIdx)}

@@ -3,29 +3,56 @@ import type { Level2ScanRef } from '../../nexrad/s3Client';
 import type { RadarQualityState, TimelineFrame } from '../../types/radar';
 import type { TimelineViewModel } from './timelineModel';
 
+export interface ActiveSuperResInfo {
+  stationId: string;
+  resolutionLabel: '150m' | '250m';
+  kind: 'tdwr' | 'wsr88d';
+  loopActive: boolean;
+}
+
 interface TimelineStatusPillsProps {
   vm: TimelineViewModel;
   framesCount: number;
   readyCount: number;
   radarQuality: RadarQualityState;
+  superResInfo?: ActiveSuperResInfo | null;
   level2Scans: Level2ScanRef[];
   level2ReadyCount: number;
   onJumpLive: () => void;
 }
 
-function getQualityPillTitle(radarQuality: RadarQualityState): string {
-  if (radarQuality === 'hd') return 'Full-resolution 512px HD radar loaded';
-  if (radarQuality === 'sharpening') return 'Fast preview visible — streaming crisp 512px HD tiles';
+function getQualityPillTitle(
+  radarQuality: RadarQualityState,
+  superResInfo?: ActiveSuperResInfo | null,
+): string {
+  const radarKind = superResInfo?.kind === 'tdwr' ? 'FAA TDWR' : 'NEXRAD WSR-88D';
+  if (radarQuality === 'hd') {
+    return superResInfo
+      ? `Full-resolution 512px HD radar fused with ${superResInfo.stationId} ${superResInfo.resolutionLabel} ${radarKind} (MRMS clutter QC)`
+      : 'Full-resolution 512px HD radar loaded';
+  }
+  if (radarQuality === 'sharpening') {
+    return superResInfo
+      ? `Fast preview visible — streaming 512px HD + ${superResInfo.stationId} ${superResInfo.resolutionLabel} ${radarKind}`
+      : 'Fast preview visible — streaming crisp 512px HD tiles';
+  }
   if (radarQuality === 'preview') {
-    return 'Playing smooth 60 FPS radar loop (pauses sharpen to 512px HD)';
+    return superResInfo?.loopActive
+      ? `Playing smooth 60 FPS loop fused with ${superResInfo.stationId} ${superResInfo.resolutionLabel} ${radarKind} (MRMS clutter QC)`
+      : 'Playing smooth 60 FPS radar loop (pauses sharpen to 512px HD)';
   }
   return 'Loading live radar tiles';
 }
 
-function getQualityPillText(radarQuality: RadarQualityState): string {
-  if (radarQuality === 'hd') return 'HD';
+function getQualityPillText(
+  radarQuality: RadarQualityState,
+  superResInfo?: ActiveSuperResInfo | null,
+): string {
+  if (radarQuality === 'hd') return superResInfo ? `HD · ${superResInfo.resolutionLabel}` : 'HD';
   if (radarQuality === 'sharpening') return 'SD→HD';
-  if (radarQuality === 'preview') return 'LOOP';
+  if (radarQuality === 'preview') {
+    return superResInfo?.loopActive ? `LOOP · ${superResInfo.resolutionLabel}` : 'LOOP';
+  }
   return 'SYNC';
 }
 
@@ -179,8 +206,16 @@ function CompositeStatusBadge(props: {
 }
 
 export function TimelineStatusPills(props: TimelineStatusPillsProps) {
-  const { vm, framesCount, readyCount, radarQuality, level2Scans, level2ReadyCount, onJumpLive } =
-    props;
+  const {
+    vm,
+    framesCount,
+    readyCount,
+    radarQuality,
+    superResInfo,
+    level2Scans,
+    level2ReadyCount,
+    onJumpLive,
+  } = props;
 
   const showQualityPill = !vm.isSingleWsr && !vm.isBuffering && !vm.isForecastFrame;
   const showQualitySpinner = radarQuality === 'loading' || radarQuality === 'sharpening';
@@ -208,10 +243,10 @@ export function TimelineStatusPills(props: TimelineStatusPillsProps) {
         <span
           className={`quality-pill is-${radarQuality}`}
           aria-live="polite"
-          title={getQualityPillTitle(radarQuality)}
+          title={getQualityPillTitle(radarQuality, superResInfo)}
         >
           {showQualitySpinner && <Loader2 size={10} className="spin" aria-hidden="true" />}
-          {getQualityPillText(radarQuality)}
+          {getQualityPillText(radarQuality, superResInfo)}
         </span>
       )}
     </div>

@@ -36,6 +36,7 @@ import {
 import type { CompositeMode, PaletteId, ResolvedTheme, TimelineFrame } from '../types/radar';
 
 const TILE_GRID_DIVS = 8; // 8x8 subdivided grid per tile curves smoothly around 3D Globe
+const MAX_COMPOSITE_TILE_Z = 10;
 
 const PROJECTION_VERTEX_BODY = `
 in vec2 a_uv;
@@ -81,6 +82,7 @@ uniform float u_maxFlowUv;
 uniform float u_opacity;
 uniform float u_minDbzNorm;
 uniform float u_bloom;
+uniform float u_smooth;
 uniform float u_texelSize;
 uniform float u_padFrac; // padPx / (resPx + 2*padPx), maps tile [0..1] into padded halo texture
 
@@ -88,15 +90,49 @@ vec2 tileUvToPadded(vec2 uv) {
   return u_padFrac + uv * (1.0 - 2.0 * u_padFrac);
 }
 
+// Fast 4-tap C^2 cubic B-spline magnification filter using hardware bilinear taps.
+// Weights are strictly non-negative (zero ringing / zero negative overshoot on snow/mix/ice channels).
+vec4 sampleSmooth(sampler2D tex, vec2 uv) {
+  if (u_smooth < 0.5) {
+    return texture(tex, uv);
+  }
+  highp vec2 texSize = vec2(textureSize(tex, 0));
+  highp vec2 tc = uv * texSize - 0.5;
+  highp vec2 i = floor(tc);
+  highp vec2 f = tc - i;
+  highp vec2 f2 = f * f;
+  highp vec2 f3 = f2 * f;
+  highp vec2 omf = 1.0 - f;
+
+  highp vec2 w0 = (omf * omf * omf) / 6.0;
+  highp vec2 w1 = (3.0 * f3 - 6.0 * f2 + 4.0) / 6.0;
+  highp vec2 w2 = (-3.0 * f3 + 3.0 * f2 + 3.0 * f + 1.0) / 6.0;
+  highp vec2 w3 = f3 / 6.0;
+
+  highp vec2 s0 = w0 + w1;
+  highp vec2 s1 = w2 + w3;
+  highp vec2 t0 = (i - 0.5 + w1 / s0) / texSize;
+  highp vec2 t1 = (i + 1.5 + w3 / s1) / texSize;
+
+  vec4 c00 = texture(tex, vec2(t0.x, t0.y));
+  vec4 c10 = texture(tex, vec2(t1.x, t0.y));
+  vec4 c01 = texture(tex, vec2(t0.x, t1.y));
+  vec4 c11 = texture(tex, vec2(t1.x, t1.y));
+
+  return (c00 * s0.x + c10 * s1.x) * s0.y + (c01 * s0.x + c11 * s1.x) * s1.y;
+}
+
 // Each tile texture encodes intensity-premultiplied precip weights:
 // R = intensity, G = snow * intensity, B = mix * intensity, A = ice * intensity
 // Dividing G/B/A by intensity eliminates rain-color fringe along clear-sky snow/mix/ice borders!
-vec4 sampleAdvected(vec2 uv) {
+vec4 sampleAdvected(vec2 uv, bool cubic) {
   if (u_blendT <= 0.001) {
-    return texture(u_texA, tileUvToPadded(uv));
+    vec2 pUv = tileUvToPadded(uv);
+    return cubic ? sampleSmooth(u_texA, pUv) : texture(u_texA, pUv);
   }
   if (u_blendT >= 0.999) {
-    return texture(u_texB, tileUvToPadded(uv));
+    vec2 pUv = tileUvToPadded(uv);
+    return cubic ? sampleSmooth(u_texB, pUv) : texture(u_texB, pUv);
   }
   vec2 flow = vec2(0.0);
   if (u_hasFlow > 0.5) {
@@ -106,13 +142,13 @@ vec4 sampleAdvected(vec2 uv) {
   }
   vec2 uvA = clamp(tileUvToPadded(uv - flow * u_blendT), 0.0, 1.0);
   vec2 uvB = clamp(tileUvToPadded(uv + flow * (1.0 - u_blendT)), 0.0, 1.0);
-  vec4 sA = texture(u_texA, uvA);
-  vec4 sB = texture(u_texB, uvB);
+  vec4 sA = cubic ? sampleSmooth(u_texA, uvA) : texture(u_texA, uvA);
+  vec4 sB = cubic ? sampleSmooth(u_texB, uvB) : texture(u_texB, uvB);
   return mix(sA, sB, u_blendT);
 }
 
 void main() {
-  vec4 val = sampleAdvected(v_uv);
+  vec4 val = sampleAdvected(v_uv, true);
   float intensity = val.r;
 
   // Optional atmospheric bloom halo around severe convective cores (>= 45 dBZ)
@@ -122,14 +158,14 @@ void main() {
     float r1 = u_texelSize * 2.6;
     float r2 = u_texelSize * 5.6;
     float acc = 0.0;
-    acc += max(0.0, sampleAdvected(clamp(v_uv + vec2( r1, 0.0), 0.0, 1.0)).r - 0.58);
-    acc += max(0.0, sampleAdvected(clamp(v_uv + vec2(-r1, 0.0), 0.0, 1.0)).r - 0.58);
-    acc += max(0.0, sampleAdvected(clamp(v_uv + vec2(0.0,  r1), 0.0, 1.0)).r - 0.58);
-    acc += max(0.0, sampleAdvected(clamp(v_uv + vec2(0.0, -r1), 0.0, 1.0)).r - 0.58);
-    acc += max(0.0, sampleAdvected(clamp(v_uv + vec2( r2,  r2), 0.0, 1.0)).r - 0.62) * 0.65;
-    acc += max(0.0, sampleAdvected(clamp(v_uv + vec2(-r2,  r2), 0.0, 1.0)).r - 0.62) * 0.65;
-    acc += max(0.0, sampleAdvected(clamp(v_uv + vec2( r2, -r2), 0.0, 1.0)).r - 0.62) * 0.65;
-    acc += max(0.0, sampleAdvected(clamp(v_uv + vec2(-r2, -r2), 0.0, 1.0)).r - 0.62) * 0.65;
+    acc += max(0.0, sampleAdvected(clamp(v_uv + vec2( r1, 0.0), 0.0, 1.0), false).r - 0.58);
+    acc += max(0.0, sampleAdvected(clamp(v_uv + vec2(-r1, 0.0), 0.0, 1.0), false).r - 0.58);
+    acc += max(0.0, sampleAdvected(clamp(v_uv + vec2(0.0,  r1), 0.0, 1.0), false).r - 0.58);
+    acc += max(0.0, sampleAdvected(clamp(v_uv + vec2(0.0, -r1), 0.0, 1.0), false).r - 0.58);
+    acc += max(0.0, sampleAdvected(clamp(v_uv + vec2( r2,  r2), 0.0, 1.0), false).r - 0.62) * 0.65;
+    acc += max(0.0, sampleAdvected(clamp(v_uv + vec2(-r2,  r2), 0.0, 1.0), false).r - 0.62) * 0.65;
+    acc += max(0.0, sampleAdvected(clamp(v_uv + vec2( r2, -r2), 0.0, 1.0), false).r - 0.62) * 0.65;
+    acc += max(0.0, sampleAdvected(clamp(v_uv + vec2(-r2, -r2), 0.0, 1.0), false).r - 0.62) * 0.65;
     bloomGlow = clamp(acc * 0.55, 0.0, 0.52);
     if (bloomGlow > 0.004) {
       bloomTint = texture(u_precipLut, vec2(0.84, 0.125)).rgb;
@@ -190,6 +226,7 @@ interface GpuProgramBundle {
   uOpacity: WebGLUniformLocation | null;
   uMinDbzNorm: WebGLUniformLocation | null;
   uBloom: WebGLUniformLocation | null;
+  uSmooth: WebGLUniformLocation | null;
   uTexelSize: WebGLUniformLocation | null;
   uPadFrac: WebGLUniformLocation | null;
 }
@@ -231,6 +268,7 @@ function buildProgramBundle(
     uOpacity: gl.getUniformLocation(program, 'u_opacity'),
     uMinDbzNorm: gl.getUniformLocation(program, 'u_minDbzNorm'),
     uBloom: gl.getUniformLocation(program, 'u_bloom'),
+    uSmooth: gl.getUniformLocation(program, 'u_smooth'),
     uTexelSize: gl.getUniformLocation(program, 'u_texelSize'),
     uPadFrac: gl.getUniformLocation(program, 'u_padFrac'),
   };
@@ -266,6 +304,7 @@ export interface GpuRadarConfig {
   enabled: boolean;
   compositeMode: CompositeMode;
   winterPrecip: boolean;
+  autoHiRes?: boolean;
   palette: PaletteId;
   opacity: number;
   smooth: boolean;
@@ -334,6 +373,7 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
     enabled: false,
     compositeMode: 'unified',
     winterPrecip: true,
+    autoHiRes: true,
     palette: 'atmospheric',
     opacity: 0.84,
     smooth: true,
@@ -351,7 +391,7 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
   setConfig(next: GpuRadarConfig): void {
     const smoothChanged = next.smooth !== this.lastSmooth;
     const maxIdx = Math.max(0, next.frames.length - 1);
-    const sig = `${next.enabled}|${next.compositeMode}|${next.winterPrecip}|${next.palette}|${next.opacity.toFixed(3)}|${next.smooth}|${next.minDbz}|${next.stormBloom}|${next.theme}|${next.isPlaying}|${next.frames.length}|${next.frames[0]?.id ?? ''}|${next.frames[maxIdx]?.id ?? ''}`;
+    const sig = `${next.enabled}|${next.compositeMode}|${next.winterPrecip}|${next.autoHiRes ?? true}|${next.palette}|${next.opacity.toFixed(3)}|${next.smooth}|${next.minDbz}|${next.stormBloom}|${next.theme}|${next.isPlaying}|${next.frames.length}|${next.frames[0]?.id ?? ''}|${next.frames[maxIdx]?.id ?? ''}`;
     const changed = sig !== this.lastConfigSig;
     this.lastConfigSig = sig;
     this.config = next;
@@ -479,11 +519,22 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
     const frame = this.config.frames[frameIdx];
     const mode = this.config.compositeMode;
     const winter = this.config.winterPrecip;
+    const autoHiRes = this.config.autoHiRes ?? true;
 
     for (let y = grid.yMin; y <= grid.yMax; y++) {
       for (let x = grid.xMin; x <= grid.xMax; x++) {
         const hit512 = allow512
-          ? getCachedTileField(mode, 512, frame.isoTime, frame.iemOffset, z, x, y, winter)
+          ? getCachedTileField(
+              mode,
+              512,
+              frame.isoTime,
+              frame.iemOffset,
+              z,
+              x,
+              y,
+              winter,
+              autoHiRes,
+            )
           : undefined;
         const hit256 = getCachedTileField(
           mode,
@@ -494,6 +545,7 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
           x,
           y,
           winter,
+          autoHiRes,
         );
         if (!hit512 && !hit256) return false;
       }
@@ -559,10 +611,11 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
     const frame = this.config.frames[frameIdx];
     const mode = this.config.compositeMode;
     const winter = this.config.winterPrecip;
+    const autoHiRes = this.config.autoHiRes ?? true;
     const allow512 = !this.config.isPlaying;
     const zoom = this.map.getZoom();
     const minZ = Math.max(1, Math.floor(zoom) - 4);
-    const maxZ = Math.min(9, Math.ceil(zoom) + 1);
+    const maxZ = Math.min(MAX_COMPOSITE_TILE_Z, Math.ceil(zoom) + 1);
 
     const canvas = this.map.getCanvas();
     const w = canvas.clientWidth || canvas.width;
@@ -597,9 +650,29 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
           const x = Math.max(0, Math.min(n - 1, Math.floor(mercX * n)));
           const y = Math.max(0, Math.min(n - 1, Math.floor(mercY * n)));
           if (
-            getCachedTileField(mode, 256, frame.isoTime, frame.iemOffset, z, x, y, winter) ||
+            getCachedTileField(
+              mode,
+              256,
+              frame.isoTime,
+              frame.iemOffset,
+              z,
+              x,
+              y,
+              winter,
+              autoHiRes,
+            ) ||
             (allow512 &&
-              getCachedTileField(mode, 512, frame.isoTime, frame.iemOffset, z, x, y, winter))
+              getCachedTileField(
+                mode,
+                512,
+                frame.isoTime,
+                frame.iemOffset,
+                z,
+                x,
+                y,
+                winter,
+                autoHiRes,
+              ))
           ) {
             hit = true;
             break;
@@ -636,6 +709,7 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
     const frame = this.config.frames[frameIdx];
     const mode = this.config.compositeMode;
     const winter = this.config.winterPrecip;
+    const autoHiRes = this.config.autoHiRes ?? true;
     const includeCanada = mode === 'unified' && frame.kind !== 'hrrr';
     const cached = getCachedTilePresenceForFrame(
       mode,
@@ -643,6 +717,7 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
       frame.iemOffset,
       winter,
       includeCanada,
+      autoHiRes,
     );
     if (cached.length === 0) return [];
 
@@ -672,7 +747,7 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
       return tEast >= west && tWest <= east;
     };
 
-    const maxAllowedZ = Math.max(2, Math.min(9, Math.ceil(zoom) + 1));
+    const maxAllowedZ = Math.max(2, Math.min(MAX_COMPOSITE_TILE_Z, Math.ceil(zoom) + 1));
     const minAllowedZ = Math.max(1, Math.floor(zoom) - 4);
     const known = new Set<string>();
     const hasDescendant = new Set<string>();
@@ -802,12 +877,22 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
   hasFrameCoverage(frameIdx: number): boolean {
     if (!this.map || frameIdx < 0 || frameIdx >= this.config.frames.length) return false;
     const zoom = this.map.getZoom();
-    const idealZ = Math.max(1, Math.min(8, Math.floor(zoom) - 1));
+    const idealZ = Math.max(1, Math.min(MAX_COMPOSITE_TILE_Z, Math.floor(zoom) - 1));
     const zList = Array.from(
       new Set(
         (this.interacting
-          ? [this.lastGoodZoom, idealZ, Math.max(1, idealZ - 1), Math.min(8, idealZ + 1)]
-          : [idealZ, this.lastGoodZoom, Math.max(1, idealZ - 1), Math.min(8, idealZ + 1)]
+          ? [
+              this.lastGoodZoom,
+              idealZ,
+              Math.max(1, idealZ - 1),
+              Math.min(MAX_COMPOSITE_TILE_Z, idealZ + 1),
+            ]
+          : [
+              idealZ,
+              this.lastGoodZoom,
+              Math.max(1, idealZ - 1),
+              Math.min(MAX_COMPOSITE_TILE_Z, idealZ + 1),
+            ]
         ).filter((v): v is number => v !== null),
       ),
     );
@@ -1227,7 +1312,7 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
     const maxIdx = this.config.frames.length - 1;
     const idxA = Math.max(0, Math.min(maxIdx, Math.floor(this.playhead)));
     const idxB = Math.min(maxIdx, idxA + 1);
-    const idealZ = Math.max(1, Math.min(8, Math.floor(zoom) - 1));
+    const idealZ = Math.max(1, Math.min(MAX_COMPOSITE_TILE_Z, Math.floor(zoom) - 1));
 
     if (this.config.isPlaying) {
       // 1. When settled, atomically upgrade to sharp `idealZ` once the active loop is 100% ready
@@ -1246,7 +1331,7 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
 
       // 3. Fallback to any nearby zoom that has strict 100% coverage for `idxA`
       const candidates = Array.from(
-        new Set([idealZ, Math.max(1, idealZ - 1), Math.min(8, idealZ + 1)]),
+        new Set([idealZ, Math.max(1, idealZ - 1), Math.min(MAX_COMPOSITE_TILE_Z, idealZ + 1)]),
       );
       for (const z of candidates) {
         if (this.isFrameFullyCachedAtZoom(idxA, z, false)) {
@@ -1261,8 +1346,18 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
     const zOrder = Array.from(
       new Set(
         (this.interacting
-          ? [this.lastGoodZoom, idealZ, Math.max(1, idealZ - 1), Math.min(8, idealZ + 1)]
-          : [idealZ, this.lastGoodZoom, Math.max(1, idealZ - 1), Math.min(8, idealZ + 1)]
+          ? [
+              this.lastGoodZoom,
+              idealZ,
+              Math.max(1, idealZ - 1),
+              Math.min(MAX_COMPOSITE_TILE_Z, idealZ + 1),
+            ]
+          : [
+              idealZ,
+              this.lastGoodZoom,
+              Math.max(1, idealZ - 1),
+              Math.min(MAX_COMPOSITE_TILE_Z, idealZ + 1),
+            ]
         ).filter((v): v is number => v !== null),
       ),
     );
@@ -1293,16 +1388,27 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
     const n = 2 ** z;
     const mode = cfg.compositeMode;
     const winter = cfg.winterPrecip;
-    const wTag = winter ? 'w1' : 'w0';
+    const autoHiRes = cfg.autoHiRes ?? true;
+    const wTag = `${winter ? 'w1' : 'w0'}${autoHiRes ? '' : 'h0'}`;
     // Use clean pure crossfade across HRRR transitions (nowcast -> HRRR or HRRR -> HRRR 1h jumps)
     // and full optical-flow advection across observed/nowcast scans so storm bands never shear!
     const allowOpticalFlow = isMorphing && frameA.kind !== 'hrrr' && frameB.kind !== 'hrrr';
 
     const entryA =
       (!cfg.isPlaying
-        ? getCachedTileField(mode, 512, frameA.isoTime, frameA.iemOffset, z, x, y, winter)
+        ? getCachedTileField(
+            mode,
+            512,
+            frameA.isoTime,
+            frameA.iemOffset,
+            z,
+            x,
+            y,
+            winter,
+            autoHiRes,
+          )
         : undefined) ??
-      getCachedTileField(mode, 256, frameA.isoTime, frameA.iemOffset, z, x, y, winter);
+      getCachedTileField(mode, 256, frameA.isoTime, frameA.iemOffset, z, x, y, winter, autoHiRes);
 
     const caA =
       mode === 'unified' && frameA.kind !== 'hrrr'
@@ -1314,7 +1420,7 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
     const resA = entryA?.packedField ? entryA.resPx : (caA?.resPx ?? 256);
 
     const entryB = isMorphing
-      ? getCachedTileField(mode, 256, frameB.isoTime, frameB.iemOffset, z, x, y, winter)
+      ? getCachedTileField(mode, 256, frameB.isoTime, frameB.iemOffset, z, x, y, winter, autoHiRes)
       : undefined;
     const caB =
       isMorphing && mode === 'unified' && frameB.kind !== 'hrrr'
@@ -1336,6 +1442,7 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
         x,
         y,
         winter,
+        autoHiRes,
       );
       const ringBCheck = getNeighborTileFields(
         mode,
@@ -1346,6 +1453,7 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
         x,
         y,
         winter,
+        autoHiRes,
       );
       if (!ringACheck.some(Boolean) && !ringBCheck.some(Boolean)) return;
     }
@@ -1359,6 +1467,7 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
       x,
       y,
       winter,
+      autoHiRes,
     );
     const caRingA =
       mode === 'unified' && frameA.kind !== 'hrrr'
@@ -1394,6 +1503,7 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
         x,
         y,
         winter,
+        autoHiRes,
       );
       const caRingB =
         mode === 'unified' && frameB.kind !== 'hrrr'
@@ -1551,6 +1661,7 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
       gl.uniform1f(bundle.uOpacity, cfg.opacity);
       gl.uniform1f(bundle.uMinDbzNorm, Math.max(0, Math.min(0.85, cfg.minDbz / 75)));
       gl.uniform1f(bundle.uBloom, cfg.stormBloom && cfg.theme === 'dark' ? 1.0 : 0.0);
+      gl.uniform1f(bundle.uSmooth, cfg.smooth ? 1.0 : 0.0);
 
       gl.activeTexture(gl.TEXTURE3);
       gl.bindTexture(gl.TEXTURE_2D, this.precipLutTex);
@@ -1725,6 +1836,7 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
       gl.uniform1f(bundle.uOpacity, cfg.opacity);
       gl.uniform1f(bundle.uMinDbzNorm, Math.max(0, Math.min(0.85, cfg.minDbz / 75)));
       gl.uniform1f(bundle.uBloom, cfg.stormBloom && cfg.theme === 'dark' ? 1.0 : 0.0);
+      gl.uniform1f(bundle.uSmooth, cfg.smooth ? 1.0 : 0.0);
 
       gl.activeTexture(gl.TEXTURE3);
       gl.bindTexture(gl.TEXTURE_2D, this.precipLutTex);
@@ -1798,7 +1910,8 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
 
     const mode = cfg.compositeMode;
     const winter = cfg.winterPrecip;
-    const wTag = winter ? 'w1' : 'w0';
+    const autoHiRes = cfg.autoHiRes ?? true;
+    const wTag = `${winter ? 'w1' : 'w0'}${autoHiRes ? '' : 'h0'}`;
     const hourFloat = Math.max(0, (frameFrom.forecastMinutes ?? 0) / 60);
     const dtSec = Math.max(
       60,
@@ -1818,6 +1931,7 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
         x,
         y,
         winter,
+        autoHiRes,
       );
       const entryTo = getCachedTileField(
         mode,
@@ -1828,6 +1942,7 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
         x,
         y,
         winter,
+        autoHiRes,
       );
       if (!entryFrom || !entryTo) continue;
       const resFrom = entryFrom.packedField ? entryFrom.resPx : 256;
@@ -1846,6 +1961,7 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
         x,
         y,
         winter,
+        autoHiRes,
       );
       if (!ringFrom.some(Boolean)) continue;
 
@@ -1858,6 +1974,7 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
         x,
         y,
         winter,
+        autoHiRes,
       );
       if (!ringTo.some(Boolean)) continue;
 
@@ -1900,7 +2017,8 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
 
     const mode = cfg.compositeMode;
     const winter = cfg.winterPrecip;
-    const wTag = winter ? 'w1' : 'w0';
+    const autoHiRes = cfg.autoHiRes ?? true;
+    const wTag = `${winter ? 'w1' : 'w0'}${autoHiRes ? '' : 'h0'}`;
     const hourFloat = Math.max(0, (frameFrom.forecastMinutes ?? 0) / 60);
     const dtSec = Math.max(
       60,
@@ -1920,6 +2038,7 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
           x,
           y,
           winter,
+          autoHiRes,
         );
         const entryTo = getCachedTileField(
           mode,
@@ -1930,6 +2049,7 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
           x,
           y,
           winter,
+          autoHiRes,
         );
         const resFrom = entryFrom?.packedField ? entryFrom.resPx : 256;
         const resTo = entryTo?.packedField ? entryTo.resPx : 256;
@@ -1947,6 +2067,7 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
           x,
           y,
           winter,
+          autoHiRes,
         );
         if (!ringFrom.some(Boolean)) continue;
 
@@ -1959,6 +2080,7 @@ export class GpuRadarLayer implements maplibregl.CustomLayerInterface {
           x,
           y,
           winter,
+          autoHiRes,
         );
         if (!ringTo.some(Boolean)) continue;
 

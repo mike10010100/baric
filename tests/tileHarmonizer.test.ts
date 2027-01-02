@@ -233,9 +233,18 @@ describe('tileHarmonizer', () => {
     expect(
       mod.buildFieldCacheKey('us-iem', 256, '2026-12-27T00:00:00Z', '-m10m', 6, 15, 22, false),
     ).toBe('us-iem/w0/256/2026-12-27T00:00:00Z/-m10m/6/15/22');
+    expect(mod.buildFieldCacheKey('unified', 512, '', '', 9, 92, 198, true, false)).toBe(
+      'unified/w1h0/512/live/now/9/92/198',
+    );
+    expect(mod.buildFieldCacheKey('unified', 512, '', '', 9, 92, 198, false, false)).toBe(
+      'unified/w0h0/512/live/now/9/92/198',
+    );
 
     expect(mod.buildBaricTileUrl('unified', 'atmospheric', '', '')).toBe(
       'baric-tile://unified/atmospheric/512/w1/live/now/{z}/{x}/{y}',
+    );
+    expect(mod.buildBaricTileUrl('unified', 'atmospheric', '', '', 512, true, false)).toBe(
+      'baric-tile://unified/atmospheric/512/w1h0/live/now/{z}/{x}/{y}',
     );
     expect(
       mod.buildBaricTileUrl(

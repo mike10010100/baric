@@ -30,6 +30,7 @@ import { TelemetryBar } from './components/TelemetryBar';
 import { TimelineDock } from './components/TimelineDock';
 import { TopBar } from './components/TopBar';
 import { detectViewportRegion, getUnifiedAgencySubtitle } from './data/regions';
+import { findBestLocalSuperResStation } from './data/stations';
 import { useKeyboardShortcuts } from './hooks/useKeyboardShortcuts';
 import { readSavedLocation, useLocationAndWatchdog } from './hooks/useLocationAndWatchdog';
 import { useRadarTimeline } from './hooks/useRadarTimeline';
@@ -1094,6 +1095,32 @@ const DEFAULT_APP_INIT: InitialAppDefaults = {
   stormBloom: false,
 };
 
+function resolveActiveSuperResInfo(
+  autoHiRes: boolean,
+  proMode: boolean,
+  compositeMode: CompositeMode,
+  cameraCenter: [number, number],
+  cameraZoom: number,
+  stations: RadarStation[],
+) {
+  if (
+    !autoHiRes ||
+    proMode ||
+    (compositeMode !== 'unified' && compositeMode !== 'us-noaa') ||
+    cameraZoom < 9.0
+  ) {
+    return null;
+  }
+  const match = findBestLocalSuperResStation(cameraCenter[1], cameraCenter[0], stations);
+  if (!match) return null;
+  return {
+    stationId: match.station.id,
+    resolutionLabel: match.resolutionLabel,
+    kind: match.kind,
+    loopActive: cameraZoom >= 10.0,
+  };
+}
+
 function resolveInitialAppDefaults(initialUrl: ParsedUrlState): InitialAppDefaults {
   const result: InitialAppDefaults = { ...DEFAULT_APP_INIT };
   for (const key of Object.keys(DEFAULT_APP_INIT) as Array<keyof InitialAppDefaults>) {
@@ -1987,6 +2014,19 @@ export default function App() {
   const isTopBarLoading = timelineLoading || Boolean(level2Status) || radarQuality === 'loading';
   const isProDockOpen = proMode && proPanelOpen;
 
+  const activeSuperResInfo = useMemo(
+    () =>
+      resolveActiveSuperResInfo(
+        themePrefs.autoHiRes,
+        proMode,
+        compositeMode,
+        cameraView.center,
+        cameraView.zoom,
+        stations,
+      ),
+    [themePrefs.autoHiRes, proMode, compositeMode, cameraView.center, cameraView.zoom, stations],
+  );
+
   return (
     <div className={shellClassName}>
       <TopBar
@@ -2067,6 +2107,8 @@ export default function App() {
         onChangeCloudOpacity={setCloudOpacity}
         smoothRadar={smoothRadar}
         onToggleSmooth={() => setSmoothRadar((s) => !s)}
+        autoHiRes={themePrefs.autoHiRes}
+        onToggleAutoHiRes={themePrefs.handleToggleAutoHiRes}
         winterPrecip={winterPrecip}
         onToggleWinterPrecip={() => setWinterPrecip((v) => !v)}
         liquidFlow={liquidFlow}
@@ -2102,6 +2144,7 @@ export default function App() {
             estimatedRelief3D={estimatedRelief3D}
             compositeMode={compositeMode}
             winterPrecip={winterPrecip}
+            autoHiRes={themePrefs.autoHiRes}
             palette={palette}
             radarOpacity={radarOpacity}
             cloudOpacity={cloudOpacity}
@@ -2555,6 +2598,7 @@ export default function App() {
           isPlaying={isPlaying}
           readyCount={readyFrames.length}
           radarQuality={radarQuality}
+          superResInfo={activeSuperResInfo}
           speed={speed}
           onTogglePlay={handleTogglePlay}
           onPrimeLoop={handlePrimeLoop}

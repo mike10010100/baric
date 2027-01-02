@@ -214,11 +214,137 @@ function applyTaskToFields(
   return applyScalarAgencyTask(buf, task, pixelCount, isFillTier, intensityField, classField);
 }
 
+function dilate1dPass(
+  src: Uint8Array,
+  dst: Uint8Array,
+  length: number,
+  radiusPx: number,
+  offset: number,
+  stride: number,
+): void {
+  let count = 0;
+  const initEnd = Math.min(length - 1, radiusPx);
+  for (let i = 0; i <= initEnd; i++) {
+    count += src[offset + i * stride] > 0 ? 1 : 0;
+  }
+  for (let i = 0; i < length; i++) {
+    if (count > 0) dst[offset + i * stride] = 1;
+    const outIdx = i - radiusPx;
+    if (outIdx >= 0 && src[offset + outIdx * stride] > 0) count--;
+    const inIdx = i + radiusPx + 1;
+    if (inIdx < length && src[offset + inIdx * stride] > 0) count++;
+  }
+}
+
+/**
+ * Fast separable 1D box dilation producing a binary presence mask (`1` within `radiusPx`
+ * of any non-zero MRMS QC echo). Used to scrub clear-air clutter from single-site super-res
+ * tiles while preserving crisp ~150-250 m storm edges.
+ */
+function buildDilatedPresenceMask(
+  intensityField: Uint8Array,
+  resPx: number,
+  radiusPx: number,
+): Uint8Array {
+  const horiz = new Uint8Array(resPx * resPx);
+  for (let y = 0; y < resPx; y++) {
+    dilate1dPass(intensityField, horiz, resPx, radiusPx, y * resPx, 1);
+  }
+  const mask = new Uint8Array(resPx * resPx);
+  for (let x = 0; x < resPx; x++) {
+    dilate1dPass(horiz, mask, resPx, radiusPx, x, resPx);
+  }
+  return mask;
+}
+
+const MRMS_HALO_CLEAR_MAX_V63 = 12; // ~15 dBZ: carve blurry 1 km MRMS halos while keeping >15 dBZ beam-blocked storms
+const SUPERRES_POPUP_MIN_V63 = 18; // ~22 dBZ: scrub clear-air clutter outside MRMS while passing newborn storm cores
+
+function decodeScalarPixelV63(buf: Uint8ClampedArray, o: number, lut: Uint8Array): number {
+  const a = buf[o + 3];
+  if (a < 18) return 0;
+  const r = buf[o];
+  const g = buf[o + 1];
+  const b = buf[o + 2];
+  if (r < 12 && g < 12 && b < 12) return 0;
+  let v255 = lut[((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3)];
+  if (v255 === 0) return 0;
+  if (a < 220) v255 = Math.round((v255 * a) / 220);
+  return Math.min(63, Math.round((v255 / 255) * 63));
+}
+
+function applySuperResTask(
+  buf: Uint8ClampedArray,
+  task: UpstreamTileTask,
+  pixelCount: number,
+  mrmsGate: Uint8Array | null,
+  intensityField: Uint8Array,
+  classField: Uint8Array,
+): boolean {
+  const lut = getAgencyDecoderLut(task.decoder);
+  let anyData = false;
+
+  for (let p = 0; p < pixelCount; p++) {
+    const srV63 = decodeScalarPixelV63(buf, p * 4, lut);
+    if (!mrmsGate || mrmsGate[p] === 1) {
+      if (srV63 > 0) {
+        intensityField[p] = srV63;
+        classField[p] = PRECIP_RAIN;
+        anyData = true;
+      } else if (
+        mrmsGate &&
+        intensityField[p] > 0 &&
+        intensityField[p] <= MRMS_HALO_CLEAR_MAX_V63
+      ) {
+        intensityField[p] = 0;
+      }
+    } else if (srV63 >= SUPERRES_POPUP_MIN_V63) {
+      intensityField[p] = srV63;
+      classField[p] = PRECIP_RAIN;
+      anyData = true;
+    }
+  }
+  return anyData;
+}
+
+function applySuperResOverlayTasks(
+  tasks: UpstreamTileTask[],
+  taskPixelBuffers: DecodedTaskPixels[],
+  resPx: number,
+  anyNonSuperResPrimaryOk: boolean,
+  intensityField: Uint8Array,
+  classField: Uint8Array,
+): { anySuperResOk: boolean; anySuperResData: boolean } {
+  const pixelCount = resPx * resPx;
+  let mrmsGate: Uint8Array | null | undefined;
+  let anySuperResOk = false;
+  let anySuperResData = false;
+
+  for (let tIdx = 0; tIdx < tasks.length; tIdx++) {
+    const task = tasks[tIdx];
+    if (!task.isSuperRes) continue;
+    const entry = taskPixelBuffers[tIdx];
+    if (!entry?.ok) continue;
+    anySuperResOk = true;
+    if (!entry.pixels || entry.pixels.length < pixelCount * 4) continue;
+    if (mrmsGate === undefined) {
+      mrmsGate = anyNonSuperResPrimaryOk
+        ? buildDilatedPresenceMask(intensityField, resPx, Math.max(2, Math.round(resPx / 96)))
+        : null;
+    }
+    if (applySuperResTask(entry.pixels, task, pixelCount, mrmsGate, intensityField, classField)) {
+      anySuperResData = true;
+    }
+  }
+  return { anySuperResOk, anySuperResData };
+}
+
 /**
  * Pure multi-tier pixel fusion engine shared by `tileWorker.ts` and `tileHarmonizer.ts`:
  * - Tier 0: Direct high-res national ground radars (NOAA, ECCC, DWD, KNMI, FMI, JMA) & precip masks
+ * - Super-Res Overlay: Optional MRMS-gated 150 m TDWR / 250 m WSR-88D fusion over Tier 0
  * - Tier 1: Regional/pan-European community radar gap-fill (RainViewer) ONLY on empty pixels
- * - Tier 2: Global satellite fallback (CMORPH2) ONLY on remaining empty pixels
+ * - Tier 2: Global satellite fallback (NOAA ERR / CMORPH2) ONLY on remaining empty pixels
  */
 export function mergeUpstreamTaskPixels(
   tasks: UpstreamTileTask[],
@@ -237,11 +363,16 @@ export function mergeUpstreamTaskPixels(
   let anyData = false;
   let anyPrimaryOk = false;
   let anyPrimaryFailed = false;
+  let hasSuperResTask = false;
 
   for (const activeTier of [0, 1, 2] as const) {
     const isFillTier = activeTier > 0;
     for (let tIdx = 0; tIdx < tasks.length; tIdx++) {
       const task = tasks[tIdx];
+      if (task.isSuperRes) {
+        hasSuperResTask = true;
+        continue;
+      }
       const taskTier = task.fillTier ?? (task.isFallback ? 2 : 0);
       if (taskTier !== activeTier) continue;
       const entry = taskPixelBuffers[tIdx] ?? { pixels: null, ok: false };
@@ -264,6 +395,21 @@ export function mergeUpstreamTaskPixels(
           maskFloorField,
         )
       ) {
+        anyData = true;
+      }
+    }
+
+    if (activeTier === 0 && hasSuperResTask) {
+      const sr = applySuperResOverlayTasks(
+        tasks,
+        taskPixelBuffers,
+        resPx,
+        anyPrimaryOk,
+        intensityField,
+        classField,
+      );
+      if (sr.anySuperResData) {
+        anyPrimaryOk = true;
         anyData = true;
       }
     }

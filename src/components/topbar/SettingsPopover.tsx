@@ -80,6 +80,8 @@ export interface SettingsPopoverProps {
   onToggleWinterPrecip: () => void;
   smoothRadar: boolean;
   onToggleSmooth: () => void;
+  autoHiRes: boolean;
+  onToggleAutoHiRes: () => void;
   liquidFlow: boolean;
   onToggleLiquidFlow: () => void;
   stormBloom: boolean;
@@ -820,6 +822,8 @@ function LayersSettingsTab(props: {
   onToggleWinterPrecip: () => void;
   smoothRadar: boolean;
   onToggleSmooth: () => void;
+  autoHiRes: boolean;
+  onToggleAutoHiRes: () => void;
   liquidFlow: boolean;
   onToggleLiquidFlow: () => void;
   stormBloom: boolean;
@@ -867,6 +871,8 @@ function LayersSettingsTab(props: {
     onToggleWinterPrecip,
     smoothRadar,
     onToggleSmooth,
+    autoHiRes,
+    onToggleAutoHiRes,
     liquidFlow,
     onToggleLiquidFlow,
     stormBloom,
@@ -942,6 +948,18 @@ function LayersSettingsTab(props: {
             title="Smooth radar texture interpolation vs. crisp unsmoothed native radar gates"
           >
             {smoothRadar ? 'Smooth' : 'Crisp Raw'}
+          </button>
+        </div>
+        <div className="setting-label-row">
+          <span className="setting-label">Zoom Super-Res</span>
+          <button
+            type="button"
+            className={`chip-toggle ${autoHiRes ? 'is-on' : ''}`}
+            onClick={onToggleAutoHiRes}
+            aria-pressed={autoHiRes}
+            title="Automatically fuse local 150 m FAA TDWR & 250 m NEXRAD super-res reflectivity (MRMS-gated clutter QC) when zoomed into US cities"
+          >
+            {autoHiRes ? 'Auto (150–250m)' : 'Composite (1 km)'}
           </button>
         </div>
         <div className="setting-label-row">
@@ -1217,6 +1235,8 @@ export default function SettingsPopover(props: SettingsPopoverProps) {
     onToggleWinterPrecip,
     smoothRadar,
     onToggleSmooth,
+    autoHiRes,
+    onToggleAutoHiRes,
     liquidFlow,
     onToggleLiquidFlow,
     stormBloom,
@@ -1371,6 +1391,8 @@ export default function SettingsPopover(props: SettingsPopoverProps) {
           onToggleWinterPrecip={onToggleWinterPrecip}
           smoothRadar={smoothRadar}
           onToggleSmooth={onToggleSmooth}
+          autoHiRes={autoHiRes}
+          onToggleAutoHiRes={onToggleAutoHiRes}
           liquidFlow={liquidFlow}
           onToggleLiquidFlow={onToggleLiquidFlow}
           stormBloom={stormBloom}

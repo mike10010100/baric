@@ -94,6 +94,8 @@ interface TopBarProps {
   onChangeCloudOpacity: (v: number) => void;
   smoothRadar: boolean;
   onToggleSmooth: () => void;
+  autoHiRes: boolean;
+  onToggleAutoHiRes: () => void;
   winterPrecip: boolean;
   onToggleWinterPrecip: () => void;
   liquidFlow: boolean;
@@ -189,6 +191,8 @@ export function TopBar(props: TopBarProps) {
     onChangeCloudOpacity,
     smoothRadar,
     onToggleSmooth,
+    autoHiRes,
+    onToggleAutoHiRes,
     winterPrecip,
     onToggleWinterPrecip,
     liquidFlow,
@@ -349,6 +353,8 @@ export function TopBar(props: TopBarProps) {
               onToggleWinterPrecip={onToggleWinterPrecip}
               smoothRadar={smoothRadar}
               onToggleSmooth={onToggleSmooth}
+              autoHiRes={autoHiRes}
+              onToggleAutoHiRes={onToggleAutoHiRes}
               liquidFlow={liquidFlow}
               onToggleLiquidFlow={onToggleLiquidFlow}
               stormBloom={stormBloom}

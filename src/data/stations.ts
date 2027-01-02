@@ -6,488 +6,80 @@ import type { RadarStation } from '../types/radar';
  * so search, station selection, and map markers render instantaneously before the live
  * api.weather.gov/radar/stations GeoJSON finishes loading (which merges all ~205 US stations).
  */
-export const FALLBACK_STATIONS: RadarStation[] = [
-  {
-    id: 'KLOT',
-    name: 'Chicago',
-    state: 'IL',
-    country: 'US',
-    lat: 41.6044,
-    lon: -88.0847,
-    elevationM: 202,
-    stationType: 'WSR-88D',
-  },
-  {
-    id: 'TORD',
-    name: 'Chicago O’Hare (TDWR)',
-    state: 'IL',
-    country: 'US',
-    lat: 41.7966,
-    lon: -87.8576,
-    elevationM: 200,
-    stationType: 'TDWR',
-  },
-  {
-    id: 'TMDW',
-    name: 'Chicago Midway (TDWR)',
-    state: 'IL',
-    country: 'US',
-    lat: 41.6514,
-    lon: -87.7294,
-    elevationM: 185,
-    stationType: 'TDWR',
-  },
-  {
-    id: 'KOKX',
-    name: 'New York City / Upton',
-    state: 'NY',
-    country: 'US',
-    lat: 40.8655,
-    lon: -72.8639,
-    elevationM: 26,
-    stationType: 'WSR-88D',
-  },
-  {
-    id: 'TEWR',
-    name: 'Newark / NYC (TDWR)',
-    state: 'NJ',
-    country: 'US',
-    lat: 40.5933,
-    lon: -74.2703,
-    elevationM: 14,
-    stationType: 'TDWR',
-  },
-  {
-    id: 'TJFK',
-    name: 'JFK Airport (TDWR)',
-    state: 'NY',
-    country: 'US',
-    lat: 40.5886,
-    lon: -73.8803,
-    elevationM: 7,
-    stationType: 'TDWR',
-  },
-  {
-    id: 'KBOX',
-    name: 'Boston / Norton',
-    state: 'MA',
-    country: 'US',
-    lat: 41.9558,
-    lon: -71.1369,
-    elevationM: 36,
-    stationType: 'WSR-88D',
-  },
-  {
-    id: 'TBOS',
-    name: 'Boston Logan (TDWR)',
-    state: 'MA',
-    country: 'US',
-    lat: 42.1581,
-    lon: -70.9339,
-    elevationM: 46,
-    stationType: 'TDWR',
-  },
-  {
-    id: 'KLWX',
-    name: 'Washington DC / Sterling',
-    state: 'VA',
-    country: 'US',
-    lat: 38.9753,
-    lon: -77.4778,
-    elevationM: 83,
-    stationType: 'WSR-88D',
-  },
-  {
-    id: 'KDIX',
-    name: 'Philadelphia / Mt. Holly',
-    state: 'NJ',
-    country: 'US',
-    lat: 39.9469,
-    lon: -74.4108,
-    elevationM: 45,
-    stationType: 'WSR-88D',
-  },
-  {
-    id: 'KFFC',
-    name: 'Atlanta / Peachtree City',
-    state: 'GA',
-    country: 'US',
-    lat: 33.3636,
-    lon: -84.5658,
-    elevationM: 262,
-    stationType: 'WSR-88D',
-  },
-  {
-    id: 'TATL',
-    name: 'Atlanta Hartsfield (TDWR)',
-    state: 'GA',
-    country: 'US',
-    lat: 33.6461,
-    lon: -84.2622,
-    elevationM: 277,
-    stationType: 'TDWR',
-  },
-  {
-    id: 'KAMX',
-    name: 'Miami',
-    state: 'FL',
-    country: 'US',
-    lat: 25.6111,
-    lon: -80.4128,
-    elevationM: 4,
-    stationType: 'WSR-88D',
-  },
-  {
-    id: 'KTBW',
-    name: 'Tampa Bay / Ruskin',
-    state: 'FL',
-    country: 'US',
-    lat: 27.7056,
-    lon: -82.4017,
-    elevationM: 12,
-    stationType: 'WSR-88D',
-  },
-  {
-    id: 'KFWS',
-    name: 'Dallas / Fort Worth',
-    state: 'TX',
-    country: 'US',
-    lat: 32.5731,
-    lon: -97.3031,
-    elevationM: 208,
-    stationType: 'WSR-88D',
-  },
-  {
-    id: 'TDAL',
-    name: 'Dallas Love Field (TDWR)',
-    state: 'TX',
-    country: 'US',
-    lat: 32.9258,
-    lon: -96.9683,
-    elevationM: 147,
-    stationType: 'TDWR',
-  },
-  {
-    id: 'KHGX',
-    name: 'Houston / Galveston',
-    state: 'TX',
-    country: 'US',
-    lat: 29.4719,
-    lon: -95.0792,
-    elevationM: 5,
-    stationType: 'WSR-88D',
-  },
-  {
-    id: 'KEWX',
-    name: 'Austin / San Antonio',
-    state: 'TX',
-    country: 'US',
-    lat: 29.7039,
-    lon: -98.0286,
-    elevationM: 193,
-    stationType: 'WSR-88D',
-  },
-  {
-    id: 'KTLX',
-    name: 'Oklahoma City / Norman',
-    state: 'OK',
-    country: 'US',
-    lat: 35.3331,
-    lon: -97.2778,
-    elevationM: 370,
-    stationType: 'WSR-88D',
-  },
-  {
-    id: 'KICT',
-    name: 'Wichita',
-    state: 'KS',
-    country: 'US',
-    lat: 37.6544,
-    lon: -97.4428,
-    elevationM: 407,
-    stationType: 'WSR-88D',
-  },
-  {
-    id: 'KEAX',
-    name: 'Kansas City / Pleasant Hill',
-    state: 'MO',
-    country: 'US',
-    lat: 38.8103,
-    lon: -94.2644,
-    elevationM: 303,
-    stationType: 'WSR-88D',
-  },
-  {
-    id: 'KLSX',
-    name: 'St. Louis',
-    state: 'MO',
-    country: 'US',
-    lat: 38.6989,
-    lon: -90.6828,
-    elevationM: 185,
-    stationType: 'WSR-88D',
-  },
-  {
-    id: 'KMPX',
-    name: 'Minneapolis / Chanhassen',
-    state: 'MN',
-    country: 'US',
-    lat: 44.8489,
-    lon: -93.5653,
-    elevationM: 288,
-    stationType: 'WSR-88D',
-  },
-  {
-    id: 'KDTX',
-    name: 'Detroit / Pontiac',
-    state: 'MI',
-    country: 'US',
-    lat: 42.6997,
-    lon: -83.4717,
-    elevationM: 327,
-    stationType: 'WSR-88D',
-  },
-  {
-    id: 'KCLE',
-    name: 'Cleveland',
-    state: 'OH',
-    country: 'US',
-    lat: 41.4131,
-    lon: -81.8597,
-    elevationM: 233,
-    stationType: 'WSR-88D',
-  },
-  {
-    id: 'KILN',
-    name: 'Cincinnati / Wilmington',
-    state: 'OH',
-    country: 'US',
-    lat: 39.4203,
-    lon: -83.8217,
-    elevationM: 322,
-    stationType: 'WSR-88D',
-  },
-  {
-    id: 'KIND',
-    name: 'Indianapolis',
-    state: 'IN',
-    country: 'US',
-    lat: 39.7075,
-    lon: -86.2803,
-    elevationM: 241,
-    stationType: 'WSR-88D',
-  },
-  {
-    id: 'KOHX',
-    name: 'Nashville / Old Hickory',
-    state: 'TN',
-    country: 'US',
-    lat: 36.2472,
-    lon: -86.5625,
-    elevationM: 176,
-    stationType: 'WSR-88D',
-  },
-  {
-    id: 'KBMX',
-    name: 'Birmingham',
-    state: 'AL',
-    country: 'US',
-    lat: 33.1722,
-    lon: -86.7697,
-    elevationM: 197,
-    stationType: 'WSR-88D',
-  },
-  {
-    id: 'KLIX',
-    name: 'New Orleans / Slidell',
-    state: 'LA',
-    country: 'US',
-    lat: 30.3367,
-    lon: -89.8256,
-    elevationM: 7,
-    stationType: 'WSR-88D',
-  },
-  {
-    id: 'KFTG',
-    name: 'Denver / Front Range',
-    state: 'CO',
-    country: 'US',
-    lat: 39.7867,
-    lon: -104.5458,
-    elevationM: 1675,
-    stationType: 'WSR-88D',
-  },
-  {
-    id: 'TDEN',
-    name: 'Denver Intl (TDWR)',
-    state: 'CO',
-    country: 'US',
-    lat: 39.7272,
-    lon: -104.5264,
-    elevationM: 1717,
-    stationType: 'TDWR',
-  },
-  {
-    id: 'KMTX',
-    name: 'Salt Lake City / Promontory',
-    state: 'UT',
-    country: 'US',
-    lat: 41.2628,
-    lon: -112.4478,
-    elevationM: 1969,
-    stationType: 'WSR-88D',
-  },
-  {
-    id: 'KIWA',
-    name: 'Phoenix / Mesa',
-    state: 'AZ',
-    country: 'US',
-    lat: 33.2892,
-    lon: -111.67,
-    elevationM: 412,
-    stationType: 'WSR-88D',
-  },
-  {
-    id: 'KESX',
-    name: 'Las Vegas / Nelson',
-    state: 'NV',
-    country: 'US',
-    lat: 35.7011,
-    lon: -114.8919,
-    elevationM: 1483,
-    stationType: 'WSR-88D',
-  },
-  {
-    id: 'KVTX',
-    name: 'Los Angeles / Sulphur Mtn',
-    state: 'CA',
-    country: 'US',
-    lat: 34.4117,
-    lon: -119.1794,
-    elevationM: 831,
-    stationType: 'WSR-88D',
-  },
-  {
-    id: 'KNKX',
-    name: 'San Diego / Miramar',
-    state: 'CA',
-    country: 'US',
-    lat: 32.9189,
-    lon: -117.0419,
-    elevationM: 291,
-    stationType: 'WSR-88D',
-  },
-  {
-    id: 'KMUX',
-    name: 'San Francisco / Mt. Umunhum',
-    state: 'CA',
-    country: 'US',
-    lat: 37.1553,
-    lon: -121.8983,
-    elevationM: 1057,
-    stationType: 'WSR-88D',
-  },
-  {
-    id: 'KDAX',
-    name: 'Sacramento / Davis',
-    state: 'CA',
-    country: 'US',
-    lat: 38.5011,
-    lon: -121.6778,
-    elevationM: 9,
-    stationType: 'WSR-88D',
-  },
-  {
-    id: 'KRTX',
-    name: 'Portland',
-    state: 'OR',
-    country: 'US',
-    lat: 45.715,
-    lon: -122.9653,
-    elevationM: 479,
-    stationType: 'WSR-88D',
-  },
-  {
-    id: 'KATX',
-    name: 'Seattle / Langley Hill',
-    state: 'WA',
-    country: 'US',
-    lat: 48.1947,
-    lon: -122.4958,
-    elevationM: 151,
-    stationType: 'WSR-88D',
-  },
-  {
-    id: 'KBUF',
-    name: 'Buffalo',
-    state: 'NY',
-    country: 'US',
-    lat: 42.9489,
-    lon: -78.7369,
-    elevationM: 211,
-    stationType: 'WSR-88D',
-  },
-  {
-    id: 'KMKX',
-    name: 'Milwaukee / Sullivan',
-    state: 'WI',
-    country: 'US',
-    lat: 42.9678,
-    lon: -88.5506,
-    elevationM: 292,
-    stationType: 'WSR-88D',
-  },
-  {
-    id: 'KRAX',
-    name: 'Raleigh / Durham',
-    state: 'NC',
-    country: 'US',
-    lat: 35.6656,
-    lon: -78.4897,
-    elevationM: 106,
-    stationType: 'WSR-88D',
-  },
-  {
-    id: 'KGSP',
-    name: 'Greenville / Spartanburg',
-    state: 'SC',
-    country: 'US',
-    lat: 34.8833,
-    lon: -82.22,
-    elevationM: 287,
-    stationType: 'WSR-88D',
-  },
-  {
-    id: 'PAHG',
-    name: 'Anchorage / Kenai',
-    state: 'AK',
-    country: 'US',
-    lat: 60.7258,
-    lon: -151.3514,
-    elevationM: 74,
-    stationType: 'WSR-88D',
-  },
-  {
-    id: 'PHMO',
-    name: 'Molokai / Honolulu',
-    state: 'HI',
-    country: 'US',
-    lat: 21.1328,
-    lon: -157.18,
-    elevationM: 416,
-    stationType: 'WSR-88D',
-  },
-  {
-    id: 'TJUA',
-    name: 'San Juan',
-    state: 'PR',
-    country: 'US',
-    lat: 18.1156,
-    lon: -66.0781,
-    elevationM: 851,
-    stationType: 'WSR-88D',
-  },
+type StationTuple = [
+  id: string,
+  name: string,
+  state: string,
+  lat: number,
+  lon: number,
+  elevationM: number,
+  isTdwr?: 1,
 ];
+
+const FALLBACK_STATION_TUPLES: readonly StationTuple[] = [
+  ['KLOT', 'Chicago', 'IL', 41.6044, -88.0847, 202],
+  ['TORD', 'Chicago O’Hare (TDWR)', 'IL', 41.7966, -87.8576, 200, 1],
+  ['TMDW', 'Chicago Midway (TDWR)', 'IL', 41.6514, -87.7294, 185, 1],
+  ['KOKX', 'New York City / Upton', 'NY', 40.8655, -72.8639, 26],
+  ['TEWR', 'Newark / NYC (TDWR)', 'NJ', 40.5933, -74.2703, 14, 1],
+  ['TJFK', 'JFK Airport (TDWR)', 'NY', 40.5886, -73.8803, 7, 1],
+  ['KBOX', 'Boston / Norton', 'MA', 41.9558, -71.1369, 36],
+  ['TBOS', 'Boston Logan (TDWR)', 'MA', 42.1581, -70.9339, 46, 1],
+  ['KLWX', 'Washington DC / Sterling', 'VA', 38.9753, -77.4778, 83],
+  ['KDIX', 'Philadelphia / Mt. Holly', 'NJ', 39.9469, -74.4108, 45],
+  ['KFFC', 'Atlanta / Peachtree City', 'GA', 33.3636, -84.5658, 262],
+  ['TATL', 'Atlanta Hartsfield (TDWR)', 'GA', 33.6461, -84.2622, 277, 1],
+  ['KAMX', 'Miami', 'FL', 25.6111, -80.4128, 4],
+  ['KTBW', 'Tampa Bay / Ruskin', 'FL', 27.7056, -82.4017, 12],
+  ['KFWS', 'Dallas / Fort Worth', 'TX', 32.5731, -97.3031, 208],
+  ['TDAL', 'Dallas Love Field (TDWR)', 'TX', 32.9258, -96.9683, 147, 1],
+  ['KHGX', 'Houston / Galveston', 'TX', 29.4719, -95.0792, 5],
+  ['KEWX', 'Austin / San Antonio', 'TX', 29.7039, -98.0286, 193],
+  ['KTLX', 'Oklahoma City / Norman', 'OK', 35.3331, -97.2778, 370],
+  ['KICT', 'Wichita', 'KS', 37.6544, -97.4428, 407],
+  ['KEAX', 'Kansas City / Pleasant Hill', 'MO', 38.8103, -94.2644, 303],
+  ['KLSX', 'St. Louis', 'MO', 38.6989, -90.6828, 185],
+  ['KMPX', 'Minneapolis / Chanhassen', 'MN', 44.8489, -93.5653, 288],
+  ['KDTX', 'Detroit / Pontiac', 'MI', 42.6997, -83.4717, 327],
+  ['KCLE', 'Cleveland', 'OH', 41.4131, -81.8597, 233],
+  ['KILN', 'Cincinnati / Wilmington', 'OH', 39.4203, -83.8217, 322],
+  ['KIND', 'Indianapolis', 'IN', 39.7075, -86.2803, 241],
+  ['KOHX', 'Nashville / Old Hickory', 'TN', 36.2472, -86.5625, 176],
+  ['KBMX', 'Birmingham', 'AL', 33.1722, -86.7697, 197],
+  ['KLIX', 'New Orleans / Slidell', 'LA', 30.3367, -89.8256, 7],
+  ['KFTG', 'Denver / Front Range', 'CO', 39.7867, -104.5458, 1675],
+  ['TDEN', 'Denver Intl (TDWR)', 'CO', 39.7272, -104.5264, 1717, 1],
+  ['KMTX', 'Salt Lake City / Promontory', 'UT', 41.2628, -112.4478, 1969],
+  ['KIWA', 'Phoenix / Mesa', 'AZ', 33.2892, -111.67, 412],
+  ['KESX', 'Las Vegas / Nelson', 'NV', 35.7011, -114.8919, 1483],
+  ['TLAS', 'Las Vegas (TDWR)', 'NV', 36.144, -115.007, 627, 1],
+  ['KVTX', 'Los Angeles / Sulphur Mtn', 'CA', 34.4117, -119.1794, 831],
+  ['KNKX', 'San Diego / Miramar', 'CA', 32.9189, -117.0419, 291],
+  ['KMUX', 'San Francisco / Mt. Umunhum', 'CA', 37.1553, -121.8983, 1057],
+  ['KDAX', 'Sacramento / Davis', 'CA', 38.5011, -121.6778, 9],
+  ['KRTX', 'Portland', 'OR', 45.715, -122.9653, 479],
+  ['KATX', 'Seattle / Langley Hill', 'WA', 48.1947, -122.4958, 151],
+  ['KBUF', 'Buffalo', 'NY', 42.9489, -78.7369, 211],
+  ['KMKX', 'Milwaukee / Sullivan', 'WI', 42.9678, -88.5506, 292],
+  ['KRAX', 'Raleigh / Durham', 'NC', 35.6656, -78.4897, 106],
+  ['KGSP', 'Greenville / Spartanburg', 'SC', 34.8833, -82.22, 287],
+  ['PAHG', 'Anchorage / Kenai', 'AK', 60.7258, -151.3514, 74],
+  ['PHMO', 'Molokai / Honolulu', 'HI', 21.1328, -157.18, 416],
+  ['TJUA', 'San Juan', 'PR', 18.1156, -66.0781, 851],
+];
+
+export const FALLBACK_STATIONS: RadarStation[] = FALLBACK_STATION_TUPLES.map(
+  ([id, name, state, lat, lon, elevationM, isTdwr]) => ({
+    id,
+    name,
+    state,
+    country: 'US',
+    lat,
+    lon,
+    elevationM,
+    stationType: isTdwr ? 'TDWR' : 'WSR-88D',
+  }),
+);
 
 const CACHE_KEY = 'baric:nws-stations-v3';
 const FALLBACK_STATE_BY_ID = new Map(FALLBACK_STATIONS.map((s) => [s.id, s.state]));
@@ -506,6 +98,7 @@ interface NwsStationFeature {
 let stationsPromise: Promise<RadarStation[]> | null = null;
 let stationsLoadedFromRemote = false;
 let stationsRetryAfterMs = 0;
+let activeRadarStations: RadarStation[] = FALLBACK_STATIONS;
 
 function isValidRadarStation(item: unknown): item is RadarStation {
   if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
@@ -608,6 +201,7 @@ export async function loadRadarStations(): Promise<RadarStation[]> {
     const cached = readCachedStations();
     if (cached) {
       stationsLoadedFromRemote = true;
+      activeRadarStations = cached;
       return cached;
     }
 
@@ -630,6 +224,7 @@ export async function loadRadarStations(): Promise<RadarStation[]> {
       if (stations.length > 80) {
         stations.sort((a, b) => a.id.localeCompare(b.id));
         stationsLoadedFromRemote = true;
+        activeRadarStations = stations;
         persistCachedStations(stations);
         return stations;
       }
@@ -642,6 +237,53 @@ export async function loadRadarStations(): Promise<RadarStation[]> {
 
   stationsPromise = task;
   return task;
+}
+
+export interface LocalSuperResMatch {
+  station: RadarStation;
+  distanceKm: number;
+  kind: 'tdwr' | 'wsr88d';
+  resolutionLabel: '150m' | '250m';
+}
+
+const TDWR_SUPER_RES_MAX_KM = 75;
+const WSR_SUPER_RES_MAX_KM = 190;
+
+/**
+ * Selects the highest-resolution local US single-site radar covering `(lat, lon)`:
+ * prefers 150 m FAA TDWR within 75 km, otherwise 250 m WSR-88D Super-Res within 190 km.
+ */
+export function findBestLocalSuperResStation(
+  lat: number,
+  lon: number,
+  stations: RadarStation[] = activeRadarStations,
+): LocalSuperResMatch | null {
+  if (!stations.length || !Number.isFinite(lat) || !Number.isFinite(lon)) return null;
+  let bestTdwr: RadarStation | null = null;
+  let bestTdwrKm = TDWR_SUPER_RES_MAX_KM;
+  let bestWsr: RadarStation | null = null;
+  let bestWsrKm = WSR_SUPER_RES_MAX_KM;
+
+  for (const s of stations) {
+    const d = haversineKm(lat, lon, s.lat, s.lon);
+    if (s.stationType === 'TDWR') {
+      if (d <= bestTdwrKm) {
+        bestTdwrKm = d;
+        bestTdwr = s;
+      }
+    } else if (d <= bestWsrKm) {
+      bestWsrKm = d;
+      bestWsr = s;
+    }
+  }
+
+  if (bestTdwr) {
+    return { station: bestTdwr, distanceKm: bestTdwrKm, kind: 'tdwr', resolutionLabel: '150m' };
+  }
+  if (bestWsr) {
+    return { station: bestWsr, distanceKm: bestWsrKm, kind: 'wsr88d', resolutionLabel: '250m' };
+  }
+  return null;
 }
 
 export function findNearestStation(
