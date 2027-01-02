@@ -1,8 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Route, Ruler, ShieldCheck, Video, X } from 'lucide-react';
 import {
+  fetchNoaaErrTimes,
   fetchRainViewerFrames,
+  needsNoaaErrTimes,
   needsRainViewerManifest,
+  onNoaaErrTimesReady,
   onRainViewerManifestReady,
   resolveUpstreamTasks,
 } from '../providers/registry';
@@ -426,8 +429,16 @@ export default function FallbackRadarMap(props: FallbackRadarMapProps) {
     return () => window.removeEventListener('resize', update);
   }, []);
 
-  // Subscribe to RainViewer manifest updates so 2D Safe Mode immediately paints European/global tiles
-  useEffect(() => onRainViewerManifestReady(() => setRvManifestTick((n) => n + 1)), []);
+  // Subscribe to RainViewer & NOAA ERR manifest updates so 2D Safe Mode immediately paints offshore/global tiles
+  useEffect(() => {
+    const bump = () => setRvManifestTick((n) => n + 1);
+    const offRv = onRainViewerManifestReady(bump);
+    const offErr = onNoaaErrTimesReady(bump);
+    return () => {
+      offRv();
+      offErr();
+    };
+  }, []);
 
   // Report all frames ready & HD quality immediately so TimelineDock Play/Scrubber works smoothly
   useEffect(() => {
@@ -489,14 +500,22 @@ export default function FallbackRadarMap(props: FallbackRadarMapProps) {
     return computeVisibleTiles(center[0], center[1], slippyZ, satTileZ, size.width, size.height);
   }, [overlays.satellite, center, slippyZ, satTileZ, size.width, size.height]);
 
-  // Lazily fetch RainViewer manifest in 2D Safe Mode only when visible tiles are outside US/CA/JP
+  // Lazily fetch RainViewer & NOAA ERR manifests in 2D Safe Mode only when visible tiles need them
   useEffect(() => {
     if (!activeFrame) return;
-    for (const t of radarTiles) {
-      if (needsRainViewerManifest(compositeMode, radarTileZ, t.wx, t.ty, activeFrame.isoTime)) {
-        void fetchRainViewerFrames();
-        break;
-      }
+    if (
+      radarTiles.some((t) =>
+        needsRainViewerManifest(compositeMode, radarTileZ, t.wx, t.ty, activeFrame.isoTime),
+      )
+    ) {
+      void fetchRainViewerFrames();
+    }
+    if (
+      radarTiles.some((t) =>
+        needsNoaaErrTimes(compositeMode, radarTileZ, t.wx, t.ty, activeFrame.isoTime),
+      )
+    ) {
+      void fetchNoaaErrTimes();
     }
   }, [radarTiles, compositeMode, radarTileZ, activeFrame]);
 

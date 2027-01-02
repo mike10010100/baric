@@ -1056,7 +1056,7 @@
 /* Compact Floating REC Pill while capturing (keeps full 3D storm unobstructed) */
 .clip-rec-hud {
   position: fixed;
-  top: 74px;
+  top: calc(74px + env(safe-area-inset-top, 0px));
   left: 50%;
   transform: translateX(-50%);
   z-index: 28;

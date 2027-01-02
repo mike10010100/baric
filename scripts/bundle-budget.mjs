@@ -55,7 +55,7 @@ const LAZY_ONLY_PRELOAD_PREFIXES = [
 
 const FORBIDDEN_IN_ENTRY_JS = [
   { label: 'providers/marine.ts', needle: 'marine-api.open-meteo.com' },
-  { label: 'providers/satellite.ts', needle: 'realearth.ssec.wisc.edu/api/times' },
+  { label: 'providers/satellite.ts', needle: 'G19-ABI-CONUS-geo-color' },
   { label: 'providers/lightning.ts', needle: 'view.eumetsat.int' },
   { label: 'nexrad/nstParser.ts', needle: 'unidata-nexrad-level3' },
   { label: 'providers/stormTracks.ts', needle: 'nexrad_attr.geojson' },

@@ -5,8 +5,10 @@ import {
   buildInitialTimeline,
   fetchHrrrMetadata,
   fetchJmaTargetTimes,
+  fetchNoaaErrTimes,
   fetchRadarTimeline,
   fetchRainViewerFrames,
+  hasNoaaErrTimes,
   hasRainViewerManifest,
   type HrrrRunMeta,
 } from '../providers/registry';
@@ -42,6 +44,9 @@ function triggerSecondaryFeeds(clearCache: boolean, onRefreshAlerts: () => void)
   void fetchJmaTargetTimes(clearCache).catch(() => {});
   if (hasRainViewerManifest()) {
     void fetchRainViewerFrames(clearCache).catch(() => {});
+  }
+  if (hasNoaaErrTimes()) {
+    void fetchNoaaErrTimes(clearCache).catch(() => {});
   }
 }
 

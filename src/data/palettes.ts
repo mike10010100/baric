@@ -573,21 +573,41 @@ const JMA_HRPNS_TABLE: AgencyStop[] = [
   { r: 180, g: 0, b: 104, intensity: 0.98 }, // >= 80 mm/h
 ];
 
-// NOAA CMORPH2 Global 1-Hour Satellite-Merged Precipitation (c2accum1hr via UW-Madison SSEC RealEarth)
-// Exact 10-level ramp verified from live RealEarth tiles (60S-60N global fallback).
-// Suppress the lowest trace/speckle floor (101,222,251) to intensity 0 so open-ocean satellite noise
-// stays clean while genuine organized rain & storm bands render smoothly.
+// NOAA OSPO Enterprise Rain Rate (NOAA-ERR via UW-Madison SSEC RealEarth).
+// Exact live-verified legend ramp (0..75+ mm/hr), Marshall-Palmer Z-R calibrated
+// to match ECCC_RAIN_TABLE so offshore rain blends seamlessly with coastal ground radar.
+const NOAA_ERR_TABLE: AgencyStop[] = [
+  { r: 0, g: 255, b: 255, intensity: 0.0 }, // 0.0 mm/hr trace floor
+  { r: 0, g: 248, b: 255, intensity: 0.0 }, // trace floor (prevents 3D-LUT bin leak on pure cyan)
+  { r: 0, g: 240, b: 255, intensity: 0.14 }, // ~0.3 mm/hr
+  { r: 0, g: 204, b: 255, intensity: 0.24 }, // 1.0 mm/hr
+  { r: 0, g: 128, b: 255, intensity: 0.36 }, // 2.5 mm/hr
+  { r: 0, g: 0, b: 255, intensity: 0.45 }, // 5.0 mm/hr
+  { r: 0, g: 64, b: 128, intensity: 0.49 }, // 7.5 mm/hr
+  { r: 0, g: 128, b: 0, intensity: 0.52 }, // 10.0 mm/hr
+  { r: 128, g: 192, b: 0, intensity: 0.62 }, // 17.5 mm/hr
+  { r: 255, g: 255, b: 0, intensity: 0.68 }, // 25.0 mm/hr
+  { r: 255, g: 128, b: 0, intensity: 0.75 }, // 37.5 mm/hr
+  { r: 255, g: 0, b: 0, intensity: 0.81 }, // 50.0 mm/hr
+  { r: 64, g: 0, b: 128, intensity: 0.9 }, // 75.0 mm/hr
+];
+
+// NOAA CMORPH2 Global 1-Hour Satellite-Merged Precipitation (c2accum1hr via UW-Madison SSEC RealEarth).
+// Exact live-verified legend ramp, Marshall-Palmer Z-R calibrated to match ECCC_RAIN_TABLE.
 const CMORPH2_GLOBAL_TABLE: AgencyStop[] = [
-  { r: 101, g: 222, b: 251, intensity: 0.0 },
-  { r: 72, g: 163, b: 182, intensity: 0.18 },
-  { r: 117, g: 249, b: 87, intensity: 0.34 },
-  { r: 83, g: 181, b: 53, intensity: 0.46 },
-  { r: 255, g: 253, b: 84, intensity: 0.58 },
-  { r: 222, g: 204, b: 68, intensity: 0.67 },
-  { r: 154, g: 121, b: 38, intensity: 0.75 },
-  { r: 147, g: 50, b: 21, intensity: 0.83 },
-  { r: 170, g: 34, b: 23, intensity: 0.91 },
-  { r: 169, g: 50, b: 246, intensity: 0.99 },
+  { r: 101, g: 222, b: 251, intensity: 0.0 }, // < 0.5 mm
+  { r: 72, g: 163, b: 182, intensity: 0.16 }, // 0.5-1 mm
+  { r: 83, g: 181, b: 53, intensity: 0.26 }, // 1-2 mm
+  { r: 117, g: 249, b: 87, intensity: 0.36 }, // 2-4 mm
+  { r: 255, g: 253, b: 84, intensity: 0.44 }, // 4-6 mm
+  { r: 222, g: 204, b: 68, intensity: 0.48 }, // 6-8 mm
+  { r: 154, g: 121, b: 38, intensity: 0.51 }, // 8-10 mm
+  { r: 147, g: 50, b: 21, intensity: 0.56 }, // 10-15 mm
+  { r: 170, g: 34, b: 23, intensity: 0.61 }, // 15-20 mm
+  { r: 234, g: 55, b: 152, intensity: 0.66 }, // 20-25 mm
+  { r: 169, g: 50, b: 246, intensity: 0.7 }, // 25-30 mm
+  { r: 114, g: 35, b: 197, intensity: 0.75 }, // 30-40 mm
+  { r: 67, g: 22, b: 154, intensity: 0.82 }, // >= 40 mm
 ];
 
 export type AgencyDecoderKind =
@@ -597,6 +617,7 @@ export type AgencyDecoderKind =
   | 'nws-bref'
   | 'europe'
   | 'jma-hrpns'
+  | 'noaa-err'
   | 'cmorph2-global'
   | 'rainviewer'
   | 'hrrr-refp'
@@ -610,6 +631,7 @@ export type ScalarDecoderKind =
   | 'nws-bref'
   | 'europe'
   | 'jma-hrpns'
+  | 'noaa-err'
   | 'cmorph2-global';
 
 export type PackedDecoderKind =
@@ -622,6 +644,7 @@ const DECODER_TABLES: Record<ScalarDecoderKind, AgencyStop[]> = {
   'nws-bref': NWS_BREF_TABLE,
   europe: EUROPE_PRECIP_TABLE,
   'jma-hrpns': JMA_HRPNS_TABLE,
+  'noaa-err': NOAA_ERR_TABLE,
   'cmorph2-global': CMORPH2_GLOBAL_TABLE,
 };
 

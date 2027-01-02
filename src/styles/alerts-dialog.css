@@ -24,7 +24,7 @@
 
 .storm-card {
   position: fixed;
-  top: 74px;
+  top: calc(74px + env(safe-area-inset-top, 0px));
   right: 16px;
   width: min(338px, calc(100vw - 32px));
   z-index: 24;
