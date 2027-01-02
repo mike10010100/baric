@@ -978,7 +978,7 @@
   }
 
   .clip-rec-hud {
-    top: 122px;
+    top: calc(122px + env(safe-area-inset-top, 0px));
   }
 
   .clip-mode-btn,

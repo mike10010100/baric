@@ -809,7 +809,7 @@
    ========================================================================== */
 .rhi-picker-bar {
   position: fixed;
-  top: 72px;
+  top: calc(72px + env(safe-area-inset-top, 0px));
   left: 50%;
   transform: translateX(-50%);
   z-index: 24;

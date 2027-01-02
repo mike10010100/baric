@@ -3,7 +3,7 @@
    ========================================================================== */
 .location-drawer {
   position: fixed;
-  top: 72px;
+  top: calc(72px + env(safe-area-inset-top, 0px));
   right: 14px;
   width: min(332px, calc(100vw - 28px));
   max-height: calc(100dvh - 216px);

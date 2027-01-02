@@ -779,6 +779,93 @@ describe('radar registry fetchers, host sanitization, and regional task routing'
     expect(listenerOk).toHaveBeenCalledTimes(1);
   });
 
+  it('fetches NOAA ERR timestamp catalogs with caching, cooldown, deduplication, and nearest-frame URLs', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-29T04:45:00Z'));
+    const mod = await import('../src/providers/registry');
+
+    const atlantic = latLonToTile(4, 35.0, -60.0);
+    const kansas = latLonToTile(6, 39.0, -96.0);
+    expect(mod.hasNoaaErrTimes()).toBe(false);
+    expect(mod.needsNoaaErrTimes('unified', 4, atlantic.x, atlantic.y, '')).toBe(true);
+    expect(mod.needsNoaaErrTimes('unified', 6, kansas.x, kansas.y, '')).toBe(false);
+    expect(mod.needsNoaaErrTimes('us-noaa', 4, atlantic.x, atlantic.y, '')).toBe(false);
+    expect(mod.needsNoaaErrTimes('unified', 13, atlantic.x, atlantic.y, '')).toBe(false);
+    expect(mod.needsNoaaErrTimes('unified', 4, atlantic.x, atlantic.y, 'hrrr:F0060')).toBe(false);
+
+    const readyOk = vi.fn<() => void>();
+    const unsub = mod.onNoaaErrTimesReady(readyOk);
+
+    // 1. HTTP 500 triggers 30s backoff
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(null, { status: 500 }));
+    vi.stubGlobal('fetch', fetchMock);
+    await mod.fetchNoaaErrTimes();
+    expect(mod.hasNoaaErrTimes()).toBe(false);
+    expect(mod.needsNoaaErrTimes('unified', 4, atlantic.x, atlantic.y, '')).toBe(false);
+
+    // 2. Empty/invalid payload keeps catalog empty after backoff expires
+    vi.advanceTimersByTime(31_000);
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ 'NOAA-ERR': ['bad-stamp', 42] }), { status: 200 }),
+    );
+    await mod.fetchNoaaErrTimes();
+    expect(mod.hasNoaaErrTimes()).toBe(false);
+
+    // 3. Valid catalog with concurrent deduplication & unsorted timestamps
+    vi.advanceTimersByTime(31_000);
+    let resolveCatalog!: (r: Response) => void;
+    fetchMock.mockImplementationOnce(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveCatalog = resolve;
+        }),
+    );
+    const p1 = mod.fetchNoaaErrTimes();
+    const p2 = mod.fetchNoaaErrTimes();
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+
+    resolveCatalog(
+      new Response(
+        JSON.stringify({
+          'NOAA-ERR': ['20261229.044000', '20261229.041000', '20261229.043000', 'bad'],
+        }),
+        { status: 200 },
+      ),
+    );
+    await Promise.all([p1, p2]);
+    expect(mod.hasNoaaErrTimes()).toBe(true);
+    expect(readyOk).toHaveBeenCalledTimes(1);
+    expect(mod.needsNoaaErrTimes('unified', 4, atlantic.x, atlantic.y, '')).toBe(false);
+
+    // Live frame picks latest stamp (04:40), historical frame snaps to nearest (04:10)
+    const liveTask = mod
+      .resolveUpstreamTasks('unified', 4, atlantic.x, atlantic.y, '', '', 256, true)
+      .find((t) => t.agency === 'NOAA ERR');
+    expect(liveTask?.url).toContain('/tiles/NOAA-ERR/20261229/044000/4/');
+    expect(liveTask?.excludeMasks).toContain('na-ground');
+
+    const histTask = mod
+      .resolveUpstreamTasks(
+        'unified',
+        4,
+        atlantic.x,
+        atlantic.y,
+        '2026-12-29T04:12:00Z',
+        '',
+        256,
+        true,
+      )
+      .find((t) => t.agency === 'NOAA ERR');
+    expect(histTask?.url).toContain('/tiles/NOAA-ERR/20261229/041000/4/');
+
+    // Cached within 180s -> zero fetches
+    await mod.fetchNoaaErrTimes();
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    unsub();
+  });
+
   it('fetches JMA target times with caching/cooldown and routes tasks across US, CA, EU, JP, AU, HRRR & global modes', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-12-27T06:12:00Z'));
@@ -970,7 +1057,7 @@ describe('radar registry fetchers, host sanitization, and regional task routing'
     expect(mod.describeRadarCoverageAt(35.68, 139.76, 'japan-jma').tier).toBe('ground');
     expect(mod.describeRadarCoverageAt(39.0, -96.0, 'us-noaa').tier).toBe('ground');
     expect(mod.describeRadarCoverageAt(39.0, -96.0, 'us-ptype').tier).toBe('ground');
-    expect(mod.describeRadarCoverageAt(39.0, -96.0, 'europe-beta').agency).toBe('NOAA CMORPH2');
+    expect(mod.describeRadarCoverageAt(39.0, -96.0, 'europe-beta').agency).toBe('NOAA ERR');
   });
 
   it('builds timelines, parses NOAA WMS GetCapabilities & HRRR metadata, and constructs forecast frames', async () => {

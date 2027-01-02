@@ -7,7 +7,6 @@ import {
   precipClassToType,
 } from '../data/palettes';
 import type { CompositeMode, PaletteId, PrecipType } from '../types/radar';
-import { buildTelemetrySampleGrid, mergeUpstreamTaskPixels } from './fieldMerger';
 import {
   PAD_RATIO,
   advectPaddedNowcastField,
@@ -20,7 +19,9 @@ import {
 } from './opticalFlow';
 import { readCachedEchoTopRingForTile, type EchoTopRingSlice } from './lazyCacheRegistry';
 import {
+  fetchNoaaErrTimes,
   fetchRainViewerFrames,
+  needsNoaaErrTimes,
   needsRainViewerManifest,
   resolveUpstreamTasks,
   tileIntersectsHrrr,
@@ -680,29 +681,6 @@ async function recolorCachedField(
   return createImageBitmap(new ImageData(rgba, resPx, resPx));
 }
 
-function clearMainThreadExcludedBounds(
-  ctx: CanvasRenderingContext2D,
-  excludeBounds: Array<{ west: number; south: number; east: number; north: number }>,
-  bbox: [number, number, number, number],
-  resPx: number,
-): void {
-  const [minX, minY, maxX, maxY] = bbox;
-  const spanX = maxX - minX || 1;
-  const spanY = maxY - minY || 1;
-  const shift = 20037508.342789244;
-  for (const b of excludeBounds) {
-    const x0 = Math.max(0, Math.floor((((b.west * shift) / 180 - minX) / spanX) * resPx));
-    const x1 = Math.min(resPx, Math.ceil((((b.east * shift) / 180 - minX) / spanX) * resPx));
-    const nRad = (Math.max(-85, Math.min(85, b.north)) * Math.PI) / 180;
-    const sRad = (Math.max(-85, Math.min(85, b.south)) * Math.PI) / 180;
-    const nY = (Math.log(Math.tan(Math.PI / 4 + nRad / 2)) * shift) / Math.PI;
-    const sY = (Math.log(Math.tan(Math.PI / 4 + sRad / 2)) * shift) / Math.PI;
-    const y0 = Math.max(0, Math.floor(((maxY - nY) / spanY) * resPx));
-    const y1 = Math.min(resPx, Math.ceil(((maxY - sY) / spanY) * resPx));
-    if (x1 > x0 && y1 > y0) ctx.clearRect(x0, y0, x1 - x0, y1 - y0);
-  }
-}
-
 async function fetchMainThreadTaskPixels(
   task: UpstreamTileTask,
   bbox: [number, number, number, number],
@@ -739,10 +717,12 @@ async function fetchMainThreadTaskPixels(
       } else {
         ctx.drawImage(bmp, 0, 0, resPx, resPx);
       }
-      if (task.excludeBounds && task.excludeBounds.length > 0) {
-        clearMainThreadExcludedBounds(ctx, task.excludeBounds, bbox, resPx);
+      const pixels = ctx.getImageData(0, 0, resPx, resPx).data;
+      if (task.excludeMasks && task.excludeMasks.length > 0) {
+        const { applyCoverageExclusionMasks } = await import('./coverageMaskRaster');
+        applyCoverageExclusionMasks(pixels, resPx, bbox, task.excludeMasks);
       }
-      return { pixels: ctx.getImageData(0, 0, resPx, resPx).data, ok: true };
+      return { pixels, ok: true };
     } finally {
       bmp.close();
     }
@@ -797,6 +777,7 @@ async function renderOnMainThread(
     throw new DOMException('Aborted', 'AbortError');
   }
 
+  const { mergeUpstreamTaskPixels } = await import('./fieldMerger');
   const merged = mergeUpstreamTaskPixels(tasks, taskResults, resPx);
   if (!merged.packedField || !merged.telemetry) {
     return { bitmap: null, cacheable: merged.cacheable };
@@ -1040,6 +1021,7 @@ async function runNowcastOnMainThread(
     return { data: await createEmptyBitmap() };
   }
 
+  const { buildTelemetrySampleGrid } = await import('./fieldMerger');
   const telemetry = buildTelemetrySampleGrid(advected, nowRes);
   if (reqGen === cacheGeneration) {
     storeNowcastCacheEntry(fieldKey, wTag, timeIso, z, x, y, nowRes, advected, telemetry);
@@ -1517,8 +1499,13 @@ async function ensureFieldCached(
 
   const promise = (async (): Promise<EnsuredFieldResult | null> => {
     try {
-      if (needsRainViewerManifest(mode, z, x, y, timeIso)) {
-        await fetchRainViewerFrames();
+      const needRv = needsRainViewerManifest(mode, z, x, y, timeIso);
+      const needErr = needsNoaaErrTimes(mode, z, x, y, timeIso);
+      if (needRv || needErr) {
+        await Promise.all([
+          needRv ? fetchRainViewerFrames() : Promise.resolve(),
+          needErr ? fetchNoaaErrTimes() : Promise.resolve(),
+        ]);
         if (sharedSignal.aborted) {
           throw new DOMException('Aborted', 'AbortError');
         }

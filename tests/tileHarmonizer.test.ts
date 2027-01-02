@@ -1094,14 +1094,13 @@ describe('tileHarmonizer', () => {
     );
   });
 
-  it('exercises main-thread fallback sourceCrop, excludeBounds, passthrough, and RainViewer manifest bootstrapping', async () => {
+  it('exercises main-thread fallback sourceCrop, feathered excludeMasks, passthrough, and manifest bootstrapping', async () => {
     // Force main-thread mode by removing OffscreenCanvas
     vi.stubGlobal('OffscreenCanvas', undefined);
     const mod = await import('../src/providers/tileHarmonizer');
     mod.registerBaricTileProtocol();
     const handler = getBaricTileHandler();
 
-    const clearRect = vi.fn<(x: number, y: number, w: number, h: number) => void>();
     const drawImage = vi.fn<(...args: unknown[]) => void>();
     vi.stubGlobal('document', {
       createElement: vi.fn<() => unknown>(() => ({
@@ -1110,22 +1109,25 @@ describe('tileHarmonizer', () => {
         getContext: () => ({
           imageSmoothingEnabled: true,
           drawImage,
-          clearRect,
           getImageData: (_x: number, _y: number, w: number, h: number) => {
             const data = new Uint8ClampedArray(w * h * 4);
-            // Vivid green pixel that decodes to non-zero intensity in cmorph2 / rainviewer
-            data[0] = 0;
-            data[1] = 255;
-            data[2] = 0;
-            data[3] = 255;
+            // Fill entire tile with vivid green that decodes to non-zero intensity in NOAA ERR / RainViewer
+            for (let i = 0; i < data.length; i += 4) {
+              data[i] = 0;
+              data[i + 1] = 255;
+              data[i + 2] = 0;
+              data[i + 3] = 255;
+            }
             return { data };
           },
         }),
       })),
     });
 
+    const requestedUrls: string[] = [];
     const fetchMock = vi.fn<typeof fetch>((input) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      requestedUrls.push(url);
       if (url.includes('weather-maps.json')) {
         return Promise.resolve(
           new Response(
@@ -1135,6 +1137,13 @@ describe('tileHarmonizer', () => {
             }),
             { status: 200 },
           ),
+        );
+      }
+      if (url.includes('api/times')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ 'NOAA-ERR': ['20261229.043000', '20261229.044000'] }), {
+            status: 200,
+          }),
         );
       }
       return Promise.resolve(new Response(new Uint8Array(150), { status: 200 }));
@@ -1151,7 +1160,8 @@ describe('tileHarmonizer', () => {
     // 9-argument drawImage used when sourceCrop is present
     expect(drawImage.mock.calls.some((args) => args.length === 9)).toBe(true);
 
-    // Coarse z=3 tile straddling US + Atlantic has excludeBounds -> calls clearRect!
+    // Coarse z=3 tile straddling US + Atlantic bootstraps NOAA-ERR catalog and applies feathered mask:
+    // NW corner (inland US) is masked to 0 while SE corner (open Atlantic) stays non-zero!
     const atlanticEdge = latLonToTile(3, 35.0, -70.0);
     await handler(
       {
@@ -1159,7 +1169,37 @@ describe('tileHarmonizer', () => {
       },
       new AbortController(),
     );
-    expect(clearRect).toHaveBeenCalled();
+    expect(requestedUrls.some((u) => u.includes('/tiles/NOAA-ERR/20261229/044000/'))).toBe(true);
+    const edgeField = mod.getCachedTileField(
+      'unified',
+      128,
+      '',
+      '',
+      3,
+      atlanticEdge.x,
+      atlanticEdge.y,
+    );
+    expect(edgeField?.empty).toBe(false);
+    // Clear NOAA task only — since our mock returns vivid green for NOAA too, use europe-beta to isolate NOAA-ERR masking!
+    const euAtlantic = await handler(
+      {
+        url: `baric-tile://europe-beta/atmospheric/128/w1/live/now/3/${atlanticEdge.x}/${atlanticEdge.y}`,
+      },
+      new AbortController(),
+    );
+    expect(euAtlantic.data.width).toBe(128);
+    const maskedField = mod.getCachedTileField(
+      'europe-beta',
+      128,
+      '',
+      '',
+      3,
+      atlanticEdge.x,
+      atlanticEdge.y,
+    )?.packedField;
+    expect(maskedField).toBeDefined();
+    expect(maskedField![0]).toBe(0);
+    expect(maskedField![128 * 128 - 1]).toBeGreaterThan(0);
 
     // Passthrough on main thread: success, <80B empty blob, and HTTP 500
     const kansas = latLonToTile(5, 39.0, -96.0);

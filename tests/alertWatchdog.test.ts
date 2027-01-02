@@ -1,4 +1,6 @@
+import { readFileSync } from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { isRunningStandalone } from '../src/hooks/useThemeAndPreferences';
 import {
   clearPointNwsAlertsCache,
   classifyAlertColor,
@@ -1370,6 +1372,17 @@ describe('alertWatchdog — headlines, cooldown dispatch, native notifications &
       isIosNeedsHomescreen: false,
     });
 
+    // iOS fullscreen display-mode PWA -> supported!
+    vi.stubGlobal('window', {
+      matchMedia: (q: string) => ({ matches: q === '(display-mode: fullscreen)' }),
+      PushManager: {},
+      Notification: {},
+    });
+    expect(getBackgroundPushCapability()).toEqual({
+      supported: true,
+      isIosNeedsHomescreen: false,
+    });
+
     // Desktop without PushManager -> unsupported
     vi.stubGlobal('window', {
       matchMedia: () => ({ matches: false }),
@@ -1385,6 +1398,40 @@ describe('alertWatchdog — headlines, cooldown dispatch, native notifications &
       supported: false,
       isIosNeedsHomescreen: false,
     });
+  });
+
+  it('recognizes fullscreen, standalone, and window-controls-overlay display modes and configures manifest for fullscreen', () => {
+    vi.stubGlobal('navigator', { standalone: false });
+    for (const mode of [
+      '(display-mode: fullscreen)',
+      '(display-mode: standalone)',
+      '(display-mode: window-controls-overlay)',
+    ]) {
+      vi.stubGlobal('window', {
+        matchMedia: (q: string) => ({ matches: q === mode }),
+      });
+      expect(isRunningStandalone()).toBe(true);
+    }
+
+    vi.stubGlobal('window', {
+      matchMedia: () => ({ matches: false }),
+    });
+    expect(isRunningStandalone()).toBe(false);
+
+    vi.stubGlobal('navigator', { standalone: true });
+    expect(isRunningStandalone()).toBe(true);
+
+    const manifest = JSON.parse(readFileSync('public/manifest.webmanifest', 'utf8')) as {
+      display: string;
+      display_override: string[];
+    };
+    expect(manifest.display).toBe('fullscreen');
+    expect(manifest.display_override).toEqual([
+      'window-controls-overlay',
+      'fullscreen',
+      'standalone',
+      'minimal-ui',
+    ]);
   });
 
   it('subscribes, rotates VAPID keys, syncs, tests, and unsubscribes encrypted Web Push cleanly', async () => {

@@ -563,6 +563,8 @@ export function getBackgroundPushCapability(): BackgroundPushCapability {
     (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
   const standalone =
     window.matchMedia?.('(display-mode: standalone)').matches ||
+    window.matchMedia?.('(display-mode: fullscreen)').matches ||
+    window.matchMedia?.('(display-mode: window-controls-overlay)').matches ||
     (navigator as Navigator & { standalone?: boolean }).standalone === true;
 
   if (isIos && !standalone) {

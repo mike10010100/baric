@@ -22,9 +22,10 @@ interface BeforeInstallPromptEvent extends Event {
   userChoice: Promise<{ outcome: 'accepted' | 'dismissed'; platform: string }>;
 }
 
-function isRunningStandalone(): boolean {
+export function isRunningStandalone(): boolean {
   return (
     window.matchMedia?.('(display-mode: standalone)').matches ||
+    window.matchMedia?.('(display-mode: fullscreen)').matches ||
     window.matchMedia?.('(display-mode: window-controls-overlay)').matches ||
     Boolean((navigator as Navigator & { standalone?: boolean }).standalone)
   );
@@ -142,16 +143,20 @@ export function useThemeAndPreferences(initialBasemap?: BasemapStyle) {
       setInstallPromptEvent(null);
       setIsStandalonePwa(true);
     };
-    const standaloneMq = window.matchMedia?.('(display-mode: standalone)');
+    const displayModeQueries = [
+      window.matchMedia?.('(display-mode: standalone)'),
+      window.matchMedia?.('(display-mode: fullscreen)'),
+      window.matchMedia?.('(display-mode: window-controls-overlay)'),
+    ].filter((mq): mq is MediaQueryList => Boolean(mq));
     const onDisplayModeChange = () => setIsStandalonePwa(isRunningStandalone());
 
     window.addEventListener('beforeinstallprompt', onBeforeInstall);
     window.addEventListener('appinstalled', onInstalled);
-    standaloneMq?.addEventListener('change', onDisplayModeChange);
+    for (const mq of displayModeQueries) mq.addEventListener('change', onDisplayModeChange);
     return () => {
       window.removeEventListener('beforeinstallprompt', onBeforeInstall);
       window.removeEventListener('appinstalled', onInstalled);
-      standaloneMq?.removeEventListener('change', onDisplayModeChange);
+      for (const mq of displayModeQueries) mq.removeEventListener('change', onDisplayModeChange);
     };
   }, []);
 

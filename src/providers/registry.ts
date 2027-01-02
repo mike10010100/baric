@@ -1,6 +1,13 @@
 import type { AgencyDecoderKind } from '../data/palettes';
 import type { CompositeMode, TimelineFrame } from '../types/radar';
 import { fetchWithTimeout, safeParseJson } from '../utils/fetchWithTimeout';
+import {
+  boundsIntersectsCoverageMask,
+  pointInCanadaClip,
+  pointInCoverageMask,
+  rectFullyInsideCoverageMask,
+  type CoverageMaskId,
+} from './coverageMasks';
 
 export interface GeoBounds {
   west: number;
@@ -23,10 +30,10 @@ export interface UpstreamTileTask {
   isFallback?: boolean;
   /** Explicit multi-tier merge priority: 0 = primary agency, 1 = regional community radar fill, 2 = global satellite fallback */
   fillTier?: 0 | 1 | 2;
-  /** Optional normalized [0..1] crop rect when overzooming a capped-maxzoom parent tile (e.g., RainViewer, JMA, or CMORPH2) */
+  /** Optional normalized [0..1] crop rect when overzooming a capped-maxzoom parent tile (e.g., RainViewer, JMA, or NOAA ERR) */
   sourceCrop?: { sx: number; sy: number; sw: number; sh: number };
-  /** Geographic boxes masked out of fallback/regional tiles so direct national ground radar stays crisp with zero satellite bleed */
-  excludeBounds?: GeoBounds[];
+  /** Soft-feathered ground-radar polygons masked out of fallback/regional tiles so inland radar stays crisp with smooth offshore handoff */
+  excludeMasks?: CoverageMaskId[];
   passthrough?: boolean;
   clipToCanada?: boolean;
 }
@@ -151,12 +158,12 @@ export const RADAR_PROVIDERS: RadarProviderInfo[] = [
     status: 'live',
   },
   {
-    id: 'cmorph2-global',
-    name: 'Global Satellite-Merged Precip (CMORPH2)',
-    agency: 'NOAA CPC · UW-Madison SSEC RealEarth',
+    id: 'noaa-err-global',
+    name: 'Global Animated Satellite Rain Rate (NOAA ERR)',
+    agency: 'NOAA OSPO · UW-Madison SSEC RealEarth',
     region: 'Global 60°S–60°N Fallback',
     bounds: { west: -180.0, south: -60.0, east: 180.0, north: 60.0 },
-    resolution: '8 km · 1 hr Global',
+    resolution: '4–8 km · 10 min Global',
     status: 'live',
   },
 ];
@@ -230,25 +237,83 @@ function computeOverzoomTile(
   };
 }
 
+function notifyManifestListeners(listeners: ReadonlySet<() => void>): void {
+  for (const fn of listeners) {
+    try {
+      fn();
+    } catch {
+      // Isolate listener errors
+    }
+  }
+}
+
+async function fetchAndParseManifest<T>(
+  url: string,
+  parse: (json: unknown) => T | null,
+): Promise<T | null> {
+  try {
+    const res = await fetchWithTimeout(url, { mode: 'cors' }, 5_000);
+    if (!res.ok) return null;
+    return parse(await safeParseJson(res));
+  } catch {
+    return null;
+  }
+}
+
+function createManifestLoader<T>(url: string, parse: (json: unknown) => T | null) {
+  let data: T | null = null;
+  let fetchedAtMs = 0;
+  let failedUntilMs = 0;
+  let inflight: Promise<void> | null = null;
+  const listeners = new Set<() => void>();
+
+  const load = (force = false): Promise<void> => {
+    const now = Date.now();
+    if (!force && data !== null && now - fetchedAtMs < 180_000) return Promise.resolve();
+    if (!force && now < failedUntilMs) return Promise.resolve();
+    if (inflight) return inflight;
+    inflight = fetchAndParseManifest(url, parse)
+      .then((parsed) => {
+        if (parsed === null) {
+          failedUntilMs = Date.now() + 30_000;
+          return;
+        }
+        data = parsed;
+        fetchedAtMs = Date.now();
+        failedUntilMs = 0;
+        notifyManifestListeners(listeners);
+      })
+      .finally(() => {
+        inflight = null;
+      });
+    return inflight;
+  };
+
+  return {
+    getData: () => data,
+    hasData: () => data !== null,
+    canFetchNow: () => {
+      const now = Date.now();
+      return !(data !== null && now - fetchedAtMs < 180_000) && now >= failedUntilMs;
+    },
+    onReady: (listener: () => void) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    fetch: load,
+  };
+}
+
 interface RainViewerFrameEntry {
   timeMs: number;
   path: string;
 }
 
-let rvHostCache = 'https://tilecache.rainviewer.com';
-let rvPastCache: RainViewerFrameEntry[] = [];
-let rvManifestFetchedAtMs = 0;
-let rvManifestFailedUntilMs = 0;
-let rvManifestInflight: Promise<void> | null = null;
-const rvManifestListeners = new Set<() => void>();
-
-export function hasRainViewerManifest(): boolean {
-  return rvPastCache.length > 0;
-}
-
-export function onRainViewerManifestReady(listener: () => void): () => void {
-  rvManifestListeners.add(listener);
-  return () => rvManifestListeners.delete(listener);
+interface RainViewerManifest {
+  host: string;
+  past: RainViewerFrameEntry[];
 }
 
 function sanitizeRainViewerHost(raw: unknown): string {
@@ -267,94 +332,138 @@ function sanitizeRainViewerHost(raw: unknown): string {
   return 'https://tilecache.rainviewer.com';
 }
 
+function parseRainViewerManifest(json: unknown): RainViewerManifest | null {
+  if (!json || typeof json !== 'object') return null;
+  const payload = json as {
+    host?: unknown;
+    radar?: { past?: Array<{ time?: unknown; path?: unknown }> };
+  };
+  const rawPast = Array.isArray(payload.radar?.past) ? payload.radar.past : [];
+  const past: RainViewerFrameEntry[] = [];
+  for (const item of rawPast) {
+    if (
+      !item ||
+      typeof item !== 'object' ||
+      typeof item.time !== 'number' ||
+      !Number.isFinite(item.time) ||
+      typeof item.path !== 'string' ||
+      !item.path.startsWith('/')
+    ) {
+      continue;
+    }
+    past.push({ timeMs: item.time * 1000, path: item.path });
+  }
+  if (past.length === 0) return null;
+  past.sort((a, b) => a.timeMs - b.timeMs);
+  return { host: sanitizeRainViewerHost(payload.host), past };
+}
+
+const rvManifestLoader = createManifestLoader(
+  'https://api.rainviewer.com/public/weather-maps.json',
+  parseRainViewerManifest,
+);
+
+export function hasRainViewerManifest(): boolean {
+  return rvManifestLoader.hasData();
+}
+
+export function onRainViewerManifestReady(listener: () => void): () => void {
+  return rvManifestLoader.onReady(listener);
+}
+
 /**
  * Lazily fetches RainViewer's free public ground-radar manifest (`weather-maps.json`, CORS: *, ~1.5 KB).
  * Only called when the user pans into Europe or other regions outside direct US/CA/Japan government feeds.
  */
 export function fetchRainViewerFrames(force = false): Promise<void> {
-  const now = Date.now();
-  if (!force && rvPastCache.length > 0 && now - rvManifestFetchedAtMs < 180_000) {
-    return Promise.resolve();
-  }
-  if (!force && now < rvManifestFailedUntilMs) {
-    return Promise.resolve();
-  }
-  if (rvManifestInflight) return rvManifestInflight;
-  rvManifestInflight = (async () => {
-    try {
-      const res = await fetchWithTimeout(
-        'https://api.rainviewer.com/public/weather-maps.json',
-        { mode: 'cors' },
-        5_000,
-      );
-      if (!res.ok) {
-        rvManifestFailedUntilMs = Date.now() + 30_000;
-        return;
-      }
-      const json = await safeParseJson<{
-        host?: unknown;
-        radar?: { past?: Array<{ time?: unknown; path?: unknown }> };
-      }>(res);
-      const validHost = sanitizeRainViewerHost(json?.host);
-      const rawPast = Array.isArray(json?.radar?.past) ? json.radar.past : [];
-      const parsed: RainViewerFrameEntry[] = [];
-      for (const item of rawPast) {
-        if (
-          !item ||
-          typeof item !== 'object' ||
-          typeof item.time !== 'number' ||
-          !Number.isFinite(item.time) ||
-          typeof item.path !== 'string' ||
-          !item.path.startsWith('/')
-        ) {
-          continue;
-        }
-        parsed.push({ timeMs: item.time * 1000, path: item.path });
-      }
-      if (parsed.length > 0) {
-        parsed.sort((a, b) => a.timeMs - b.timeMs);
-        rvHostCache = validHost;
-        rvPastCache = parsed;
-        rvManifestFetchedAtMs = Date.now();
-        rvManifestFailedUntilMs = 0;
-        for (const fn of rvManifestListeners) {
-          try {
-            fn();
-          } catch {
-            // Isolate listener errors
-          }
-        }
-      } else {
-        rvManifestFailedUntilMs = Date.now() + 30_000;
-      }
-    } catch {
-      rvManifestFailedUntilMs = Date.now() + 30_000;
-    } finally {
-      rvManifestInflight = null;
+  return rvManifestLoader.fetch(force);
+}
+
+function findNearestByMs<T extends { ms: number }>(
+  list: readonly T[],
+  timeIso: string,
+  pickLatestWhenInvalid: boolean,
+): T | null {
+  if (list.length === 0) return null;
+  const targetMs = timeIso ? Date.parse(timeIso.split('/')[0]) : NaN;
+  const fallback = pickLatestWhenInvalid ? list[list.length - 1] : list[0];
+  if (!Number.isFinite(targetMs)) return fallback;
+  let best = fallback;
+  let bestDiff = Math.abs(best.ms - targetMs);
+  for (let i = 0; i < list.length; i++) {
+    const diff = Math.abs(list[i].ms - targetMs);
+    if (diff < bestDiff) {
+      best = list[i];
+      bestDiff = diff;
     }
-  })();
-  return rvManifestInflight;
+  }
+  return best;
 }
 
 function resolveRainViewerFrame(
   timeIso: string,
 ): { host: string; path: string; timeMs: number } | null {
-  if (rvPastCache.length === 0) return null;
-  const targetMs = timeIso ? Date.parse(timeIso.split('/')[0]) : NaN;
-  if (!Number.isFinite(targetMs)) {
-    const latest = rvPastCache[rvPastCache.length - 1];
-    return { host: rvHostCache, path: latest.path, timeMs: latest.timeMs };
+  const manifest = rvManifestLoader.getData();
+  if (!manifest || manifest.past.length === 0) return null;
+  const entries = manifest.past.map((e) => ({ ms: e.timeMs, path: e.path }));
+  const best = findNearestByMs(entries, timeIso, true);
+  return best ? { host: manifest.host, path: best.path, timeMs: best.ms } : null;
+}
+
+interface NoaaErrTimeEntry {
+  stamp: string;
+  ms: number;
+}
+
+function parseRealEarthTimeStamp(raw: unknown): NoaaErrTimeEntry | null {
+  if (typeof raw !== 'string') return null;
+  const m = /^(\d{4})(\d{2})(\d{2})\.(\d{2})(\d{2})(\d{2})$/.exec(raw);
+  if (!m) return null;
+  const ms = Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]);
+  if (!Number.isFinite(ms)) return null;
+  return { stamp: `${m[1]}${m[2]}${m[3]}/${m[4]}${m[5]}${m[6]}`, ms };
+}
+
+function parseNoaaErrTimes(json: unknown): NoaaErrTimeEntry[] | null {
+  if (!json || typeof json !== 'object') return null;
+  const rawList = (json as Record<string, unknown>)['NOAA-ERR'];
+  if (!Array.isArray(rawList) || rawList.length === 0) return null;
+  const parsed: NoaaErrTimeEntry[] = [];
+  for (const raw of rawList.slice(-24)) {
+    const entry = parseRealEarthTimeStamp(raw);
+    if (entry) parsed.push(entry);
   }
-  let best = rvPastCache[rvPastCache.length - 1];
-  let bestDiff = Math.abs(best.timeMs - targetMs);
-  for (let i = rvPastCache.length - 2; i >= 0; i--) {
-    const diff = Math.abs(rvPastCache[i].timeMs - targetMs);
-    if (diff < bestDiff) {
-      best = rvPastCache[i];
-      bestDiff = diff;
-    }
-  }
-  return { host: rvHostCache, path: best.path, timeMs: best.timeMs };
+  if (parsed.length === 0) return null;
+  parsed.sort((a, b) => a.ms - b.ms);
+  return parsed;
+}
+
+const noaaErrLoader = createManifestLoader(
+  'https://realearth.ssec.wisc.edu/api/times?products=NOAA-ERR',
+  parseNoaaErrTimes,
+);
+
+export function hasNoaaErrTimes(): boolean {
+  return noaaErrLoader.hasData();
+}
+
+export function onNoaaErrTimesReady(listener: () => void): () => void {
+  return noaaErrLoader.onReady(listener);
+}
+
+/**
+ * Lazily fetches NOAA OSPO Enterprise Rain Rate (`NOAA-ERR`) 10-minute timestamp catalog
+ * from UW-Madison SSEC RealEarth so offshore/global precipitation animates with the timeline.
+ */
+export function fetchNoaaErrTimes(force = false): Promise<void> {
+  return noaaErrLoader.fetch(force);
+}
+
+function resolveNoaaErrStamp(timeIso: string): string | null {
+  const list = noaaErrLoader.getData();
+  if (!list || list.length === 0) return null;
+  const best = findNearestByMs(list, timeIso, true);
+  return best ? best.stamp : null;
 }
 
 interface JmaTimeEntry {
@@ -362,11 +471,6 @@ interface JmaTimeEntry {
   validtime: string;
   ms: number;
 }
-
-let jmaTimesCache: JmaTimeEntry[] = [];
-let jmaManifestFetchedAtMs = 0;
-let jmaManifestFailedUntilMs = 0;
-let jmaManifestInflight: Promise<void> | null = null;
 
 function padTwo(n: number): string {
   return String(n).padStart(2, '0');
@@ -388,84 +492,47 @@ function parseJmaStamp(stamp: string): number {
   return Date.parse(iso);
 }
 
+function parseJmaTimes(json: unknown): JmaTimeEntry[] | null {
+  if (!Array.isArray(json)) return null;
+  const parsed: JmaTimeEntry[] = [];
+  for (const item of json as Array<{ basetime?: string; validtime?: string }>) {
+    if (
+      !item ||
+      typeof item !== 'object' ||
+      typeof item.basetime !== 'string' ||
+      typeof item.validtime !== 'string'
+    ) {
+      continue;
+    }
+    const ms = parseJmaStamp(item.validtime);
+    if (!Number.isFinite(ms)) continue;
+    parsed.push({ basetime: item.basetime, validtime: item.validtime, ms });
+  }
+  if (parsed.length === 0) return null;
+  parsed.sort((a, b) => b.ms - a.ms);
+  return parsed;
+}
+
+const jmaManifestLoader = createManifestLoader(
+  'https://www.jma.go.jp/bosai/jmatile/data/nowc/targetTimes_N1.json',
+  parseJmaTimes,
+);
+
 /**
  * Fetches live Japan Meteorological Agency (JMA) 5-minute High-Resolution Precipitation Nowcast
  * manifest (`Access-Control-Allow-Origin: *`, 37 historical 5-min timestamps spanning 3 hours).
  */
 export function fetchJmaTargetTimes(force = false): Promise<void> {
-  const now = Date.now();
-  if (!force && jmaTimesCache.length > 0 && now - jmaManifestFetchedAtMs < 180_000) {
-    return Promise.resolve();
-  }
-  if (!force && now < jmaManifestFailedUntilMs) {
-    return Promise.resolve();
-  }
-  if (jmaManifestInflight) return jmaManifestInflight;
-  jmaManifestInflight = (async () => {
-    try {
-      const res = await fetchWithTimeout(
-        'https://www.jma.go.jp/bosai/jmatile/data/nowc/targetTimes_N1.json',
-        { mode: 'cors' },
-        5_000,
-      );
-      if (!res.ok) {
-        jmaManifestFailedUntilMs = Date.now() + 30_000;
-        return;
-      }
-      const list = await safeParseJson<Array<{ basetime?: string; validtime?: string }>>(res);
-      if (!Array.isArray(list)) {
-        jmaManifestFailedUntilMs = Date.now() + 30_000;
-        return;
-      }
-      const parsed: JmaTimeEntry[] = [];
-      for (const item of list) {
-        if (
-          !item ||
-          typeof item !== 'object' ||
-          typeof item.basetime !== 'string' ||
-          typeof item.validtime !== 'string'
-        ) {
-          continue;
-        }
-        const ms = parseJmaStamp(item.validtime);
-        if (!Number.isFinite(ms)) continue;
-        parsed.push({ basetime: item.basetime, validtime: item.validtime, ms });
-      }
-      if (parsed.length > 0) {
-        parsed.sort((a, b) => b.ms - a.ms);
-        jmaTimesCache = parsed;
-        jmaManifestFetchedAtMs = Date.now();
-        jmaManifestFailedUntilMs = 0;
-      } else {
-        jmaManifestFailedUntilMs = Date.now() + 30_000;
-      }
-    } catch {
-      // Graceful fallback to deterministic 5-min UTC snapping with polite backoff
-      jmaManifestFailedUntilMs = Date.now() + 30_000;
-    } finally {
-      jmaManifestInflight = null;
-    }
-  })();
-  return jmaManifestInflight;
+  return jmaManifestLoader.fetch(force);
 }
 
 function resolveJmaStamp(timeIso: string): { basetime: string; validtime: string } {
-  const targetMs = timeIso ? Date.parse(timeIso.split('/')[0]) : NaN;
-  if (jmaTimesCache.length > 0) {
-    if (!Number.isFinite(targetMs)) {
-      return { basetime: jmaTimesCache[0].basetime, validtime: jmaTimesCache[0].validtime };
-    }
-    let best = jmaTimesCache[0];
-    let bestDiff = Math.abs(best.ms - targetMs);
-    for (let i = 1; i < jmaTimesCache.length; i++) {
-      const diff = Math.abs(jmaTimesCache[i].ms - targetMs);
-      if (diff < bestDiff) {
-        best = jmaTimesCache[i];
-        bestDiff = diff;
-      }
-    }
-    return { basetime: best.basetime, validtime: best.validtime };
+  const list = jmaManifestLoader.getData();
+  if (list && list.length > 0) {
+    const best = findNearestByMs(list, timeIso, false);
+    if (best) return { basetime: best.basetime, validtime: best.validtime };
   }
+  const targetMs = timeIso ? Date.parse(timeIso.split('/')[0]) : NaN;
   // Deterministic 5-min fallback before manifest resolves (5-min safety lag behind UTC clock)
   const stepMs = 5 * 60 * 1000;
   const fallbackMs = Number.isFinite(targetMs)
@@ -511,9 +578,6 @@ const BOUNDS = {
   knmi: { west: 0.0, south: 49.0, east: 10.5, north: 55.8 },
   fmi: { west: 17.0, south: 58.0, east: 34.0, north: 71.0 },
   fmiCore: { west: 21.0, south: 60.2, east: 29.5, north: 68.0 },
-  europeGroundRadar: { west: -12.0, south: 35.0, east: 38.0, north: 71.5 },
-  australiaGroundRadar: { west: 112.0, south: -44.0, east: 155.0, north: -10.0 },
-  koreaGroundRadar: { west: 124.5, south: 33.0, east: 130.5, north: 38.8 },
   jma: { west: 118.0, south: 20.0, east: 150.0, north: 48.0 },
   globalCmorph: { west: -180.0, south: -60.0, east: 180.0, north: 60.0 },
 };
@@ -540,48 +604,46 @@ function tileCanHaveRainViewer(geo: GeoBounds): boolean {
   return false;
 }
 
-const DIRECT_NATIONAL_BOXES: GeoBounds[] = [
-  BOUNDS.usConus,
-  BOUNDS.alaska,
-  BOUNDS.hawaii,
-  BOUNDS.carib,
-  BOUNDS.canadaOnly,
+const DIRECT_NATIONAL_MASKS: readonly CoverageMaskId[] = [
+  'na-ground',
+  'alaska-ground',
+  'hawaii-ground',
+  'carib-ground',
 ];
 
-const CRISP_GROUND_RADAR_BOXES: GeoBounds[] = [
-  BOUNDS.usConus,
-  BOUNDS.alaska,
-  BOUNDS.hawaii,
-  BOUNDS.carib,
-  BOUNDS.canadaOnly,
-  BOUNDS.europeGroundRadar,
-  BOUNDS.australiaGroundRadar,
-  BOUNDS.koreaGroundRadar,
+const CRISP_GROUND_RADAR_MASKS: readonly CoverageMaskId[] = [
+  ...DIRECT_NATIONAL_MASKS,
+  'europe-ground',
+  'australia-ground',
+  'korea-ground',
 ];
 
-function isFullyInsideAny(geo: GeoBounds, boxes: GeoBounds[]): boolean {
-  for (let i = 0; i < boxes.length; i++) {
-    if (contains(boxes[i], geo)) return true;
+function isFullyInsideAnyMask(geo: GeoBounds, masks: readonly CoverageMaskId[]): boolean {
+  for (let i = 0; i < masks.length; i++) {
+    if (rectFullyInsideCoverageMask(geo, masks[i])) return true;
   }
   return false;
 }
 
-function collectIntersectingBoxes(geo: GeoBounds, boxes: GeoBounds[]): GeoBounds[] {
-  const out: GeoBounds[] = [];
-  for (let i = 0; i < boxes.length; i++) {
-    if (intersects(geo, boxes[i])) out.push(boxes[i]);
+function collectIntersectingMasks(
+  geo: GeoBounds,
+  masks: readonly CoverageMaskId[],
+): CoverageMaskId[] {
+  const out: CoverageMaskId[] = [];
+  for (let i = 0; i < masks.length; i++) {
+    if (boundsIntersectsCoverageMask(geo, masks[i])) out.push(masks[i]);
   }
   return out;
 }
 
 function isFullyInsideDirectNationalDomain(geo: GeoBounds, z: number): boolean {
-  if (isFullyInsideAny(geo, DIRECT_NATIONAL_BOXES)) return true;
-  return z >= 4 && contains(BOUNDS.jma, geo);
+  if (isFullyInsideAnyMask(geo, DIRECT_NATIONAL_MASKS)) return true;
+  return z >= 4 && rectFullyInsideCoverageMask(geo, 'jma-ground');
 }
 
 function isFullyInsideCrispGroundDomain(geo: GeoBounds, z: number): boolean {
-  if (isFullyInsideAny(geo, CRISP_GROUND_RADAR_BOXES)) return true;
-  return z >= 4 && contains(BOUNDS.jma, geo);
+  if (isFullyInsideAnyMask(geo, CRISP_GROUND_RADAR_MASKS)) return true;
+  return z >= 4 && rectFullyInsideCoverageMask(geo, 'jma-ground');
 }
 
 function isInsideDirectEuroCore(geo: GeoBounds): boolean {
@@ -608,6 +670,16 @@ function buildJmaTask(z: number, x: number, y: number, timeIso: string): Upstrea
   };
 }
 
+function isGlobalFallbackMode(mode: CompositeMode, z: number, maxZ: number, timeIso: string) {
+  return (
+    (mode === 'unified' || mode === 'europe-beta') &&
+    z >= 0 &&
+    z <= maxZ &&
+    !timeIso.startsWith('hrrr:') &&
+    !timeIso.startsWith('nowcast:')
+  );
+}
+
 /**
  * Returns true when this tile will interleave RainViewer pan-European / global ground radar
  * and the cached RainViewer manifest is missing or stale (zero RainViewer requests when zoomed inside US/CA/JP!).
@@ -619,15 +691,27 @@ export function needsRainViewerManifest(
   y: number,
   timeIso: string,
 ): boolean {
-  if (mode !== 'unified' && mode !== 'europe-beta') return false;
-  if (z < 0 || z > 13) return false;
-  if (timeIso.startsWith('hrrr:') || timeIso.startsWith('nowcast:')) return false;
-  const now = Date.now();
-  if (rvPastCache.length > 0 && now - rvManifestFetchedAtMs < 180_000) return false;
-  if (now < rvManifestFailedUntilMs) return false;
+  if (!isGlobalFallbackMode(mode, z, 13, timeIso) || !rvManifestLoader.canFetchNow()) return false;
   const geo = tileToGeoBounds(z, x, y);
   if (isFullyInsideDirectNationalDomain(geo, z) || isInsideDirectEuroCore(geo)) return false;
   return tileCanHaveRainViewer(geo);
+}
+
+/**
+ * Returns true when this tile will include animated `NOAA-ERR` satellite rain-rate fallback
+ * and the timestamp catalog is missing or stale (zero requests inside crisp ground-radar interiors!).
+ */
+export function needsNoaaErrTimes(
+  mode: CompositeMode,
+  z: number,
+  x: number,
+  y: number,
+  timeIso: string,
+): boolean {
+  if (!isGlobalFallbackMode(mode, z, 12, timeIso) || !noaaErrLoader.canFetchNow()) return false;
+  const geo = tileToGeoBounds(z, x, y);
+  if (!intersects(geo, BOUNDS.globalCmorph)) return false;
+  return !isFullyInsideCrispGroundDomain(geo, z);
 }
 
 function appendRainViewerTask(
@@ -651,8 +735,8 @@ function appendRainViewerTask(
   const rvSize = z > 7 || resPx >= 512 ? 512 : 256;
   const snowFlag = winterPrecip ? 1 : 0;
   const hasPrimary = tasks.length > 0;
-  const excluded = collectIntersectingBoxes(geo, DIRECT_NATIONAL_BOXES);
-  if (z >= 4 && intersects(geo, BOUNDS.jma)) excluded.push(BOUNDS.jma);
+  const excludedMasks = collectIntersectingMasks(geo, DIRECT_NATIONAL_MASKS);
+  if (z >= 4 && boundsIntersectsCoverageMask(geo, 'jma-ground')) excludedMasks.push('jma-ground');
 
   tasks.push({
     id: `rainviewer-${rvFrame.timeMs}`,
@@ -663,7 +747,7 @@ function appendRainViewerTask(
     fillTier: hasPrimary ? 1 : 0,
     isFallback: hasPrimary,
     sourceCrop: oz.sourceCrop,
-    excludeBounds: excluded.length > 0 ? excluded : undefined,
+    excludeMasks: excludedMasks.length > 0 ? excludedMasks : undefined,
   });
   return true;
 }
@@ -680,33 +764,38 @@ function appendRainViewerAndGlobalTasks(
 ): void {
   const addedRv = appendRainViewerTask(tasks, geo, z, x, y, timeIso, resPx, winterPrecip);
 
-  // Tier 2: Global Satellite-Merged Precipitation Fallback (NOAA CMORPH2 via UW-Madison SSEC RealEarth).
-  // Skipped only when a tile lies 100% inside a crisp continental ground-radar domain; on coarse or
-  // coastal tiles, `excludeBounds` masks out active ground-radar regions so dry cities never get blurry
-  // 1-hour satellite bleed while oceans, South America, Africa, and Asia stay visible at EVERY zoom!
+  // Tier 2: Global 10-minute animated satellite rain rate fallback (NOAA OSPO ERR via UW SSEC RealEarth).
+  // Skipped only when a tile lies 100% inside a crisp ground-radar coverage polygon; coastal and
+  // coarse tiles apply soft-feathered polygon exclusion masks so inland cities stay crisp while
+  // offshore storms transition smoothly across the radar horizon with zero rectangular walls.
   if (z > 12 || !intersects(geo, BOUNDS.globalCmorph)) return;
   const fullyInCrispGround = isFullyInsideCrispGroundDomain(geo, z);
-  const hasGroundRadar = tasks.length > 0 || addedRv || contains(BOUNDS.canadaOnly, geo);
+  const hasGroundRadar =
+    tasks.length > 0 || addedRv || rectFullyInsideCoverageMask(geo, 'na-ground');
   if (fullyInCrispGround && hasGroundRadar) return;
 
-  const excluded = collectIntersectingBoxes(geo, DIRECT_NATIONAL_BOXES);
-  if (z >= 4 && intersects(geo, BOUNDS.jma)) excluded.push(BOUNDS.jma);
+  const excludedMasks = collectIntersectingMasks(geo, DIRECT_NATIONAL_MASKS);
+  if (z >= 4 && boundsIntersectsCoverageMask(geo, 'jma-ground')) excludedMasks.push('jma-ground');
   if (addedRv) {
-    if (intersects(geo, BOUNDS.europeGroundRadar)) excluded.push(BOUNDS.europeGroundRadar);
-    if (intersects(geo, BOUNDS.australiaGroundRadar)) excluded.push(BOUNDS.australiaGroundRadar);
-    if (intersects(geo, BOUNDS.koreaGroundRadar)) excluded.push(BOUNDS.koreaGroundRadar);
+    for (const m of ['europe-ground', 'australia-ground', 'korea-ground'] as const) {
+      if (boundsIntersectsCoverageMask(geo, m)) excludedMasks.push(m);
+    }
   }
 
   const oz = computeOverzoomTile(z, x, y, 7);
+  const stamp = resolveNoaaErrStamp(timeIso);
+  const errUrl = stamp
+    ? `https://realearth.ssec.wisc.edu/tiles/NOAA-ERR/${stamp}/${oz.tz}/${oz.tx}/${oz.ty}.png`
+    : `https://realearth.ssec.wisc.edu/tiles/NOAA-ERR/${oz.tz}/${oz.tx}/${oz.ty}.png`;
   tasks.push({
-    id: 'cmorph2-global',
-    agency: 'NOAA CMORPH2',
-    url: `https://realearth.ssec.wisc.edu/tiles/c2accum1hr/${oz.tz}/${oz.tx}/${oz.ty}.png`,
-    decoder: 'cmorph2-global',
+    id: stamp ? `noaa-err-${stamp}` : 'noaa-err-global',
+    agency: 'NOAA ERR',
+    url: errUrl,
+    decoder: 'noaa-err',
     fillTier: 2,
     isFallback: true,
     sourceCrop: oz.sourceCrop,
-    excludeBounds: excluded.length > 0 ? excluded : undefined,
+    excludeMasks: excludedMasks.length > 0 ? excludedMasks : undefined,
   });
 }
 
@@ -718,6 +807,19 @@ export interface RadarCoverageSummary {
 
 function pointInBounds(lat: number, lon: number, b: GeoBounds): boolean {
   return lon >= b.west && lon <= b.east && lat >= b.south && lat <= b.north;
+}
+
+function isInUsNoaaCoverage(lat: number, lon: number): boolean {
+  return (
+    (pointInCoverageMask(lat, lon, 'na-ground') && !pointInCanadaClip(lat, lon)) ||
+    pointInCoverageMask(lat, lon, 'alaska-ground') ||
+    pointInCoverageMask(lat, lon, 'hawaii-ground') ||
+    pointInCoverageMask(lat, lon, 'carib-ground')
+  );
+}
+
+function isInCanadaCoverage(lat: number, lon: number): boolean {
+  return pointInCoverageMask(lat, lon, 'na-ground') && pointInCanadaClip(lat, lon);
 }
 
 function isInUsNoaaBounds(lat: number, lon: number): boolean {
@@ -778,12 +880,12 @@ const REGIONAL_COVERAGE_RULES: Array<{
 }> = [
   {
     unifiedOnly: true,
-    match: isInUsNoaaBounds,
+    match: isInUsNoaaCoverage,
     summary: { agency: 'NOAA MRMS', resolution: '1 km ground radar', tier: 'ground' },
   },
   {
     unifiedOnly: true,
-    match: (lat, lon) => pointInBounds(lat, lon, BOUNDS.canadaOnly),
+    match: isInCanadaCoverage,
     summary: { agency: 'ECCC GeoMet', resolution: '1 km ground radar', tier: 'ground' },
   },
   {
@@ -800,14 +902,14 @@ const REGIONAL_COVERAGE_RULES: Array<{
   },
   {
     unifiedOnly: true,
-    match: (lat, lon) => pointInBounds(lat, lon, BOUNDS.jma),
+    match: (lat, lon) => pointInCoverageMask(lat, lon, 'jma-ground'),
     summary: { agency: 'JMA Japan', resolution: '250 m nowcast radar', tier: 'ground' },
   },
   {
     match: (lat, lon) =>
-      pointInBounds(lat, lon, BOUNDS.europeGroundRadar) ||
-      pointInBounds(lat, lon, BOUNDS.australiaGroundRadar) ||
-      pointInBounds(lat, lon, BOUNDS.koreaGroundRadar),
+      pointInCoverageMask(lat, lon, 'europe-ground') ||
+      pointInCoverageMask(lat, lon, 'australia-ground') ||
+      pointInCoverageMask(lat, lon, 'korea-ground'),
     summary: { agency: 'RainViewer', resolution: '1–2 km ground radar', tier: 'regional' },
   },
 ];
@@ -836,8 +938,8 @@ export function describeRadarCoverageAt(
   if (pointInBounds(lat, lon, BOUNDS.globalCmorph)) {
     const hasRv = RAINVIEWER_COVERAGE_DOMAINS.some((b) => pointInBounds(lat, lon, b));
     return hasRv
-      ? { agency: 'RainViewer + CMORPH2', resolution: 'Radar + 8 km satellite', tier: 'satellite' }
-      : { agency: 'NOAA CMORPH2', resolution: '8 km global satellite', tier: 'satellite' };
+      ? { agency: 'RainViewer + NOAA ERR', resolution: 'Radar + 10 min sat', tier: 'satellite' }
+      : { agency: 'NOAA ERR', resolution: '10 min global sat', tier: 'satellite' };
   }
   return { agency: 'No radar coverage', resolution: 'Polar gap (> 60° lat)', tier: 'none' };
 }

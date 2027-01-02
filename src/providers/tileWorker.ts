@@ -5,6 +5,8 @@ import {
   buildLut,
 } from '../data/palettes';
 import type { PaletteId } from '../types/radar';
+import { applyCoverageExclusionMasks } from './coverageMaskRaster';
+import { CANADA_CLIP_FLAT } from './coverageMasks';
 import { decodeNoaaEchoTopKft, encodeEchoTopKftByte, smoothEchoTopField } from './echoTopsDecoder';
 import { buildTelemetrySampleGrid, mergeUpstreamTaskPixels } from './fieldMerger';
 import {
@@ -17,7 +19,7 @@ import {
   type HrrrBlendBounds,
   type OpticalFlowPrior,
 } from './opticalFlow';
-import type { GeoBounds, UpstreamTileTask } from './registry';
+import type { UpstreamTileTask } from './registry';
 import { fetchWithTimeout } from '../utils/fetchWithTimeout';
 
 const WORKER_FETCH_TIMEOUT_MS = 12_000;
@@ -43,35 +45,15 @@ function collectTransferables(...items: Array<Transferable | undefined>): Transf
 
 const ORIGIN_SHIFT = 20037508.342789244;
 
-const CANADA_CLIP_POLYGON: Array<[number, number]> = [
-  [-141.0, 70.0],
-  [-141.0, 60.0],
-  [-130.0, 54.6],
-  [-123.3, 48.35],
-  [-122.75, 49.0],
-  [-95.15, 49.0],
-  [-89.5, 48.0],
-  [-84.8, 46.5],
-  [-82.4, 43.0],
-  [-83.05, 41.9],
-  [-79.05, 42.85],
-  [-76.2, 44.2],
-  [-74.7, 45.0],
-  [-71.5, 45.0],
-  [-69.2, 47.4],
-  [-67.8, 47.1],
-  [-67.0, 44.9],
-  [-65.0, 43.0],
-  [-50.0, 43.0],
-  [-50.0, 70.0],
-];
-
-const CANADA_CLIP_MERCATOR: Array<[number, number]> = CANADA_CLIP_POLYGON.map(([lon, lat]) => {
+const CANADA_CLIP_MERCATOR: Array<[number, number]> = [];
+for (let i = 0; i < CANADA_CLIP_FLAT.length; i += 2) {
+  const lon = CANADA_CLIP_FLAT[i];
+  const lat = CANADA_CLIP_FLAT[i + 1];
   const x = (lon * ORIGIN_SHIFT) / 180;
   const rad = (Math.max(-85, Math.min(85, lat)) * Math.PI) / 180;
   const y = (Math.log(Math.tan(Math.PI / 4 + rad / 2)) * ORIGIN_SHIFT) / Math.PI;
-  return [x, y];
-});
+  CANADA_CLIP_MERCATOR.push([x, y]);
+}
 
 interface PaletteLuts {
   rainLut: Uint8Array;
@@ -95,36 +77,6 @@ function getLuts(paletteId: PaletteId): PaletteLuts {
     lutCache.set(paletteId, cached);
   }
   return cached;
-}
-
-function lonToMercX(lon: number): number {
-  return (lon * ORIGIN_SHIFT) / 180;
-}
-
-function latToMercY(lat: number): number {
-  const rad = (Math.max(-85, Math.min(85, lat)) * Math.PI) / 180;
-  return (Math.log(Math.tan(Math.PI / 4 + rad / 2)) * ORIGIN_SHIFT) / Math.PI;
-}
-
-function clearExcludedBounds(
-  ctx: OffscreenCanvasRenderingContext2D,
-  excludeBounds: GeoBounds[],
-  bbox: [number, number, number, number],
-  size: number,
-): void {
-  const [minX, minY, maxX, maxY] = bbox;
-  const spanX = maxX - minX || 1;
-  const spanY = maxY - minY || 1;
-  for (let i = 0; i < excludeBounds.length; i++) {
-    const b = excludeBounds[i];
-    const x0 = Math.max(0, Math.floor(((lonToMercX(b.west) - minX) / spanX) * size));
-    const x1 = Math.min(size, Math.ceil(((lonToMercX(b.east) - minX) / spanX) * size));
-    const y0 = Math.max(0, Math.floor(((maxY - latToMercY(b.north)) / spanY) * size));
-    const y1 = Math.min(size, Math.ceil(((maxY - latToMercY(b.south)) / spanY) * size));
-    if (x1 > x0 && y1 > y0) {
-      ctx.clearRect(x0, y0, x1 - x0, y1 - y0);
-    }
-  }
 }
 
 function applyCanadaClip(
@@ -343,10 +295,11 @@ async function fetchTaskPixels(
       } else {
         drawBitmap();
       }
-      if (task.excludeBounds && task.excludeBounds.length > 0) {
-        clearExcludedBounds(ctx, task.excludeBounds, bbox, resPx);
+      const pixels = ctx.getImageData(0, 0, resPx, resPx).data;
+      if (task.excludeMasks && task.excludeMasks.length > 0) {
+        applyCoverageExclusionMasks(pixels, resPx, bbox, task.excludeMasks);
       }
-      return { pixels: ctx.getImageData(0, 0, resPx, resPx).data, ok: true };
+      return { pixels, ok: true };
     } finally {
       bitmap.close();
     }

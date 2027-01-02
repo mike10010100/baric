@@ -7,7 +7,7 @@
  *   and supports optional Chromium/Android PWA Periodic Background Sync.
  */
 
-const CACHE_NAME = 'baric-shell-v5';
+const CACHE_NAME = 'baric-shell-v6';
 const WATCHDOG_CACHE = 'baric-watchdog-v1';
 const WATCHDOG_CONFIG_URL = '/__baric_watchdog_config.json';
 const WATCHDOG_SEEN_URL = '/__baric_watchdog_seen.json';
