@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Route, Ruler, ShieldCheck, Video, X } from 'lucide-react';
+import { ShieldCheck, X } from 'lucide-react';
 import {
   fetchNoaaErrTimes,
   fetchRainViewerFrames,
@@ -24,6 +24,7 @@ import type {
   WeatherAlertFeature,
 } from '../types/radar';
 import type { CameraCommand, ZoomCommand } from './RadarMap';
+import { MapUtilityControls } from './MapUtilityControls';
 import { MapZoomControls } from './MapZoomControls';
 import {
   attachFallbackWheelAndGestureZoom,
@@ -65,6 +66,10 @@ export interface FallbackRadarMapProps {
   onSelectTripWaypoint?: (wp: TripWaypointForecast) => void;
   clipOpen?: boolean;
   onToggleClipOpen?: () => void;
+  onLocateMe?: () => void;
+  hasUserLocation?: boolean;
+  locating?: boolean;
+  activeLayersCount?: number;
   cameraCommand: CameraCommand | null;
   zoomCommand?: ZoomCommand | null;
   onMapClick: (lat: number, lon: number) => void;
@@ -360,6 +365,10 @@ export default function FallbackRadarMap(props: FallbackRadarMapProps) {
     onSelectTripWaypoint,
     clipOpen,
     onToggleClipOpen,
+    onLocateMe,
+    hasUserLocation,
+    locating,
+    activeLayersCount,
     cameraCommand,
     zoomCommand,
     onMapClick,
@@ -1210,59 +1219,18 @@ export default function FallbackRadarMap(props: FallbackRadarMapProps) {
 
       {/* Bottom-right utility stack (Clip / Trip / Measure + unified − / + zoom pill) */}
       <div className="canvas-utility-stack">
-        {(onToggleClipOpen || onToggleTripOpen || onToggleMeasureMode) && (
-          <div className="canvas-utility-row">
-            {onToggleClipOpen && (
-              <button
-                type="button"
-                className={`map-util-btn glass-pill ${clipOpen ? 'is-on' : ''}`}
-                onClick={onToggleClipOpen}
-                aria-pressed={Boolean(clipOpen)}
-                aria-label={
-                  clipOpen ? 'Close Storm Clip exporter' : 'Record 3D Storm Clip or save snapshot'
-                }
-                title="Record 3D Storm Clip or save HD PNG"
-              >
-                <Video size={15} aria-hidden="true" />
-                <span className="map-util-lbl">Clip</span>
-              </button>
-            )}
-            {onToggleTripOpen && (
-              <button
-                type="button"
-                className={`map-util-btn glass-pill ${tripOpen ? 'is-on' : ''}`}
-                onClick={onToggleTripOpen}
-                aria-pressed={Boolean(tripOpen)}
-                aria-label={
-                  tripOpen
-                    ? 'Close Trip Corridor weather planner'
-                    : 'Plan time-shifted Trip Corridor weather'
-                }
-                title="Time-shifted Trip / Commute Corridor Weather"
-              >
-                <Route size={15} aria-hidden="true" />
-                <span className="map-util-lbl">Trip</span>
-              </button>
-            )}
-            {onToggleMeasureMode && (
-              <button
-                type="button"
-                className={`map-util-btn glass-pill ${measureMode ? 'is-on' : ''}`}
-                onClick={onToggleMeasureMode}
-                aria-pressed={measureMode}
-                aria-label={
-                  measureMode
-                    ? 'Exit distance and storm ETA ruler'
-                    : 'Measure distance and storm ETA (M)'
-                }
-                title="Measure distance & storm ETA (M)"
-              >
-                <Ruler size={15} aria-hidden="true" />
-                <span className="map-util-lbl">Measure</span>
-              </button>
-            )}
-          </div>
-        )}
+        <MapUtilityControls
+          clipOpen={clipOpen}
+          onToggleClipOpen={onToggleClipOpen}
+          tripOpen={tripOpen}
+          onToggleTripOpen={onToggleTripOpen}
+          measureMode={measureMode}
+          onToggleMeasureMode={onToggleMeasureMode}
+          onLocateMe={onLocateMe}
+          hasUserLocation={hasUserLocation}
+          locating={locating}
+          activeLayersCount={activeLayersCount}
+        />
         <div className="canvas-nav-row">
           <MapZoomControls
             onZoomIn={() => adjustZoomAround(1)}

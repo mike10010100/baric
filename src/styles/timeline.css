@@ -71,6 +71,7 @@
   .spin,
   .status-dot.is-loading,
   .locate-btn.is-locating svg,
+  .mobile-fab-btn.is-locating svg,
   .l2-buf-seg.is-loading,
   .frame-tick.is-l2-dot.is-loading {
     animation: none;

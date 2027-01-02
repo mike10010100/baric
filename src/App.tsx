@@ -2188,6 +2188,19 @@ export default function App() {
             clipOpen={tripClip.clipOpen}
             clipRecording={tripClip.clipRecording}
             onToggleClipOpen={tripClip.handleToggleClipOpen}
+            onLocateMe={handleLocateMe}
+            hasUserLocation={Boolean(userLocation)}
+            locating={locating}
+            activeLayersCount={
+              Number(overlays.satellite !== 'off') +
+              Number(windEnabled) +
+              Number(tempEnabled) +
+              Number(isobarsEnabled) +
+              Number(wavesEnabled) +
+              Number(view3D) +
+              Number(themePrefs.basemap !== 'vector') +
+              Number(proMode)
+            }
             mapCaptureRef={tripClip.mapCaptureRef}
             cameraCommand={cameraCommand}
             zoomCommand={zoomCommand}
